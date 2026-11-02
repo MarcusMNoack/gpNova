@@ -1,0 +1,87 @@
+import shutil
+from pathlib import Path
+
+from gpnova import __version__
+
+
+def _sync_example_notebooks(app):
+    """Copy every *.ipynb from the repo ``examples/`` dir into
+    ``docs/source/examples/`` so Sphinx can find them.
+
+    ``docs/source/examples/*.ipynb`` is gitignored — the authoritative copies
+    live in ``examples/``.  Running this at every Sphinx build keeps the docs
+    in sync, both locally (``make docs``) and on ReadTheDocs (in addition to
+    the pre_build ``cp`` step in ``.readthedocs.yml``).
+
+    We use ``shutil.copy`` (not ``copy2``) so the destination mtime is updated
+    to ``now`` — this guarantees Sphinx's incremental build sees the file as
+    changed and re-renders it instead of using a cached ``.doctree``.
+    """
+    src = Path(app.srcdir).parent.parent / "examples"
+    dst = Path(app.srcdir) / "examples"
+    if not src.is_dir():
+        print(f"[conf.py] WARNING: examples source dir not found: {src}")
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for nb in sorted(src.glob("*.ipynb")):
+        shutil.copy(nb, dst / nb.name)
+        copied.append(nb.name)
+    print(f"[conf.py] Synced {len(copied)} notebook(s) from {src} -> {dst}: {copied}")
+
+
+def setup(app):
+    app.connect("builder-inited", _sync_example_notebooks)
+
+project = 'gpNova'
+copyright = '2024, Marcus Michael Noack'
+author = 'Marcus Michael Noack'
+version = __version__
+release = __version__
+
+extensions = [
+    'myst_nb',
+    'sphinx_design',
+    'sphinx.ext.autodoc',
+    'sphinx.ext.napoleon',
+    'sphinx.ext.viewcode',
+    'sphinx.ext.intersphinx',
+    'sphinx_copybutton',
+]
+
+nb_execution_mode = 'off'
+
+myst_enable_extensions = ['colon_fence', 'dollarmath', 'amsmath']
+
+intersphinx_mapping = {
+    'python': ('https://docs.python.org/3/', None),
+    'numpy': ('https://numpy.org/doc/stable/', None),
+    'scipy': ('https://docs.scipy.org/doc/scipy/', None),
+}
+
+templates_path = ['_templates']
+exclude_patterns = []
+
+html_theme = 'pydata_sphinx_theme'
+
+# Force light mode regardless of the visitor's OS preference. pydata-sphinx-theme
+# sets data-theme="light" on <html> when default_mode == "light", and the navbar
+# theme-switcher is excluded via navbar_end so visitors can't toggle to dark.
+html_context = {'default_mode': 'light'}
+
+html_theme_options = {
+    'logo': {'text': 'gpNova'},
+    'github_url': 'https://github.com/MarcusMNoack/gpNova',
+    'navbar_start': ['navbar-logo'],
+    'navbar_center': ['navbar-nav'],
+    'navbar_end': ['navbar-icon-links'],
+    'secondary_sidebar_items': ['page-toc'],
+    'footer_start': ['copyright'],
+    'footer_end': [],
+}
+
+html_static_path = ['_static']
+html_css_files = ['custom.css']
+
+autodoc_member_order = 'bysource'
+autoclass_content = 'both'

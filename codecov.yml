@@ -1,0 +1,19 @@
+ignore:
+  - "gpnova/_version.py"
+  - "setup.py"
+  - "versioneer.py"
+
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        paths:
+          - "gpnova"
+        informational: true
+    patch:
+      default:
+        target: auto
+        paths:
+          - "gpnova"
+        informational: true

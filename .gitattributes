@@ -1,0 +1,2 @@
+gpnova/_versioneer.py export-subst
+gpnova/_version.py export-subst
