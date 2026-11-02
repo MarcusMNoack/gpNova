@@ -1043,7 +1043,7 @@ class CoregionalizationKernel:
         return np.concatenate([np.where(ranges > 0.0, ranges, 1.0), W.ravel(), 0.1 * variances])
 
     def default_bounds(self, x, y):
-        """Length scales within [range/100, 10 range]; |W| up to sqrt(10 var); kappa in [var/1000, 10 var]."""
+        """Length scales within [range/100, 10 range]; ``|W|`` up to sqrt(10 var); kappa in [var/1000, 10 var]."""
         ranges = np.ptp(x, axis=0)
         ranges = np.where(ranges > 0.0, ranges, 1.0)
         variances = self._output_variances(y)

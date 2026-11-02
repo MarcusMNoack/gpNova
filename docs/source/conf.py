@@ -70,7 +70,7 @@ html_theme = 'pydata_sphinx_theme'
 html_context = {'default_mode': 'light'}
 
 html_theme_options = {
-    'logo': {'text': 'gpNova'},
+    'logo': {'alt_text': 'gpNova'},
     'github_url': 'https://github.com/MarcusMNoack/gpNova',
     'navbar_start': ['navbar-logo'],
     'navbar_center': ['navbar-nav'],
@@ -80,6 +80,7 @@ html_theme_options = {
     'footer_end': [],
 }
 
+html_logo = '../../logo/gpNova_logo_light-background.png'
 html_static_path = ['_static']
 html_css_files = ['custom.css']
 

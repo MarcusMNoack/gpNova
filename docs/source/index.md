@@ -6,7 +6,13 @@ api/overview.md
 examples/index.md
 ```
 
-# gpNova — A Flexible Multi-Task GP Engine
+```{image} ../../logo/gpNova_logo_light-background.png
+:alt: gpNova
+:width: 700px
+:align: center
+```
+
+# gpNova — A Nonparametric Operator-Valued Approximator
 
 gpNova is a next-generation Gaussian (and Gaussian-related) process engine for flexible,
 domain-informed and HPC-ready stochastic function approximation.
