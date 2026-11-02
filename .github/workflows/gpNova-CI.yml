@@ -1,4 +1,3 @@
-# TODO: add in coverage (via codecov)
 # TODO: pytest fixes (test file uses interactive stdins during test run)
 # TODO: pypi deployment with successful tests on tag pushes
 
@@ -44,18 +43,7 @@ jobs:
         run: pip install -e .[preconditioners]
 
       - name: Run tests
-        run: pytest tests --cov=./ --cov-report=xml
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          directory: ./coverage/reports/
-          env_vars: OS, PYTHON
-          fail_ci_if_error: true
-          files: ./coverage.xml
-          name: codecov-umbrella
-          verbose: true
+        run: pytest tests --cov=gpnova --cov-report=term
 
   deploy:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
