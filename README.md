@@ -3,6 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/gpNova)](https://pypi.org/project/gpnova/)
 [![Documentation Status](https://readthedocs.org/projects/gpnova/badge/?version=latest)](https://gpnova.readthedocs.io/en/latest/?badge=latest)
 [![gpNova CI](https://github.com/MarcusMNoack/gpNova/actions/workflows/gpNova-CI.yml/badge.svg)](https://github.com/MarcusMNoack/gpNova/actions/workflows/gpNova-CI.yml)
+[![codecov](https://codecov.io/github/MarcusMNoack/gpNova/graph/badge.svg?token=YZFC7Y6236)](https://codecov.io/github/MarcusMNoack/gpNova)
 [![PyPI - License](https://img.shields.io/badge/license-GPL%20v3-lightgrey)](https://pypi.org/project/gpnova/)
 [<img src="https://img.shields.io/badge/slack-@gpCAM-purple.svg?logo=slack">](https://gpCAM.slack.com/)
 
