@@ -103,3 +103,11 @@ We acknowledge support from several DOE ASCR, BER, and BES projects, including C
 
 This package uses the HGDL package of David Perryman and Marcus Noack, which
 is based on the [HGDN](https://www.sciencedirect.com/science/article/pii/S037704271730225X) algorithm by Noack and Funke.
+
+Funding: This work was supported by the Center for Advanced Mathematics for Energy Research Applications (CAMERA), 
+
+which is jointly funded by the Advanced Scientific Computing Research (ASCR) and Basic Energy Sciences (BES) 
+
+within the U.S. Department of Energy Office of Science (DOE SC); by the U.S. DOE SC ASCR Applied Mathematics 
+
+and Competitive Portfolios programs; and by the U.S. DOE SC Early Career Research program; all under Contract No. DE-AC02-05CH11231.
