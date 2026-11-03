@@ -59,7 +59,7 @@ From a checkout of this repository, with Python 3.10–3.14:
 
 ```bash
 pip install -e .
-pip install imate                # needed for gp2Scale
+pip install imate                # optional but needed for gp2Scale
 pip install -e ".[preconditioners]"   # optional: pyamg and ilupp
 ```
 
