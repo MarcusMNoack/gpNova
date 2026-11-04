@@ -8,6 +8,7 @@
 
 - **gpNova is internal for now.** Nothing user-facing has changed. The planned repository is `github.com/MarcusMNoack/gpNova`; there is no remote yet. The import and PyPI name is `gpnova`.
 - **gpNova 1.0.0 is the final API, so every breaking change has to land before it.** Moving users to gpNova changes only the import path, so 1.0.0 is where semantic versioning allows the breaks. Deprecations should land first wherever possible, so 1.0.0 only removes what users were already warned about.
+- **Waiting for the license (as of 2026-11-04).** The software disclosure form is the related paperwork. gpNova stays private until the license arrives; other work can continue in the meantime.
 - **Open:** the timing.
 - **No shim.** At the moment of the switch, the predecessor package gets a final release from the same code, and there is never another one. All development continues in gpNova. Consequences:
   - It works because almost all users come through gpCAM: once gpCAM depends on `gpnova`, they move without noticing.
@@ -76,5 +77,6 @@ Capabilities relevant to the framing:
 1. Fix the ADAM bounds bug (§3.2.1).
 2. Release the deprecations for everything open in §3.1.
 3. Non-breaking features as wanted, matrix-free low rank first (§3.2).
-4. Release gpNova 1.0.0: the deprecated pieces removed, the final API. The predecessor gets its final release from the same code, with no shim.
-5. gpCAM switches its dependency, which moves almost all users.
+4. Receive the license (§1), which is required before anything goes public.
+5. Release gpNova 1.0.0: the deprecated pieces removed, the final API. The predecessor gets its final release from the same code, with no shim.
+6. gpCAM switches its dependency, which moves almost all users.
