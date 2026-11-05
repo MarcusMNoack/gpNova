@@ -79,8 +79,8 @@ class GPposterior:
         return self.data.y_data
 
     @property
-    def x_out(self):
-        return self.data.x_out
+    def output_num(self):
+        return self.data.output_num
 
     @property
     def KVinvY(self):
@@ -196,17 +196,14 @@ class GPposterior:
     # them; they are the one place result shapes are decided. A single-task result has no
     # output axis; a multi-task result has it, the same in every mode.
     def _outputs(self, x_out):
-        """The requested outputs: None for a single-task GP; output indices for independent and
-        Kronecker outputs; output coordinates, all of ``self.x_out`` by default, for Cartesian ones."""
+        """The requested outputs: None for a single-task GP, otherwise output indices, all of them
+        by default. Tasks are discrete objects in every mode; a prediction between tasks is a
+        single-task GP with the task as an input."""
         if self.multi_task is None:
             if x_out is not None:
                 raise ValueError("x_out selects the outputs of a multi-task GP; this GP has a single output.")
             return None
-        if self.multi_task != "cartesian": return self._output_indices(x_out)
-        if x_out is None: return self.x_out
-        x_out = np.asarray(x_out)
-        if np.ndim(x_out) != 1: raise ValueError("x_out must be a 1-d array of output coordinates.")
-        return x_out
+        return self._output_indices(x_out)
 
     def _index_points(self, x_pred, x_out):
         """The points the kernel sees: in Cartesian mode the (point, output) pairs, task-major."""
@@ -345,15 +342,14 @@ class GPposterior:
         return v, S
 
     def _output_indices(self, x_out):
-        """x_out as integer output indices, the only output coordinates the Kronecker and
-        independent modes have."""
-        n_out = self.y_data.shape[1]
+        """x_out as integer output indices; anything else raises."""
+        n_out = self.output_num
         if x_out is None: return np.arange(n_out)
         indices = np.asarray(x_out)
-        if (np.ndim(indices) != 1 or not np.all(np.mod(indices, 1) == 0)
-                or np.any(indices < 0) or np.any(indices >= n_out)):
+        if (np.ndim(indices) != 1 or indices.size == 0 or indices.dtype.kind not in "iuf"
+                or not np.all(np.mod(indices, 1) == 0) or np.any(indices < 0) or np.any(indices >= n_out)):
             raise ValueError(f"With multi_task_mode={self.multi_task!r} x_out selects outputs by index: "
-                             f"a 1-d array of integers in 0 ... {n_out - 1}.")
+                             f"a non-empty 1-d array of integers in 0 ... {n_out - 1}.")
         return indices.astype(int)
 
     def _kronecker_posterior_mean(self, x_pred, hyperparameters, KVinvY):

@@ -604,8 +604,7 @@ class GP:
     dimension. The shape follows ``y_data``: a single-task result has no output axis, a
     multi-task result has one.
 
-    * ``x``: ``x_pred`` as given. ``x_out``: the requested outputs -- output indices for
-      ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'`` -- or
+    * ``x``: ``x_pred`` as given. ``x_out``: the requested outputs as output indices, or
       None for a single-task GP, for which passing ``x_out`` raises.
     * ``m(x)``, ``v(x)``: (V), or (V, n), the value for x_i and output t at ``[i, t]``.
     * ``m(x)_flat``, ``v_flat``: (V), or (V * n), **task-major**: pair (i, t) at i + V * t.
@@ -891,6 +890,10 @@ class GP:
     @property
     def _kronecker(self):
         return self.data.kronecker
+
+    @property
+    def _multi_task(self):
+        return self.data.multi_task
 
     @property
     def _kernel(self):
@@ -1733,9 +1736,8 @@ class GP:
             a constraint during training. The default is None which means the initialized or trained hyperparameters
             are used.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -1759,9 +1761,8 @@ class GP:
             a constraint during training. The default is None which means the initialized or trained hyperparameters
             are used.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
         direction : int, optional
             Direction of derivative, If None (default) the whole gradient will be computed.
         component : int, optional
@@ -1787,9 +1788,8 @@ class GP:
             A numpy array of shape (V x D), interpreted as  an array of input point positions, or a list for
             GPs on non-Euclidean input spaces.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
         variance_only : bool, optional
             If True only the posterior variances are computed, never the covariance matrix, and
             ``S`` and ``S_flat`` are None. Default = False.
@@ -1820,9 +1820,8 @@ class GP:
             A numpy array of shape (V x D), interpreted as  an array of input point positions, or a list for
             GPs on non-Euclidean input spaces.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
         direction : int, optional
             Direction of derivative, If None (default) the whole gradient will be computed.
 
@@ -1845,9 +1844,8 @@ class GP:
             A numpy array of shape (V x D), interpreted as  an array of input point positions, or a list for
             GPs on non-Euclidean input spaces.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -1871,9 +1869,8 @@ class GP:
         direction : int
             Direction of derivative.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -1894,9 +1891,8 @@ class GP:
             A numpy array of shape (V x D), interpreted as  an array of input point positions, or a list for
             GPs on non-Euclidean input spaces.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -1918,9 +1914,8 @@ class GP:
         direction : int
             Direction of the derivative.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -1945,9 +1940,8 @@ class GP:
         comp_cov : np.ndarray
             Comparison covariance matrix for KL divergence, in the layout of ``S_flat``.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -1972,9 +1966,8 @@ class GP:
             A numpy array of shape (V x D), interpreted as  an array of input point positions, or a list for
             GPs on non-Euclidean input spaces.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
         add_noise : bool, optional
             If True the noise variances will be added to the prior over the prediction points. Default = False.
 
@@ -2002,9 +1995,8 @@ class GP:
             A numpy array of shape (V x D), interpreted as  an array of input point positions, or a list for
             GPs on non-Euclidean input spaces.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
         add_noise : bool, optional
             If True the noise variances will be added to the prior over the prediction points. Default = False.
 
@@ -2030,9 +2022,8 @@ class GP:
             A numpy array of shape (V x D), interpreted as  an array of input point positions, or a list for
             GPs on non-Euclidean input spaces.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
         add_noise : bool, optional
             If True the noise variances will be added to the posterior covariance. Default = False.
 
@@ -2060,9 +2051,8 @@ class GP:
             A numpy array of shape (V x D), interpreted as  an array of input point positions, or a list for
             GPs on non-Euclidean input spaces.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
         add_noise : bool, optional
             If True the noise variances will be added to the posterior covariance. Default = False.
 
@@ -2090,9 +2080,8 @@ class GP:
         comp_cov: np.ndarray
             Covariance matrix, in the layout of ``S_flat``.
         x_out : np.ndarray, optional
-            The requested outputs of a multi-task GP, all by default: output indices for
-            ``'independent'`` and ``'kronecker'``, output coordinates for ``'cartesian'``.
-            Must be None for a single-task GP.
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -2108,161 +2097,252 @@ class GP:
     ####################################################################################
     @staticmethod
     def _crps_s(x, mu, sigma):
-        res = abs(sigma * ((1. / np.sqrt(np.pi))
-                           - 2. * norm.pdf((x - mu) / sigma)
-                           - (((x - mu) / sigma) * (2. * norm.cdf((x - mu) / sigma) - 1.))))
-        return np.mean(res), np.sqrt(np.var(res))
+        res = np.abs(x - mu).astype(float)  # sigma = 0 is a point mass at mu, where the CRPS is the absolute error
+        p = sigma > 0
+        z = (x[p] - mu[p]) / sigma[p]
+        res[p] = sigma[p] * (z * (2. * norm.cdf(z) - 1.) + 2. * norm.pdf(z) - 1. / np.sqrt(np.pi))
+        # a single value says nothing about the spread
+        return np.mean(res), np.std(res, ddof=1) / np.sqrt(res.size) if res.size > 1 else np.nan
 
-    def crps(self, x_test, y_test):
+    @staticmethod
+    def _nlpd_s(y, mu, v, metric="nlpd", variance="the posterior variance"):
+        """Pointwise -log N(y | mu, v). A variance of zero has no density, so it raises."""
+        if np.any(v <= 0):
+            raise ValueError(f"{metric}: undefined because {variance} is zero at some points, where the "
+                             "distribution has no density. With add_noise=False this happens at noise-free "
+                             "data points.")
+        return 0.5 * np.log(2 * np.pi * v) + 0.5 * ((y - mu) ** 2) / v
+
+    @staticmethod
+    def _interval_z(metric, interval):
+        """The half width, in standard deviations, of a central prediction interval."""
+        if not 0. < interval < 1.:
+            raise ValueError(f"{metric}: the interval must be a coverage level between 0 and 1, got {interval}.")
+        return norm.ppf(1 - (1 - interval) / 2)
+
+    def _scoring_arrays(self, metric, x_test, y_test, add_noise=None, x_out=None):
+        """The one place a test set meets the posterior, the same for every metric and mode: flat
+        arrays over the scored (point, output) pairs, as y, posterior mean, posterior variance
+        (None if ``add_noise`` is None) and the output of each pair (0 for a single-task GP). A
+        score is therefore an average over those pairs of marginal scores, so independent and
+        Kronecker outputs score like the Cartesian GP they are equal to. y_test follows the
+        shape of the posterior mean for the requested outputs, and when one output is scored
+        (V) and (V, 1) both do. Only the Cartesian mode can have unobserved outputs, in the test
+        data as in the training data; elsewhere a NaN raises, since it would turn a score into
+        NaN or, in a comparison, count as a miss. A score that is undefined for a test set raises
+        too, in the metric, rather than returning a number that looks like a result."""
+        if len(x_test) == 0: raise ValueError(f"{metric}: x_test is empty.")
+        result = self.posterior_mean(x_test, x_out=x_out)
+        mean = result["m(x)"][:, None] if np.ndim(result["m(x)"]) == 1 else result["m(x)"]
+        try:
+            y = np.asarray(y_test, dtype=float)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{metric}: y_test must be a numeric array ({error}).") from error
+        if y.ndim == 1 and mean.shape[1] == 1: y = y[:, None]
+        if y.shape != mean.shape:
+            expected = f"({len(mean)},) or ({len(mean)}, 1)" if mean.shape[1] == 1 else f"{mean.shape}"
+            raise ValueError(f"{metric}: y_test has shape {np.shape(y_test)}; "
+                             f"for these x_test and outputs the GP expects {expected}.")
+        observed = ~np.isnan(y)
+        if not np.all(observed) and self._multi_task != "cartesian":
+            raise ValueError(f"{metric}: y_test contains NaN, which marks an unobserved output "
+                             "only in multi_task_mode='cartesian'.")
+        if not np.any(observed): raise ValueError(f"{metric}: y_test has no observed values.")
+        if np.any(np.isinf(y)): raise ValueError(f"{metric}: y_test contains infinite values.")
+        outputs = np.broadcast_to(0 if result["x_out"] is None else result["x_out"], y.shape)
+        v = None
+        if add_noise is not None:
+            v = self.posterior_covariance(x_test, x_out=x_out, variance_only=True, add_noise=add_noise)["v(x)"]
+            v = (v[:, None] if np.ndim(v) == 1 else v)[observed]
+        return y[observed], mean[observed], v, outputs[observed]
+
+    def _output_baseline(self, outputs):
+        """Mean and variance of the training targets of each of ``outputs``. An output with no
+        variance of its own (at most one observation, or a constant) uses the overall variance;
+        one without observations (all NaN) also the overall mean."""
+        if self._multi_task == "cartesian":
+            y, tasks = self.y_data[:, 0], self.prior._task_index(self.x_data)
+        else:
+            y = self.y_data.ravel(order='F')
+            tasks = np.repeat(np.arange(self.y_data.shape[1]), self.y_data.shape[0])
+        counts = np.bincount(tasks, minlength=self.output_num)
+        means = np.bincount(tasks, weights=y, minlength=self.output_num) / np.maximum(counts, 1)
+        variances = np.bincount(tasks, weights=(y - means[tasks]) ** 2, minlength=self.output_num) / np.maximum(counts, 1)
+        return np.where(counts > 0, means, np.mean(y))[outputs], np.where(variances > 0, variances, np.var(y))[outputs]
+
+    def crps(self, x_test, y_test, x_out=None, add_noise=True):
         """
         This function calculates the continuous rank probability score.
 
         Parameters
         ----------
         x_test : np.ndarray
-            A numpy array of shape (V x D), interpreted as  an array of input point positions.
+            A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
+        add_noise : bool, optional
+            If True (default) the score uses the predictive variance, including the noise, which is right for
+            noisy test data. Set it to False for noise-free targets, such as a known latent function.
 
         Returns
         -------
-        CRPS, standard dev. of CRPS : (float, float)
+        CRPS, standard error of the CRPS : (float, float)
+            The mean over the scored pairs and the standard error of that mean, s / sqrt(n) with the
+            sample standard deviation s, np.nan for a single pair. It treats the pairs as independent;
+            the errors at closely spaced test points are not, which makes it too small there.
         """
+        y, mean, v, _ = self._scoring_arrays("crps", x_test, y_test, add_noise, x_out)
+        return self._crps_s(y, mean, np.sqrt(v))
 
-        mean = self.posterior_mean(x_test)["m(x)"]
-        sigma = np.sqrt(self.posterior_covariance(x_test)["v(x)"])
-        assert mean.shape == sigma.shape == y_test.shape, \
-            f"crps: shape mismatch mean={mean.shape} sigma={sigma.shape} y_test={y_test.shape}"
-        r = self._crps_s(y_test, mean, sigma)
-        return r
-
-    def rmse(self, x_test, y_test):  # correct, tested
+    def rmse(self, x_test, y_test, x_out=None):
         """
         This function calculates the root mean squared error.
-        Note that in the multi-task setting the user should perform their
-        input point transformation beforehand.
 
         Parameters
         ----------
         x_test : np.ndarray
-            A numpy array of shape (V x D), interpreted as  an array of input point positions.
+            A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
         RMSE : float
         """
+        y, mean, _, _ = self._scoring_arrays("rmse", x_test, y_test, x_out=x_out)
+        return np.sqrt(np.mean((y - mean) ** 2))
 
-        v1 = y_test
-        v2 = self.posterior_mean(x_test)["m(x)"]
-        assert v1.shape == v2.shape, f"rmse: y_test shape {v1.shape} != posterior mean shape {v2.shape}"
-        return np.sqrt(np.sum((v1 - v2) ** 2) / v1.size)
-
-    def nrmse(self, x_test, y_test):
+    def nrmse(self, x_test, y_test, x_out=None):
         """
-        This function calculates the normalized root mean squared error.
-        Note that in the multi-task setting the user should perform their
-        input point transformation beforehand.
+        This function calculates the root mean squared error normalized by the range of y_test,
+        which for a multi-task GP is the range over all outputs. A range of zero raises a ValueError.
 
         Parameters
         ----------
         x_test : np.ndarray
-            A numpy array of shape (V x D), interpreted as  an array of input point positions.
+            A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
         NRMSE : float
         """
+        y, mean, _, _ = self._scoring_arrays("nrmse", x_test, y_test, x_out=x_out)
+        y_range = np.max(y) - np.min(y)
+        if y_range == 0:
+            raise ValueError("nrmse: undefined because y_test has a range of zero (a constant, or a single value).")
+        return np.sqrt(np.mean((y - mean) ** 2)) / y_range
 
-        return self.rmse(x_test, y_test) / (np.max(y_test) - np.min(y_test))
-
-    def nlpd(self, x_test, y_test):  # correct, tested
+    def nlpd(self, x_test, y_test, x_out=None, add_noise=True):
         """
-        This function calculates the Negative log predictive density.
+        This function calculates the Negative log predictive density. A variance of zero, which
+        ``add_noise=False`` can give at noise-free data points, has no density and raises a ValueError.
 
         Parameters
         ----------
         x_test : np.ndarray
-            A numpy array of shape (V x D), interpreted as  an array of input point positions.
+            A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
+        add_noise : bool, optional
+            If True (default) the score uses the predictive variance, including the noise, which is right for
+            noisy test data. Set it to False for noise-free targets, such as a known latent function.
 
         Returns
         -------
         NLPD : float
         """
+        y, mean, v, _ = self._scoring_arrays("nlpd", x_test, y_test, add_noise, x_out)
+        return np.mean(self._nlpd_s(y, mean, v))
 
-        mean = self.posterior_mean(x_test)["m(x)"]
-        v = self.posterior_covariance(x_test)["v(x)"]
-
-        assert mean.shape == v.shape == y_test.shape, \
-            f"nlpd: shape mismatch mean={mean.shape} v={v.shape} y_test={y_test.shape}"
-
-        term1 = 0.5 * np.log(2 * np.pi * v)
-        term2 = 0.5 * ((y_test - mean) ** 2) / v
-        nlpd = np.mean(term1 + term2)
-        return nlpd
-
-    def r2(self, x_test, y_test):
+    def r2(self, x_test, y_test, x_out=None):
         """
-        This function calculates the R2 prediction score.
+        This function calculates the R2 prediction score. For a multi-task GP the total sum of
+        squares is taken around each output's own average, so that predicting the differences
+        between the outputs' levels alone does not earn a high score. If y_test does not vary
+        within any output (a constant, or a single test point) R2 is undefined and a ValueError raised.
 
         Parameters
         ----------
         x_test : np.ndarray
-            A numpy array of shape (V x D), interpreted as  an array of input point positions.
+            A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
         R2 : float
         """
-        y_pred_mean = self.posterior_mean(x_test)["m(x)"]
-        assert y_pred_mean.shape == y_test.shape, \
-            f"r2: y_test shape {y_test.shape} != posterior mean shape {y_pred_mean.shape}"
-        ss_res = np.sum((y_test - y_pred_mean) ** 2)
-        ss_tot = np.sum((y_test - np.mean(y_test)) ** 2)
-        return 1. - ss_res / ss_tot
+        y, mean, _, outputs = self._scoring_arrays("r2", x_test, y_test, x_out=x_out)
+        _, groups = np.unique(outputs, return_inverse=True)
+        levels = np.bincount(groups, weights=y) / np.bincount(groups)
+        total = np.sum((y - levels[groups]) ** 2)
+        if total == 0:
+            raise ValueError("r2: undefined because y_test does not vary within any output "
+                             "(a constant, or a single test point).")
+        return 1. - np.sum((y - mean) ** 2) / total
 
-    def picp(self, x_test, y_true, interval=0.95):
+    def picp(self, x_test, y_true, interval=0.95, x_out=None):
         """
-        Computes the Prediction Interval Coverage Probability (PICP)
-        for a Gaussian Process posterior.
+        Computes the Prediction Interval Coverage Probability (PICP) for a Gaussian Process
+        posterior. The interval is for a new observation, so it always includes the noise.
 
         Parameters
         ----------
-        x_test : array-like, shape (N,dim)
-        y_true : array-like, shape (N,)
-            True values of the target variable.
+        x_test : np.ndarray
+            A numpy array of shape (V x D), interpreted as an array of input point positions.
+        y_true : np.ndarray
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
         interval : float, optional
-            Confidence interval (default 0.95 for 95% intervals).
+            Coverage level of the prediction interval, between 0 and 1 exclusive. Default = 0.95.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
         picp : float
             Prediction Interval Coverage Probability
-        lower_bounds : ndarray
-            Lower bounds of prediction intervals
-        upper_bounds : ndarray
-            Upper bounds of prediction intervals
         """
-        mu = self.posterior_mean(x_test)["m(x)"]
-        sigma = np.sqrt(self.posterior_covariance(x_test, add_noise=True)["v(x)"])
+        y, mean, v, _ = self._scoring_arrays("picp", x_test, y_true, add_noise=True, x_out=x_out)
+        half_width = self._interval_z("picp", interval) * np.sqrt(v)
+        return np.mean((y >= mean - half_width) & (y <= mean + half_width))
 
-        z = norm.ppf(1 - (1 - interval) / 2)
-        lower_bounds = mu - z * sigma
-        upper_bounds = mu + z * sigma
-
-        inside = (y_true >= lower_bounds) & (y_true <= upper_bounds)
-        picp = np.mean(inside)
-
-        return picp
-
-    def coverage_curve(self, x_test, y_test, intervals=None):
+    def coverage_curve(self, x_test, y_test, intervals=None, x_out=None):
         """
         This function computes the coverage curve (calibration curve) of the GP posterior
         by evaluating :py:meth:`picp` across a range of target coverage levels.
@@ -2275,9 +2355,15 @@ class GP:
         x_test : np.ndarray
             A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
         intervals : np.ndarray, optional
             A 1d array of target coverage levels in (0, 1). Default is np.linspace(0.05, 0.95, 19).
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -2286,14 +2372,15 @@ class GP:
         if intervals is None:
             intervals = np.linspace(0.05, 0.95, 19)
         target_coverage = list(intervals)
-        measured_coverage = [self.picp(x_test, y_test, interval=q) for q in intervals]
+        measured_coverage = [self.picp(x_test, y_test, interval=q, x_out=x_out) for q in intervals]
         return {"target_coverage": target_coverage, "measured_coverage": measured_coverage}
 
-    def mpiw(self, x_test, interval=0.95):
+    def mpiw(self, x_test, interval=0.95, x_out=None):
         """
-        This function calculates the Mean Prediction Interval Width (MPIW).
-        It measures the average width of the posterior credible intervals and
-        is best interpreted alongside :py:meth:`picp`: a narrow interval with
+        This function calculates the Mean Prediction Interval Width (MPIW), the average width of
+        the intervals of :py:meth:`picp` over all test points, and for a multi-task GP over all
+        (point, output) pairs. Like those intervals they are for a new observation, so they always
+        include the noise. It is best interpreted alongside :py:meth:`picp`: a narrow interval with
         high coverage indicates a well-calibrated, sharp model.
 
         Parameters
@@ -2301,131 +2388,143 @@ class GP:
         x_test : np.ndarray
             A numpy array of shape (V x D), interpreted as an array of input point positions.
         interval : float, optional
-            Credible interval level. Default = 0.95.
+            Coverage level of the prediction interval, between 0 and 1 exclusive. Default = 0.95.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
         MPIW : float
         """
-        v = self.posterior_covariance(x_test, add_noise=True)["v(x)"]
-        sigma = np.sqrt(np.clip(v, 0.0, None))
-        z = norm.ppf(1 - (1 - interval) / 2)
-        return np.mean(2 * z * sigma)
+        z = self._interval_z("mpiw", interval)
+        if len(x_test) == 0: raise ValueError("mpiw: x_test is empty.")
+        v = self.posterior_covariance(x_test, x_out=x_out, variance_only=True, add_noise=True)["v(x)"]
+        return np.mean(2 * z * np.sqrt(v))
 
-    def interval_score(self, x_test, y_test, interval=0.95):
+    def interval_score(self, x_test, y_test, interval=0.95, x_out=None):
         """
         This function calculates the Interval Score (also known as the Winkler Score).
         It penalizes both missed coverage and unnecessarily wide prediction intervals,
         combining the concerns of :py:meth:`picp` and :py:meth:`mpiw` into a single
-        scalar. Lower is better.
+        scalar, and uses their intervals, which always include the noise. Lower is better.
 
         Parameters
         ----------
         x_test : np.ndarray
             A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
         interval : float, optional
-            Credible interval level. Default = 0.95.
+            Coverage level of the prediction interval, between 0 and 1 exclusive. Default = 0.95.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
         Interval Score : float
         """
-        mean = self.posterior_mean(x_test)["m(x)"]
-        sigma = np.sqrt(self.posterior_covariance(x_test, add_noise=True)["v(x)"])
-        assert mean.shape == sigma.shape == y_test.shape, \
-            f"interval_score: shape mismatch mean={mean.shape} sigma={sigma.shape} y_test={y_test.shape}"
-
+        y, mean, v, _ = self._scoring_arrays("interval_score", x_test, y_test, add_noise=True, x_out=x_out)
         alpha = 1 - interval
-        z = norm.ppf(1 - alpha / 2)
-        lower = mean - z * sigma
-        upper = mean + z * sigma
-        width = upper - lower
-        penalty_low = (2 / alpha) * np.maximum(lower - y_test, 0)
-        penalty_high = (2 / alpha) * np.maximum(y_test - upper, 0)
-        return np.mean(width + penalty_low + penalty_high)
+        half_width = self._interval_z("interval_score", interval) * np.sqrt(v)
+        lower = mean - half_width
+        upper = mean + half_width
+        penalty_low = (2 / alpha) * np.maximum(lower - y, 0)
+        penalty_high = (2 / alpha) * np.maximum(y - upper, 0)
+        return np.mean(upper - lower + penalty_low + penalty_high)
 
-    def mae(self, x_test, y_test):
+    def mae(self, x_test, y_test, x_out=None):
         """
         This function calculates the Mean Absolute Error (MAE).
-        Note that in the multi-task setting the user should perform their
-        input point transformation beforehand.
 
         Parameters
         ----------
         x_test : np.ndarray
             A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
         MAE : float
         """
-        v1 = y_test
-        v2 = self.posterior_mean(x_test)["m(x)"]
-        assert v1.shape == v2.shape, f"mae: y_test shape {v1.shape} != posterior mean shape {v2.shape}"
-        return np.mean(np.abs(v1 - v2))
+        y, mean, _, _ = self._scoring_arrays("mae", x_test, y_test, x_out=x_out)
+        return np.mean(np.abs(y - mean))
 
-    def mape(self, x_test, y_test):
+    def mape(self, x_test, y_test, x_out=None):
         """
         This function calculates the Mean Absolute Percentage Error (MAPE).
-        Note that in the multi-task setting the user should perform their
-        input point transformation beforehand.
-        Avoid using this metric when ``y_test`` contains values close to zero,
-        as the percentage error becomes unstable.
+        Avoid using this metric when ``y_test`` contains values close to zero, as the
+        percentage error becomes unstable; a value of exactly zero raises a ValueError.
 
         Parameters
         ----------
         x_test : np.ndarray
             A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
         MAPE : float
         """
-        v1 = y_test
-        v2 = self.posterior_mean(x_test)["m(x)"]
-        assert v1.shape == v2.shape, f"mape: y_test shape {v1.shape} != posterior mean shape {v2.shape}"
-        return np.mean(np.abs((v1 - v2) / v1))
+        y, mean, _, _ = self._scoring_arrays("mape", x_test, y_test, x_out=x_out)
+        if np.any(y == 0):
+            raise ValueError("mape: undefined because y_test contains zeros; use mae or rmse instead.")
+        return np.mean(np.abs((y - mean) / y))
 
-    def msll(self, x_test, y_test):
+    def msll(self, x_test, y_test, x_out=None, add_noise=True):
         """
         This function calculates the Mean Standardized Log Loss (MSLL).
         It is the :py:meth:`nlpd` of the GP posterior minus the NLPD of a
         trivial baseline model (a Gaussian with the empirical mean and variance
-        of the training targets). Negative values indicate that the GP predicts
-        better than the baseline; zero means it matches it.
+        of the training targets, per output for a multi-task GP). Negative values
+        indicate that the GP predicts better than the baseline; zero means it matches it.
+        A variance of zero, of the posterior or of the training targets, raises a ValueError.
 
         Parameters
         ----------
         x_test : np.ndarray
             A numpy array of shape (V x D), interpreted as an array of input point positions.
         y_test : np.ndarray
-            A numpy array of shape V or (V x No) in the multi-output case. These are the y data to compare against.
+            The y data to compare against: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            with one column per output in output order, or per requested output in the order of ``x_out``
+            (one requested output can also be (V)). A multi-task score covers all (point, output) pairs.
+            np.nan marks an unobserved output, which is skipped, in ``'cartesian'`` mode only.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
+        add_noise : bool, optional
+            If True (default) the GP's score uses the predictive variance, including the noise, which is right
+            for noisy test data. Set it to False for noise-free targets, such as a known latent function. The
+            baseline is unaffected: its variance is that of the training targets, noise included.
 
         Returns
         -------
         MSLL : float
         """
-        mean = self.posterior_mean(x_test)["m(x)"]
-        v = self.posterior_covariance(x_test)["v(x)"]
-        assert mean.shape == v.shape == y_test.shape, \
-            f"msll: shape mismatch mean={mean.shape} v={v.shape} y_test={y_test.shape}"
+        y, mean, v, outputs = self._scoring_arrays("msll", x_test, y_test, add_noise, x_out)
+        baseline_mean, baseline_var = self._output_baseline(outputs)
+        return (np.mean(self._nlpd_s(y, mean, v, "msll"))
+                - np.mean(self._nlpd_s(y, baseline_mean, baseline_var, "msll", "the variance of the training targets")))
 
-        nlpd_gp = np.mean(0.5 * np.log(2 * np.pi * v) + 0.5 * ((y_test - mean) ** 2) / v)
-
-        baseline_mean = np.mean(self.y_data)
-        baseline_var = np.var(self.y_data)
-        nlpd_baseline = np.mean(0.5 * np.log(2 * np.pi * baseline_var)
-                                + 0.5 * ((y_test - baseline_mean) ** 2) / baseline_var)
-
-        return nlpd_gp - nlpd_baseline
-
-    def plot_observed_vs_predicted(self, x_test, y_test, title=None, ax=None):
+    def plot_observed_vs_predicted(self, x_test, y_test, title=None, ax=None, x_out=None):
         """
         Scatter plot of observed vs. predicted values with a reference diagonal
         and 1-sigma predictive error bars (noise-inflated posterior variance).
@@ -2436,11 +2535,16 @@ class GP:
         x_test : np.ndarray
             Test input positions, shape (V, D).
         y_test : np.ndarray
-            Observed test values, shape (V,) or (V, No) for multi-output.
+            Observed test values: (V) or (V x 1) for a single-task GP, (V x No) for a multi-task GP,
+            or one column per requested output with ``x_out``; np.nan marking an unobserved output in
+            ``'cartesian'`` mode only.
         title : str, optional
             Plot title.
         ax : matplotlib.axes.Axes, optional
             Existing axes to draw on; if ``None``, a fresh figure + axes is created.
+        x_out : np.ndarray, optional
+            The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
+            default. Must be None for a single-task GP.
 
         Returns
         -------
@@ -2458,11 +2562,9 @@ class GP:
             )
             return
 
-        y_pred = self.posterior_mean(x_test)["m(x)"]
-        y_var  = self.posterior_covariance(x_test, add_noise=True)["v(x)"]
-        y_obs_flat  = np.asarray(y_test).reshape(-1)
-        y_pred_flat = np.asarray(y_pred).reshape(-1)
-        y_sigma_flat = np.sqrt(np.clip(np.asarray(y_var).reshape(-1), 0.0, None))
+        y_obs_flat, y_pred_flat, y_var, _ = self._scoring_arrays("plot_observed_vs_predicted", x_test, y_test,
+                                                                 add_noise=True, x_out=x_out)
+        y_sigma_flat = np.sqrt(np.clip(y_var, 0.0, None))
 
         if ax is None:
             _, ax = plt.subplots(figsize=(6, 6))

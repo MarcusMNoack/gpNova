@@ -4300,7 +4300,7 @@ def test_posterior_results_follow_one_contract_in_every_mode():
     # x_out belongs to multi-task GPs
     with pytest.raises(ValueError, match="this GP has a single output"):
         gps["single (V)"].posterior_mean(xp, x_out=np.array([0]))
-    with pytest.raises(ValueError, match="1-d array of output coordinates"):
+    with pytest.raises(ValueError, match="selects outputs by index"):
         gps["cartesian"].posterior_mean(xp, x_out=np.zeros((2, 2)))
     # non-Euclidean inputs, single-task and Cartesian
     words = ["hello", "world", "this", "is", "gpnova", "gaussian"]
@@ -7999,3 +7999,569 @@ def test_small_cross_covariances_never_reach_the_cluster(client, monkeypatch):
     del gp
     gc.collect()
     client.run(lambda: None)
+
+
+def _score_kernel(a, b, h):
+    return h[0] * np.exp(-0.5 * (np.abs(a[:, None, 0] - b[None, :, 0]) / h[1]) ** 2)
+
+
+def test_crps_and_nlpd_formulas_match_their_definitions():
+    from scipy.integrate import quad
+    from scipy.stats import norm
+    y = np.array([0., 1.3, -4., 10., 0.5])
+    mu = np.array([0., 0.2, 1., 0., 0.5])
+    sigma = np.array([1., 0.7, 0.3, 2., 0.05])
+    # the definition of the CRPS: the integral of (F(t) - 1{t >= y})^2 over t
+    reference = []
+    for a, m, s in zip(y, mu, sigma):
+        pieces = np.unique([min(a, m - 12 * s), m, a, max(a, m + 12 * s)])
+        reference.append(sum(quad(lambda t: (norm.cdf(t, m, s) - (t >= a)) ** 2, lo, hi, limit=200)[0]
+                             for lo, hi in zip(pieces[:-1], pieces[1:])))
+    mean, standard_error = GP._crps_s(y, mu, sigma)
+    assert np.isclose(mean, np.mean(reference), rtol=1e-7)
+    assert np.isclose(standard_error, np.std(reference, ddof=1) / np.sqrt(5), rtol=1e-7)
+    assert np.allclose(GP._nlpd_s(y, mu, sigma ** 2), -norm.logpdf(y, mu, sigma), rtol=1e-12)
+
+
+def test_crps_at_zero_variance_is_the_absolute_error_and_nlpd_raises():
+    y, mu = np.array([1., 0., 3.]), np.array([0., 0., 1.])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no division by zero on the way
+        mean, standard_error = GP._crps_s(y, mu, np.zeros(3))
+    assert np.isclose(mean, 1.) and np.isclose(standard_error, 1. / np.sqrt(3))
+    # only the points that have variance use the formula
+    assert np.allclose(GP._crps_s(y, mu, np.array([0., 1., 0.]))[0], (1. + 0.23369497725510913 + 2.) / 3.)
+    with pytest.raises(ValueError, match="nlpd: undefined because the posterior variance is zero"):
+        GP._nlpd_s(y, mu, np.array([1., 0., 1.]))
+
+
+def test_crps_standard_error_of_a_single_pair_is_undefined():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mean, standard_error = GP._crps_s(np.array([1.]), np.array([0.]), np.array([1.]))
+    assert mean > 0. and np.isnan(standard_error)
+
+
+def test_scores_use_the_predictive_variance_unless_told_otherwise():
+    from scipy.stats import norm
+    rng = np.random.default_rng(0)
+    h, noise = np.array([1., 0.3]), 0.1
+    rows = []
+    for _ in range(10):
+        # data drawn from exactly the model scored, so the predictive distribution is the true one
+        x = rng.uniform(0, 3, (260, 1))
+        f = np.linalg.cholesky(_score_kernel(x, x, h) + 1e-10 * np.eye(260)) @ rng.standard_normal(260)
+        y = f + rng.normal(0, np.sqrt(noise), 260)
+        gp = GP(x[:60], y[:60], init_hyperparameters=h, noise_variances=np.full(60, noise),
+                kernel_function=_score_kernel)
+        xt, yt, ft = x[60:], y[60:], f[60:]
+        m = gp.posterior_mean(xt)["m(x)"]
+        latent = gp.posterior_covariance(xt)["v(x)"]
+        predictive = latent + noise
+
+        assert np.isclose(gp.nlpd(xt, yt), -norm.logpdf(yt, m, np.sqrt(predictive)).mean())
+        assert np.isclose(gp.nlpd(xt, yt, add_noise=False), -norm.logpdf(yt, m, np.sqrt(latent)).mean())
+        assert np.allclose(gp.crps(xt, yt), GP._crps_s(yt, m, np.sqrt(predictive)))
+        assert np.allclose(gp.crps(xt, yt, add_noise=False), GP._crps_s(yt, m, np.sqrt(latent)))
+        baseline = -norm.logpdf(yt, np.mean(gp.y_data), np.std(gp.y_data)).mean()
+        assert np.isclose(gp.msll(xt, yt), gp.nlpd(xt, yt) - baseline)
+        assert np.isclose(gp.msll(xt, yt, add_noise=False), gp.nlpd(xt, yt, add_noise=False) - baseline)
+        rows.append([gp.nlpd(xt, yt), gp.nlpd(xt, yt, add_noise=False),
+                     gp.crps(xt, yt)[0], gp.crps(xt, yt, add_noise=False)[0],
+                     gp.nlpd(xt, ft), gp.nlpd(xt, ft, add_noise=False),
+                     np.mean((yt - m) ** 2 / predictive)])
+    r = np.mean(rows, axis=0)
+    # proper scores prefer the distribution the targets came from
+    assert r[0] < r[1] and r[2] < r[3]  # noisy targets: the predictive variance
+    assert r[5] < r[4]  # noise-free targets: the latent variance
+    assert abs(r[6] - 1.) < 0.2  # and it is calibrated
+
+
+def test_scores_in_every_multi_task_mode():
+    from scipy.stats import norm
+    rng = np.random.default_rng(1)
+    x = np.sort(rng.uniform(0, 3, (30, 1)), axis=0)
+    y = np.c_[np.sin(x[:, 0]), np.cos(x[:, 0])] + rng.normal(0, 0.1, (30, 2))
+    xt = rng.uniform(0, 3, (8, 1))
+    yt = np.c_[np.sin(xt[:, 0]), np.cos(xt[:, 0])] + rng.normal(0, 0.1, (8, 2))
+    gps = {"independent": GP(x, y, init_hyperparameters=np.array([1., 0.5]), noise_variances=np.full(30, 0.01),
+                             kernel_function=_score_kernel),
+           "cartesian": GP(x, y, init_hyperparameters=np.array([1., 0.5]), noise_variances=np.full((30, 2), 0.01),
+                           kernel_function=_score_kernel, multi_task_mode="cartesian"),
+           "kronecker": GP(x, y, noise_variances=np.full(30, 0.01), multi_task_mode="kronecker")}
+    for mode, gp in gps.items():
+        m = gp.posterior_mean(xt)["m(x)"]
+        for add_noise in (True, False):
+            v = gp.posterior_covariance(xt, add_noise=add_noise)["v(x)"]
+            assert m.shape == v.shape == yt.shape, mode
+            assert np.isclose(gp.nlpd(xt, yt, add_noise=add_noise), -norm.logpdf(yt, m, np.sqrt(v)).mean()), mode
+            assert np.allclose(gp.crps(xt, yt, add_noise=add_noise), GP._crps_s(yt, m, np.sqrt(v))), mode
+        assert np.all(gp.posterior_covariance(xt, add_noise=True)["v(x)"]
+                      > gp.posterior_covariance(xt)["v(x)"]), mode
+
+
+_ALL_SCORES = ("crps", "rmse", "nrmse", "nlpd", "r2", "picp", "interval_score", "mae", "mape", "msll")
+
+
+def test_every_score_accepts_a_single_column_y_test():
+    x, y = np.linspace(0, 3, 20)[:, None], np.sin(np.linspace(0, 3, 20))
+    xt = np.linspace(0.1, 2.9, 50)[:, None]
+    yt = np.sin(xt[:, 0]) + 0.1 * np.cos(17 * xt[:, 0])
+    gp = GP(x, y, init_hyperparameters=np.array([1., 0.5]), noise_variances=np.full(20, 0.01),
+            kernel_function=_score_kernel)
+    for score in _ALL_SCORES:
+        assert getattr(gp, score)(xt, yt[:, None]) == getattr(gp, score)(xt, yt), score
+    # picp used to broadcast (V, 1) against (V) to (V, V) without a word
+    assert 0.5 < gp.picp(xt, yt[:, None]) == gp.picp(xt, yt)
+    assert gp.coverage_curve(xt, yt[:, None]) == gp.coverage_curve(xt, yt)
+    # array-likes too
+    assert gp.rmse(xt, yt.tolist()) == gp.rmse(xt, yt)
+
+
+def test_scores_reject_a_y_test_of_the_wrong_shape():
+    x = np.linspace(0, 3, 20)[:, None]
+    y = np.c_[np.sin(x[:, 0]), np.cos(x[:, 0])]
+    xt, h = np.linspace(0.1, 2.9, 5)[:, None], np.array([1., 0.5])
+    single = GP(x, y[:, 0], init_hyperparameters=h, noise_variances=np.full(20, 0.01), kernel_function=_score_kernel)
+    independent = GP(x, y, init_hyperparameters=h, noise_variances=np.full(20, 0.01), kernel_function=_score_kernel)
+    cartesian = GP(x, y, init_hyperparameters=h, noise_variances=np.full((20, 2), 0.01), kernel_function=_score_kernel,
+                   multi_task_mode="cartesian")
+    kronecker = GP(x, y, noise_variances=np.full(20, 0.01), multi_task_mode="kronecker")
+    wrong = {single: [np.zeros(4), np.zeros((5, 2)), np.zeros((1, 5))]}
+    for gp in (independent, cartesian, kronecker):
+        # an output axis is never guessed: not (V), not (V, 1), not the wrong outputs, not (No, V)
+        wrong[gp] = [np.zeros(5), np.zeros((5, 1)), np.zeros((5, 3)), np.zeros((4, 2)), np.zeros((2, 5)), np.zeros(10)]
+    for gp, shapes in wrong.items():
+        for y_test in shapes:
+            for score in _ALL_SCORES:
+                with pytest.raises(ValueError, match=rf"{score}: y_test has shape"):
+                    getattr(gp, score)(xt, y_test)
+    # one prediction point with several outputs is (1, No), not (No)
+    assert np.isfinite(independent.nlpd(xt[:1], np.zeros((1, 2))))
+    with pytest.raises(ValueError, match="expects \\(1, 2\\)"):
+        independent.nlpd(xt[:1], np.zeros(2))
+
+
+def test_scores_of_all_multi_task_modes_are_the_cartesian_gps():
+    """Independent outputs are the Cartesian GP with a delta kernel between outputs, Kronecker
+    outputs the one with the np.kron kernel; so are their scores, metric by metric."""
+    rng = np.random.default_rng(3)
+    x = rng.random((15, 2))
+    y = np.column_stack([np.sin(3 * x[:, 0]), np.cos(2 * x[:, 1]) + 5., x[:, 0] * x[:, 1] - 3.])
+    noise, h = 0.01 * (rng.random(15) + 0.5), np.array([1.2, 0.5, 0.7])
+    xp = rng.random((4, 2))
+    yp = np.column_stack([np.sin(3 * xp[:, 0]), np.cos(2 * xp[:, 1]) + 5., xp[:, 0] * xp[:, 1] - 3.])
+    ind = GP(x, y, h, noise_variances=noise, kernel_function=_input_kernel)
+    cart_delta = GP(x, y, h, noise_variances=np.tile(noise[:, None], (1, 3)), kernel_function=_delta_cartesian_kernel,
+                    multi_task_mode="cartesian")
+
+    x_k, y_k, noise_k = _kron_data()
+    xp_k = np.random.default_rng(2).random((5, 2))
+    yp_k = np.sin(3 * xp_k[:, :1]) + 0.1 * np.arange(12)[None, :]
+    h_k = np.array([1.3, 0.4, 0.6, 1.5, 2.0, 0.02, 0.3])
+    kron = GP(x_k, y_k, h_k, noise_variances=noise_k, kernel_function=_kron_factors, multi_task_mode="kronecker")
+    cart_kron = GP(x_k, y_k, h_k, noise_variances=np.tile(noise_k[:, None], (1, 12)),
+                   kernel_function=_kron_cartesian_kernel, multi_task_mode="cartesian")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the mean of a heteroscedastic noise, in all of them
+        for a, b, xt, yt in ((ind, cart_delta, xp, yp), (kron, cart_kron, xp_k, yp_k)):
+            for score in _ALL_SCORES:
+                assert np.allclose(getattr(a, score)(xt, yt), getattr(b, score)(xt, yt), rtol=1e-8, atol=1e-10), score
+            for score in ("crps", "nlpd", "msll"):
+                assert np.allclose(getattr(a, score)(xt, yt, add_noise=False),
+                                   getattr(b, score)(xt, yt, add_noise=False), rtol=1e-8, atol=1e-10), score
+            assert np.isclose(a.mpiw(xt), b.mpiw(xt), rtol=1e-8)
+            assert a.coverage_curve(xt, yt) == b.coverage_curve(xt, yt)
+
+
+def test_independent_scores_pool_the_single_task_gps():
+    rng = np.random.default_rng(4)
+    x = rng.uniform(0, 3, (30, 1))
+    y = np.c_[np.sin(x[:, 0]), 10. * np.cos(x[:, 0]) + 7.] + rng.normal(0, 0.1, (30, 2))
+    xt = rng.uniform(0, 3, (12, 1))
+    yt = np.c_[np.sin(xt[:, 0]), 10. * np.cos(xt[:, 0]) + 7.] + rng.normal(0, 0.1, (12, 2))
+    h, noise = np.array([1., 0.5]), np.full(30, 0.01)
+    both = GP(x, y, h, noise_variances=noise, kernel_function=_score_kernel)
+    gps = [GP(x, y[:, j], h, noise_variances=noise, kernel_function=_score_kernel) for j in range(2)]
+    # the scores that are averages over the pairs are the average of the outputs' scores
+    for score in ("nlpd", "picp", "interval_score", "mae", "mape", "msll"):
+        assert np.isclose(getattr(both, score)(xt, yt), np.mean([getattr(g, score)(xt, yt[:, j])
+                                                                 for j, g in enumerate(gps)]), rtol=1e-8), score
+    assert np.isclose(both.crps(xt, yt)[0], np.mean([g.crps(xt, yt[:, j])[0] for j, g in enumerate(gps)]), rtol=1e-8)
+    assert np.isclose(both.mpiw(xt), np.mean([g.mpiw(xt) for g in gps]), rtol=1e-8)
+    # the mean squared error too, and with it the RMSE
+    assert np.isclose(both.rmse(xt, yt) ** 2, np.mean([g.rmse(xt, yt[:, j]) ** 2 for j, g in enumerate(gps)]), rtol=1e-8)
+    assert np.isclose(both.nrmse(xt, yt), both.rmse(xt, yt) / (yt.max() - yt.min()), rtol=1e-12)
+
+
+def test_r2_and_msll_compare_each_output_with_its_own_level():
+    """Pooling two outputs at different levels would credit a model for those levels alone."""
+    rng = np.random.default_rng(5)
+    x = rng.uniform(0, 3, (20, 1))
+    y = np.c_[rng.normal(0, 1, 20), rng.normal(1000, 1, 20)]
+    xt = rng.uniform(0, 3, (10, 1))
+    yt = np.c_[rng.normal(0, 1, 10), rng.normal(1000, 1, 10)]
+    # a kernel that knows nothing: the prediction is each output's training average
+    gp = GP(x, y, np.array([1e-12, 0.1]), noise_variances=np.full(20, 1.), kernel_function=_score_kernel)
+    assert np.allclose(gp.posterior_mean(xt)["m(x)"], y.mean(axis=0), atol=1e-6)
+    assert gp.r2(xt, yt) < 0.5  # around one grand mean this would be 0.99999...
+    assert 1. - np.sum((yt - gp.posterior_mean(xt)["m(x)"]) ** 2) / np.sum((yt - yt.mean()) ** 2) > 0.999
+    assert np.isclose(gp.r2(xt, yt), 1. - np.sum((yt - gp.posterior_mean(xt)["m(x)"]) ** 2)
+                      / np.sum((yt - yt.mean(axis=0)) ** 2), rtol=1e-12)
+    baseline = GP._nlpd_s(yt, np.tile(y.mean(axis=0), (10, 1)), np.tile(y.var(axis=0), (10, 1)))
+    assert np.isclose(gp.msll(xt, yt), gp.nlpd(xt, yt) - np.mean(baseline), rtol=1e-12)
+    assert abs(gp.msll(xt, yt)) < 0.5  # no better than the baseline, which it is, up to the noise model
+
+
+def test_cartesian_scores_skip_unobserved_outputs_and_only_there():
+    from scipy.stats import norm
+    rng = np.random.default_rng(6)
+    x = rng.uniform(0, 3, (25, 1))
+    y = np.c_[np.sin(x[:, 0]), np.cos(x[:, 0]) + 4.] + rng.normal(0, 0.1, (25, 2))
+    y[::4, 1] = np.nan
+    noise = np.full((25, 2), 0.01)
+    noise[::4, 1] = np.nan
+    h = np.array([1., 0.5])
+    gp = GP(x, y, h, noise_variances=noise, kernel_function=_score_kernel, multi_task_mode="cartesian")
+    xt = rng.uniform(0, 3, (10, 1))
+    yt = np.c_[np.sin(xt[:, 0]), np.cos(xt[:, 0]) + 4.] + rng.normal(0, 0.1, (10, 2))
+    yt[1, 0] = yt[3, 1] = yt[4, 1] = np.nan
+    seen = ~np.isnan(yt)
+    m = gp.posterior_mean(xt)["m(x)"]
+    v = gp.posterior_covariance(xt, add_noise=True)["v(x)"]
+    assert np.isclose(gp.nlpd(xt, yt), -norm.logpdf(yt[seen], m[seen], np.sqrt(v[seen])).mean(), rtol=1e-12)
+    assert np.isclose(gp.rmse(xt, yt), np.sqrt(np.mean((yt[seen] - m[seen]) ** 2)), rtol=1e-12)
+    half = norm.ppf(0.975) * np.sqrt(v[seen])
+    # a NaN would otherwise count as outside the interval
+    assert gp.picp(xt, yt) == np.mean(np.abs(yt[seen] - m[seen]) <= half)
+    assert np.isclose(gp.r2(xt, yt), 1. - np.sum((yt[seen] - m[seen]) ** 2) / np.sum((yt - np.nanmean(yt, axis=0))[seen] ** 2))
+    for score in _ALL_SCORES:
+        assert np.all(np.isfinite(getattr(gp, score)(xt, yt))), score
+        with pytest.raises(ValueError, match=f"{score}: y_test has no observed values"):
+            getattr(gp, score)(xt, np.full((10, 2), np.nan))
+
+    # nowhere else is NaN a missing output, as in training
+    full = np.nan_to_num(y)
+    others = [GP(x, full[:, 0], h, noise_variances=np.full(25, 0.01), kernel_function=_score_kernel),
+              GP(x, full, h, noise_variances=np.full(25, 0.01), kernel_function=_score_kernel),
+              GP(x, full, noise_variances=np.full(25, 0.01), multi_task_mode="kronecker")]
+    for other, y_test in zip(others, (yt[:, 0], yt, yt)):
+        for score in _ALL_SCORES:
+            with pytest.raises(ValueError, match=f"{score}: y_test contains NaN"):
+                getattr(other, score)(xt, y_test)
+
+
+def test_msll_baseline_of_outputs_with_too_little_training_data():
+    """No observations: the overall mean and variance. No variance of its own: the overall variance."""
+    rng = np.random.default_rng(7)
+    x = rng.uniform(0, 3, (12, 1))
+    y = np.c_[rng.normal(0, 1, 12), np.full(12, np.nan), np.full(12, np.nan)]
+    y[0, 1] = 5.
+    noise = np.where(np.isnan(y), np.nan, 0.01)
+    gp = GP(x, y, np.array([1., 0.5]), noise_variances=noise, kernel_function=_score_kernel, multi_task_mode="cartesian")
+    seen = y[~np.isnan(y)]
+    means, variances = gp._output_baseline(np.array([0, 1, 2]))
+    assert np.allclose(means, [y[:, 0].mean(), 5., seen.mean()])
+    assert np.allclose(variances, [y[:, 0].var(), seen.var(), seen.var()])
+    xt = rng.uniform(0, 3, (4, 1))
+    assert np.isfinite(gp.msll(xt, rng.normal(0, 1, (4, 3))))
+
+
+def test_plot_observed_vs_predicted_in_every_shape():
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    x = np.linspace(0, 3, 20)[:, None]
+    y = np.c_[np.sin(x[:, 0]), np.cos(x[:, 0])]
+    xt = np.linspace(0.1, 2.9, 5)[:, None]
+    yt = np.c_[np.sin(xt[:, 0]), np.cos(xt[:, 0])]
+    h = np.array([1., 0.5])
+    single = GP(x, y[:, 0], h, noise_variances=np.full(20, 0.01), kernel_function=_score_kernel)
+    single.plot_observed_vs_predicted(xt, yt[:, :1])
+    multi = GP(x, y, h, noise_variances=np.full(20, 0.01), kernel_function=_score_kernel)
+    multi.plot_observed_vs_predicted(xt, yt)
+    cartesian = GP(x, y, h, noise_variances=np.full((20, 2), 0.01), kernel_function=_score_kernel,
+                   multi_task_mode="cartesian")
+    yt[0, 0] = np.nan
+    fig, ax = plt.subplots()
+    cartesian.plot_observed_vs_predicted(xt, yt, ax=ax)
+    assert np.all(np.isfinite(ax.get_xlim()))
+    with pytest.raises(ValueError, match="plot_observed_vs_predicted: y_test has shape"):
+        single.plot_observed_vs_predicted(xt, yt)
+    plt.close("all")
+
+
+def test_scores_of_the_requested_outputs():
+    """x_out scores the outputs the posterior methods would return, in that order."""
+    rng = np.random.default_rng(8)
+    x = rng.uniform(0, 3, (25, 1))
+    y = np.c_[np.sin(x[:, 0]), 5. * np.cos(x[:, 0]) + 3., x[:, 0]] + rng.normal(0, 0.1, (25, 3))
+    xt = rng.uniform(0, 3, (9, 1))
+    yt = np.c_[np.sin(xt[:, 0]), 5. * np.cos(xt[:, 0]) + 3., xt[:, 0]] + rng.normal(0, 0.1, (9, 3))
+    h, noise = np.array([1., 0.5]), np.full(25, 0.01)
+    independent = GP(x, y, h, noise_variances=noise, kernel_function=_score_kernel)
+    cartesian = GP(x, y, h, noise_variances=np.full((25, 3), 0.01), multi_task_mode="cartesian",
+                   kernel_function=lambda a, b, p: _score_kernel(a, b, p) * (a[:, -1][:, None] == b[:, -1][None, :]))
+    kronecker = GP(x, y, noise_variances=noise, multi_task_mode="kronecker")
+    # one output is that output's single-task GP, whichever shape holds it
+    one = np.array([1])
+    alone = GP(x, y[:, 1], h, noise_variances=noise, kernel_function=_score_kernel)
+    for gp in (independent, cartesian):
+        for score in _ALL_SCORES:
+            expected = getattr(alone, score)(xt, yt[:, 1])
+            assert np.allclose(getattr(gp, score)(xt, yt[:, 1:2], x_out=one), expected, rtol=1e-8), score
+            assert np.allclose(getattr(gp, score)(xt, yt[:, 1], x_out=one), expected, rtol=1e-8), score
+        assert np.isclose(gp.mpiw(xt, x_out=one), alone.mpiw(xt), rtol=1e-8)
+        assert gp.coverage_curve(xt, yt[:, 1], x_out=one) == alone.coverage_curve(xt, yt[:, 1])
+    for gp in (independent, cartesian, kronecker):
+        order = np.array([2, 0])
+        all_three = {s: getattr(gp, s)(xt, yt) for s in _ALL_SCORES}
+        for score in _ALL_SCORES:
+            # the columns follow x_out: reordering outputs and columns together changes nothing
+            assert np.allclose(getattr(gp, score)(xt, yt[:, order], x_out=order),
+                               getattr(gp, score)(xt, yt[:, order[::-1]], x_out=order[::-1]), rtol=1e-8), score
+            # and every output in x_out is the default
+            assert np.allclose(getattr(gp, score)(xt, yt, x_out=np.arange(3)), all_three[score], rtol=1e-8), score
+            # the columns that do not belong to x_out are refused
+            with pytest.raises(ValueError, match=f"{score}: y_test has shape"):
+                getattr(gp, score)(xt, yt, x_out=order)
+        # subsets really differ, so the arguments arrive
+        assert gp.rmse(xt, yt[:, [0]], x_out=np.array([0])) != gp.rmse(xt, yt[:, [1]], x_out=np.array([1]))
+        assert gp.mpiw(xt, x_out=order) > 0.
+        assert gp.nlpd(xt, yt[:, order], x_out=order, add_noise=False) != gp.nlpd(xt, yt[:, order], x_out=order)
+    # the scale problem x_out solves: the pooled RMSE is dominated by the largest output
+    rmse = [independent.rmse(xt, yt[:, j], x_out=np.array([j])) for j in range(3)]
+    assert np.isclose(independent.rmse(xt, yt) ** 2, np.mean(np.square(rmse)), rtol=1e-8)
+    # a single-task GP has no outputs to select
+    for score in _ALL_SCORES:
+        with pytest.raises(ValueError, match="this GP has a single output"):
+            getattr(alone, score)(xt, yt[:, 1], x_out=one)
+    with pytest.raises(ValueError, match="this GP has a single output"):
+        alone.mpiw(xt, x_out=one)
+
+
+def test_plot_observed_vs_predicted_of_the_requested_outputs():
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    x = np.linspace(0, 3, 20)[:, None]
+    y = np.c_[np.sin(x[:, 0]), np.cos(x[:, 0])]
+    xt = np.linspace(0.1, 2.9, 5)[:, None]
+    gp = GP(x, y, np.array([1., 0.5]), noise_variances=np.full(20, 0.01), kernel_function=_score_kernel)
+    gp.plot_observed_vs_predicted(xt, np.cos(xt[:, 0]), x_out=np.array([1]))
+    with pytest.raises(ValueError, match="plot_observed_vs_predicted: y_test has shape"):
+        gp.plot_observed_vs_predicted(xt, np.c_[np.cos(xt[:, 0]), np.cos(xt[:, 0])], x_out=np.array([1]))
+    plt.close("all")
+
+
+def _pairwise_task_noise(x, h):
+    """A noise variance per (input, output) pair, as the Cartesian mode's noise function sees them."""
+    return np.array([0.0025, 1.])[x[:, -1].astype(int)] * (1. + x[:, 0] / 10.)
+
+
+def test_a_cartesian_noise_function_gives_each_pair_its_noise():
+    """No averaging at any point: the function gets the (input, output) pairs of the test set."""
+    from scipy.stats import norm
+    rng = np.random.default_rng(9)
+    x = rng.uniform(0, 3, (40, 1))
+    y = np.c_[np.sin(x[:, 0]), np.cos(x[:, 0])] + rng.normal(0, 0.1, (40, 2))
+    xt = rng.uniform(0, 3, (10, 1))
+    yt = np.c_[np.sin(xt[:, 0]), np.cos(xt[:, 0])] + rng.normal(0, 0.1, (10, 2))
+    gp = GP(x, y, np.array([1., 0.5]), noise_function=_pairwise_task_noise, multi_task_mode="cartesian",
+            kernel_function=lambda a, b, p: _score_kernel(a, b, p) * (a[:, -1][:, None] == b[:, -1][None, :]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # in particular not the one about estimating the noise
+        m = gp.posterior_mean(xt)["m(x)"]
+        latent = gp.posterior_covariance(xt)["v(x)"]
+        noise = np.c_[0.0025 * (1. + xt[:, 0] / 10.), 1. + xt[:, 0] / 10.]
+        assert np.allclose(gp.posterior_covariance(xt, add_noise=True)["v(x)"], latent + noise)
+        assert np.isclose(gp.nlpd(xt, yt), -norm.logpdf(yt, m, np.sqrt(latent + noise)).mean(), rtol=1e-10)
+        assert np.isclose(gp.mpiw(xt), np.mean(2 * norm.ppf(0.975) * np.sqrt(latent + noise)), rtol=1e-10)
+        # one requested output gets only its own noise
+        assert np.isclose(gp.mpiw(xt, x_out=np.array([1])),
+                          np.mean(2 * norm.ppf(0.975) * np.sqrt(latent[:, 1] + noise[:, 1])), rtol=1e-10)
+        assert np.isclose(gp.nlpd(xt, yt[:, 1], x_out=np.array([1])),
+                          -norm.logpdf(yt[:, 1], m[:, 1], np.sqrt(latent[:, 1] + noise[:, 1])).mean(), rtol=1e-10)
+
+
+def _pair_kernel(a, b, h):
+    """Non-Euclidean [number, task] pairs."""
+    x1, x2 = np.array([p[0] for p in a]), np.array([p[0] for p in b])
+    t1, t2 = np.array([p[1] for p in a]), np.array([p[1] for p in b])
+    return h[0] * np.exp(-np.subtract.outer(x1, x2) ** 2 / h[1] ** 2) * (t1[:, None] == t2[None, :])
+
+
+def test_scores_on_a_non_euclidean_cartesian_gp():
+    from scipy.stats import norm
+    x = [float(a) for a in np.linspace(0, 3, 12)]
+    y = np.c_[np.sin(x), np.cos(x) + 3.]
+    xt = [0.4, 1.2, 2.1]
+    yt = np.c_[np.sin(xt), np.cos(xt) + 3.]
+    gp = GP(x, y, np.array([1., 1.]), noise_variances=np.full((12, 2), 0.01), kernel_function=_pair_kernel,
+            multi_task_mode="cartesian")
+    for score in _ALL_SCORES:
+        assert np.all(np.isfinite(getattr(gp, score)(xt, yt))), score
+        assert np.all(np.isfinite(getattr(gp, score)(xt, yt[:, 1], x_out=np.array([1])))), score
+    baseline = -norm.logpdf(yt, y.mean(axis=0), y.std(axis=0)).mean()
+    assert np.isclose(gp.msll(xt, yt), gp.nlpd(xt, yt) - baseline, rtol=1e-10)
+
+
+def _score_setups():
+    """Every kind of GP, with its test inputs and targets: (name, GP, y_test)."""
+    rng = np.random.default_rng(10)
+    x = rng.uniform(0, 3, (30, 1))
+    xt = rng.uniform(0, 3, (9, 1))
+    y = np.c_[np.sin(x[:, 0]), np.cos(x[:, 0]) + 3.] + rng.normal(0, 0.1, (30, 2))
+    yt = np.c_[np.sin(xt[:, 0]), np.cos(xt[:, 0]) + 3.] + rng.normal(0, 0.1, (9, 2))
+    h, noise = np.array([1., 0.5]), np.full(30, 0.01)
+    single = GP(x, y[:, 0], h, noise_variances=noise, kernel_function=_score_kernel)
+    independent = GP(x, y, h, noise_variances=noise, kernel_function=_score_kernel)
+    cartesian = GP(x, y, h, noise_variances=np.full((30, 2), 0.01), kernel_function=_cartesian_score_kernel,
+                   multi_task_mode="cartesian")
+    kronecker = GP(x, y, noise_variances=noise, multi_task_mode="kronecker")
+    return xt, [("single (V)", single, yt[:, 0]), ("single (V, 1)", single, yt[:, :1]),
+                ("independent", independent, yt), ("cartesian", cartesian, yt), ("kronecker", kronecker, yt)]
+
+
+def _cartesian_score_kernel(a, b, h):
+    return _score_kernel(a, b, h) * (a[:, -1][:, None] == b[:, -1][None, :])
+
+
+def test_every_metric_returns_what_it_promises_in_every_setup():
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    xt, setups = _score_setups()
+    for name, gp, yt in setups:
+        for score in ("rmse", "nrmse", "nlpd", "r2", "picp", "interval_score", "mae", "mape", "msll"):
+            value = getattr(gp, score)(xt, yt)
+            assert np.isscalar(value) and np.isfinite(value), (name, score)
+        assert np.isscalar(gp.mpiw(xt)) and np.isfinite(gp.mpiw(xt)), name
+        crps = gp.crps(xt, yt)
+        assert isinstance(crps, tuple) and len(crps) == 2 and np.all(np.isfinite(crps)), name
+        curve = gp.coverage_curve(xt, yt)
+        assert isinstance(curve, dict) and set(curve) == {"target_coverage", "measured_coverage"}, name
+        assert gp.plot_observed_vs_predicted(xt, yt) is None, name
+    plt.close("all")
+
+
+def test_undefined_scores_raise_instead_of_returning_infinities():
+    xt, setups = _score_setups()
+    for name, gp, yt in setups:
+        # a constant, in every output
+        constant = np.full_like(yt, 1.5)
+        with pytest.raises(ValueError, match="r2: undefined"):
+            gp.r2(xt, constant)
+        # one test point: nothing to vary
+        with pytest.raises(ValueError, match="r2: undefined"):
+            gp.r2(xt[:1], yt[:1])
+        with pytest.raises(ValueError, match="nrmse: undefined"):
+            gp.nrmse(xt, constant)
+        zero = yt.copy()
+        zero[0] = 0.
+        with pytest.raises(ValueError, match="mape: undefined"):
+            gp.mape(xt, zero)
+        assert np.isfinite(gp.mae(xt, zero))
+        # what is defined for one test point still works
+        for score in ("rmse", "mae", "mape", "nlpd", "msll", "picp", "interval_score"):
+            assert np.isfinite(getattr(gp, score)(xt[:1], yt[:1])), (name, score)
+        mean, standard_error = gp.crps(xt[:1], yt[:1])
+        assert np.isfinite(mean)
+        if yt.ndim == 1 or yt.shape[1] == 1: assert np.isnan(standard_error)
+        else: assert np.isfinite(standard_error)
+    # one output that varies is enough for R2, and two levels are a range
+    _, setups = _score_setups()
+    _, independent, yt = setups[2]
+    partly = yt.copy()
+    partly[:, 1] = 1.5
+    assert np.isfinite(independent.r2(xt, partly))
+    assert np.isfinite(independent.nrmse(xt[:1], yt[:1]))
+
+
+def test_a_variance_of_zero_has_no_density():
+    x = np.linspace(0, 3, 10)[:, None]
+    # no prior variance at all: the posterior variance is exactly zero, and only the noise remains
+    gp = GP(x, np.sin(x[:, 0]), np.array([0., 0.5]), noise_variances=np.full(10, 0.01), kernel_function=_score_kernel)
+    xt, yt = x[:3] + 0.1, np.sin(x[:3, 0] + 0.1)
+    assert np.all(gp.posterior_covariance(xt)["v(x)"] == 0.)
+    assert np.isfinite(gp.nlpd(xt, yt))
+    with pytest.raises(ValueError, match="nlpd: undefined because the posterior variance"):
+        gp.nlpd(xt, yt, add_noise=False)
+    with pytest.raises(ValueError, match="msll: undefined because the posterior variance"):
+        gp.msll(xt, yt, add_noise=False)
+    # the CRPS of a point mass is the absolute error
+    assert np.isclose(gp.crps(xt, yt, add_noise=False)[0], gp.mae(xt, yt))
+    # training targets without variance give the baseline none
+    constant = GP(x, np.full(10, 2.), np.array([1., 0.5]), noise_variances=np.full(10, 0.01),
+                  kernel_function=_score_kernel)
+    with pytest.raises(ValueError, match="msll: undefined because the variance of the training targets"):
+        constant.msll(xt, yt)
+
+
+def test_scores_reject_what_is_not_a_test_set():
+    xt, setups = _score_setups()
+    for name, gp, yt in setups:
+        infinite = np.array(yt, dtype=float)
+        infinite[0] = np.inf
+        strings = np.full(yt.shape, "a")
+        for score in _ALL_SCORES:
+            with pytest.raises(ValueError, match=f"{score}: y_test contains infinite values"):
+                getattr(gp, score)(xt, infinite)
+            with pytest.raises(ValueError, match=f"{score}: y_test must be a numeric array"):
+                getattr(gp, score)(xt, strings)
+            # no test points
+            with pytest.raises(ValueError, match=f"{score}: x_test is empty"):
+                getattr(gp, score)(xt[:0], yt[:0])
+            # fewer targets than points
+            with pytest.raises(ValueError, match=f"{score}: y_test has shape"):
+                getattr(gp, score)(xt, yt[:3])
+        with pytest.raises(ValueError, match="mpiw: x_test is empty"):
+            gp.mpiw(xt[:0])
+
+
+def test_interval_metrics_reject_a_level_that_is_not_one():
+    xt, setups = _score_setups()
+    _, gp, yt = setups[0]
+    for interval in (0., 1., 1.5, -0.1, np.nan):
+        for metric, arguments in (("picp", (xt, yt)), ("mpiw", (xt,)), ("interval_score", (xt, yt))):
+            with pytest.raises(ValueError, match=f"{metric}: the interval must be"):
+                getattr(gp, metric)(*arguments, interval=interval)
+    with pytest.raises(ValueError, match="picp: the interval must be"):
+        gp.coverage_curve(xt, yt, intervals=np.array([0.5, 1.]))
+
+
+def test_mpiw_is_the_width_of_the_intervals_of_the_other_metrics():
+    from scipy.stats import norm
+    xt, setups = _score_setups()
+    for name, gp, yt in setups:
+        for interval in (0.5, 0.95):
+            v = gp.posterior_covariance(xt, add_noise=True)["v(x)"]
+            width = np.mean(2 * norm.ppf(1 - (1 - interval) / 2) * np.sqrt(v))
+            assert np.isclose(gp.mpiw(xt, interval=interval), width, rtol=1e-12), name
+            # the interval score of a target that is always inside is the width alone
+            m = gp.posterior_mean(xt)["m(x)"]
+            assert np.isclose(gp.interval_score(xt, m, interval=interval), width, rtol=1e-12), name
+        assert gp.mpiw(xt) > gp.mpiw(xt, interval=0.5) > 0., name
+
+
+def test_x_out_is_an_output_index_in_every_mode():
+    """Tasks are discrete objects: a prediction between them is a single-task GP with the task as an input."""
+    xt, setups = _score_setups()
+    for name, gp, yt in setups[2:]:
+        for bad in (0.5, 1, [0.5], [1.5], [-1], [2], [99], [np.nan], [np.inf], [], [[0, 1]], ["a"], [True]):
+            for method in ("posterior_mean", "posterior_covariance", "gp_relative_information_entropy"):
+                with pytest.raises(ValueError, match="selects outputs by index"):
+                    getattr(gp, method)(xt, x_out=bad)
+            if name != "kronecker":  # which rejects the entropy altogether
+                with pytest.raises(ValueError, match="selects outputs by index"):
+                    gp.gp_entropy(xt, x_out=bad)
+            with pytest.raises(ValueError, match="selects outputs by index"):
+                gp.nlpd(xt, yt, x_out=bad)
+            with pytest.raises(ValueError, match="selects outputs by index"):
+                gp.mpiw(xt, x_out=bad)
+        # whole numbers in a float array are indices, and lists are arrays
+        assert gp.posterior_mean(xt, x_out=[1.])["x_out"].tolist() == [1]
+        assert gp.posterior_mean(xt, x_out=[1.])["x_out"].dtype.kind == "i"
+        assert np.allclose(gp.posterior_mean(xt, x_out=[1, 0])["m(x)"], gp.posterior_mean(xt)["m(x)"][:, [1, 0]])
+        assert gp.posterior_mean(xt)["x_out"].tolist() == [0, 1]
