@@ -1082,7 +1082,7 @@ class GP:
               accept_only_if_improved=True):
 
         """
-        This function finds the maximum of the log marginal likelihood and therefore trains the GP (synchronously).
+        This function finds the maximum of the log marginal likelihood and therefore trains the GP (synchronously or asynchronously).
         This can be done on a remote cluster/computer by specifying the method to be ``hgdl`` and
         providing a dask client. Methods ``hgdl``, ``mcmc``, ``adam``, and ``bo`` can also be run
         asynchronously.
