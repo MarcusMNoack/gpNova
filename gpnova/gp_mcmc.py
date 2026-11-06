@@ -152,6 +152,40 @@ def resolve_log_scale(log_scale, bounds, custom_proposals=False):
     return mask
 
 
+#: The keys of ``GP.train``'s ``mcmc_args`` and their defaults.
+MCMC_ARGS_DEFAULTS = {"prior": None,
+                      "prior_args": None,
+                      "proposal_distributions": "normal",
+                      "burn_in": 0.5,
+                      "break_condition": "default",
+                      "seed": None,
+                      "log_scale": "auto"}
+
+
+def resolve_mcmc_args(mcmc_args):
+    """``GP.train``'s ``mcmc_args`` validated, with every key present.
+
+    An unknown key raises, so a misspelled setting cannot be silently ignored. The result
+    has only known keys, so resolving it again changes nothing.
+    """
+    if mcmc_args is None: mcmc_args = {}
+    if not isinstance(mcmc_args, dict):
+        raise ValueError(f"mcmc_args must be a dict or None, got {type(mcmc_args).__name__}")
+    unknown = sorted(set(mcmc_args) - set(MCMC_ARGS_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown mcmc_args key(s) {unknown}; recognized are {sorted(MCMC_ARGS_DEFAULTS)}. "
+                         "Data for a custom prior goes under 'prior_args'.")
+    a = {**MCMC_ARGS_DEFAULTS, **mcmc_args}
+    if a["prior"] is not None and not callable(a["prior"]):
+        raise ValueError("mcmc_args['prior'] must be a callable f(hps, bounds, prior_args) or None")
+    if not 0. <= a["burn_in"] < 1.:
+        raise ValueError(f"mcmc_args['burn_in'] must be a fraction in [0, 1), got {a['burn_in']}")
+    if not (a["break_condition"] is None or callable(a["break_condition"])
+            or (isinstance(a["break_condition"], str) and a["break_condition"] == "default")):
+        raise ValueError("mcmc_args['break_condition'] must be 'default', None or a callable")
+    return a
+
+
 def summarize(trace, burn_in=0.5):
     """The summary :py:meth:`gpMCMC.run_mcmc` returns, built from a trace.
 

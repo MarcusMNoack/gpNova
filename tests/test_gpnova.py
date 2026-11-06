@@ -5282,16 +5282,58 @@ def test_train_mcmc_arguments():
     for _ in range(2):
         gp.set_hyperparameters(np.array([1., 1., 1.]))
         trained.append(gp.train(hyperparameter_bounds=bounds, method="mcmc", max_iter=300,
-                                mcmc_break_condition=None, mcmc_seed=3, mcmc_burn_in=0.2))
+                                mcmc_args={"break_condition": None, "seed": 3, "burn_in": 0.2}))
     assert len(gp.mcmc_info["x"]) == 300 and gp.mcmc_info["burn in"] == 60
     assert np.array_equal(trained[0], trained[1])
-    for bad in ({"mcmc_burn_in": 1.5}, {"mcmc_break_condition": "sometimes"}):
-        try:
-            gp.train(hyperparameter_bounds=bounds, method="mcmc", max_iter=5, **bad)
-        except AssertionError:
-            pass
-        else:
-            raise AssertionError(f"{bad} must be rejected")
+    for bad, message in (({"burn_in": 1.5}, "burn_in"), ({"break_condition": "sometimes"}, "break_condition"),
+                         ({"prior": "flat"}, "prior"), ({"burnin": 0.2}, "Unknown mcmc_args key")):
+        with pytest.raises(ValueError, match=message):
+            gp.train(hyperparameter_bounds=bounds, method="mcmc", max_iter=5, mcmc_args=bad)
+    # checked whatever the method, before any work: a typo never passes silently
+    with pytest.raises(ValueError, match=r"Unknown mcmc_args key\(s\) \['seeed'\]"):
+        gp.train(hyperparameter_bounds=bounds, method="local", mcmc_args={"seeed": 1})
+    with pytest.raises(ValueError, match="must be a dict"):
+        gp.train(hyperparameter_bounds=bounds, method="mcmc", mcmc_args=[("seed", 1)])
+
+
+def test_mcmc_args_reach_the_sampler():
+    """prior and prior_args, proposal_distributions and log_scale arrive where they belong,
+    synchronously and through the asynchronous actor's constructor."""
+    from gpnova.gp_mcmc import resolve_mcmc_args, MCMC_ARGS_DEFAULTS, ProposalDistribution
+    assert resolve_mcmc_args(None) == MCMC_ARGS_DEFAULTS
+    resolved = resolve_mcmc_args({"seed": 1})
+    assert resolve_mcmc_args(resolved) == resolved, "resolving twice changes nothing"
+
+    gp = _tiny_gp()
+    bounds = np.array([[0.01, 10.]] * 3)
+    seen = []
+
+    def prior(hps, b, prior_args):
+        seen.append(prior_args)
+        return 0. if np.all((hps >= b[:, 0]) & (hps <= b[:, 1])) else -np.inf
+    gp.train(hyperparameter_bounds=bounds, method="mcmc", max_iter=20,
+             mcmc_args={"prior": prior, "prior_args": {"scale": 2.}, "break_condition": None, "seed": 0})
+    assert seen and all(a == {"scale": 2.} for a in seen)
+
+    # a list of custom proposals is accepted as proposal_distributions
+    pd = ProposalDistribution([0, 1, 2], init_prop_Sigma=np.eye(3) * 0.01)
+    gp.train(hyperparameter_bounds=bounds, method="mcmc", max_iter=20,
+             mcmc_args={"proposal_distributions": [pd], "break_condition": None, "seed": 0})
+    assert len(gp.mcmc_info["x"]) == 20
+
+
+def test_bo_and_mcmc_log_scale_take_the_same_values():
+    """'auto' is the guess, None and False mean none, True all -- in bo_args as in mcmc_args."""
+    from gpnova.gp_bo import _LogAffineTransform
+    from gpnova.gp_mcmc import resolve_log_scale
+    bounds = np.array([[1., 100.], [-1., 1.]])
+    for value, expected in (("auto", [True, False]), (None, [False, False]), (False, [False, False])):
+        assert list(_LogAffineTransform(bounds, log_scale=value).log_mask) == expected
+        mask = resolve_log_scale(value, bounds)
+        assert ([False, False] if mask is None else list(mask)) == expected
+    assert list(_LogAffineTransform(bounds).log_mask) == [True, False], "'auto' is the default"
+    with pytest.raises(ValueError, match="log_scale must be 'auto'"):
+        _LogAffineTransform(bounds, log_scale="yes")
 
 
 def test_mcmc_proposal_learns_the_posterior_shape():

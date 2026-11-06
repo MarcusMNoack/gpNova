@@ -60,16 +60,21 @@ class _LogAffineTransform:
     parameter over bounds [0.1, 100], logging turned the searched surface from a clean
     quadratic into a flat-then-explosive one and cost roughly half a unit of median
     error against no error at all. That is the sort of hyperparameter a custom kernel
-    introduces, so ``log_scale`` overrides the guess: ``True``/``False`` for all
-    dimensions, or a per-dimension sequence of booleans.
+    introduces, so ``log_scale`` overrides the guess (``"auto"``): ``True`` for all
+    dimensions, ``False``/``None`` for none, or a per-dimension sequence of booleans --
+    the values ``mcmc_args['log_scale']`` takes.
     """
 
-    def __init__(self, bounds, log_scale=None):
+    def __init__(self, bounds, log_scale="auto"):
         bounds = np.asarray(bounds, dtype=float)
         positive = (bounds[:, 0] > 0.0) & (bounds[:, 1] > 0.0)
-        if log_scale is None:
+        if isinstance(log_scale, str):
+            if log_scale != "auto":
+                raise ValueError(f"log_scale must be 'auto', True, False, None or a boolean mask, "
+                                 f"got {log_scale!r}")
             self.log_mask = positive
         else:
+            if log_scale is None: log_scale = False
             requested = np.broadcast_to(np.asarray(log_scale, dtype=bool), (len(bounds),)).copy()
             # a log transform is simply undefined where the box touches or crosses zero
             impossible = requested & ~positive
@@ -558,8 +563,8 @@ def bayesian_optimize(objective_function,
         is a ceiling, not a target: the search stops once the best value found and its
         location have both stopped moving (see ``patience``). Default 50.
     bo_args : dict, optional
-        ``log_scale`` (which dimensions are searched logarithmically; default guesses
-        from the bounds), ``n_init``, ``n_restarts``, ``n_raw``, ``n_incumbent_samples``,
+        ``log_scale`` (which dimensions are searched logarithmically; default ``"auto"``
+        guesses from the bounds), ``n_init``, ``n_restarts``, ``n_raw``, ``n_incumbent_samples``,
         ``seed``, ``noise_function``, ``noise_variance``, ``surrogate_train_max_iter``,
         ``refit_every``, and the stopping controls ``patience`` (default 10), ``f_rtol``
         (1e-3), ``x_tol`` (1e-3) and ``ei_tolerance`` (0.0, off).
@@ -580,7 +585,7 @@ def bayesian_optimize(objective_function,
     a = dict(bo_args or {})
     bounds = np.asarray(hyperparameter_bounds, dtype=float)
     dim = len(bounds)
-    tf = _LogAffineTransform(bounds, log_scale=a.get("log_scale", None))
+    tf = _LogAffineTransform(bounds, log_scale=a.get("log_scale", "auto"))
     rng = np.random.default_rng(a.get("seed", 0))
 
     n_init = int(a["n_init"]) if "n_init" in a else default_initial_design_size(dim, max_iter)

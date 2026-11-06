@@ -38,13 +38,7 @@ class GPtraining:
               local_optimizer="L-BFGS-B",
               global_optimizer="genetic",
               constraints=(),
-              mcmc_prior=None,
-              mcmc_prop_distrs="normal",
-              mcmc_args={},
-              mcmc_burn_in=0.5,
-              mcmc_break_condition="default",
-              mcmc_seed=None,
-              mcmc_log_scale="auto",
+              mcmc_args=None,
               n_restarts=5,
               bo_args=None,
               dask_client=None,
@@ -145,13 +139,15 @@ class GPtraining:
             def likelihood_func(hps, args):
                 return objective_function(hps)
     
-            if mcmc_prior is not None: prior_function = mcmc_prior
+            a = resolve_mcmc_args(mcmc_args)
+            if a["prior"] is not None: prior_function = a["prior"]
 
-            myMCMC = gpMCMC(likelihood_func, prior_function=prior_function, proposal_distributions=mcmc_prop_distrs,
-                            bounds=hyperparameter_bounds, args=mcmc_args, log_scale=mcmc_log_scale)
+            myMCMC = gpMCMC(likelihood_func, prior_function=prior_function,
+                            proposal_distributions=a["proposal_distributions"],
+                            bounds=hyperparameter_bounds, args=a["prior_args"], log_scale=a["log_scale"])
             res = myMCMC.run_mcmc(x0=init_hyperparameters, n_updates=max_iter, info=info,
-                                  break_condition=mcmc_break_condition, burn_in=mcmc_burn_in,
-                                  rng=mcmc_seed)
+                                  break_condition=a["break_condition"], burn_in=a["burn_in"],
+                                  rng=a["seed"])
             hyperparameters = res["median(x)"]
             self.mcmc_info = res
         elif method == "adam":
@@ -203,13 +199,7 @@ class GPtraining:
               local_optimizer="L-BFGS-B",
               global_optimizer="genetic",
               constraints=(),
-              mcmc_prior=None,
-              mcmc_prop_distrs="normal",
-              mcmc_args={},
-              mcmc_burn_in=0.5,
-              mcmc_break_condition="default",
-              mcmc_seed=None,
-              mcmc_log_scale="auto",
+              mcmc_args=None,
               n_restarts=5,
               bo_args=None,
               info=False):
@@ -257,17 +247,11 @@ class GPtraining:
             opt_obj = self.mcmc_async(
                 objective_function=objective_function,
                 hyperparameter_bounds=hyperparameter_bounds,
-                mcmc_prior=mcmc_prior,
-                mcmc_prop_distrs=mcmc_prop_distrs,
                 init_hyperparameters=init_hyperparameters,
                 max_iter=max_iter,
                 info=info,
                 mcmc_args=mcmc_args,
                 dask_client=dask_client,
-                mcmc_burn_in=mcmc_burn_in,
-                mcmc_break_condition=mcmc_break_condition,
-                mcmc_seed=mcmc_seed,
-                mcmc_log_scale=mcmc_log_scale,
             )
         elif method == 'adam':
             opt_obj = self.adam_async(
@@ -390,17 +374,11 @@ class GPtraining:
     def mcmc_async(self,
                    objective_function,
                    hyperparameter_bounds,
-                   mcmc_prior,
-                   mcmc_prop_distrs,
                    init_hyperparameters,
                    max_iter,
                    info,
-                   mcmc_args,
-                   dask_client=None,
-                   mcmc_burn_in=0.5,
-                   mcmc_break_condition="default",
-                   mcmc_seed=None,
-                   mcmc_log_scale="auto"):
+                   mcmc_args=None,
+                   dask_client=None):
         """
         Submit an asynchronous MCMC run to a Dask worker and return an :py:class:`AsyncOptimizer` proxy.
 
@@ -410,24 +388,17 @@ class GPtraining:
             Log-likelihood function ``f(hps) -> float``.
         hyperparameter_bounds : np.ndarray
             Bounds of shape (N, 2).
-        mcmc_prior : callable or None
-            Optional prior function ``p(hps) -> float``. If None, a uniform prior.
-        mcmc_prop_distrs : list of callables or str
-            A list of functions that define the proposal distributions for the MCMC sampler. 
-            Each function should have the form f(x, para, obj) and return a vector of the same shape as x.
-            See :py:class:`gpnova.gp_mcmc.ProposalDistribution` in the documentation.
         init_hyperparameters : np.ndarray
             Starting hyperparameters of shape (N,).
         max_iter : int
             Maximum number of MCMC steps. Default is 10000.
         info : bool
             Print progress every 10 iterations. Default is False.
-        mcmc_args : dict
-            A dictionary of additional arguments for the MCMC sampler. The default is an empty dictionary.
+        mcmc_args : dict, optional
+            The sampler's settings, as for :py:meth:`gpnova.GP.train`. The run also ends on
+            ``stop()``.
         dask_client : distributed.Client
             Dask client used to host the actor on a worker.
-        mcmc_burn_in, mcmc_break_condition, mcmc_seed, mcmc_log_scale :
-            As for :py:meth:`gpnova.GP.train`. The run also ends on ``stop()``.
 
         Returns
         -------
@@ -442,22 +413,23 @@ class GPtraining:
         def likelihood_func(hps, args):  # pragma: no cover - runs on a dask worker
             return objective_function(hps)
 
-        if mcmc_prior is not None: prior_function = mcmc_prior
+        a = resolve_mcmc_args(mcmc_args)
+        if a["prior"] is not None: prior_function = a["prior"]
 
         actor_future = dask_client.submit(
             _MCMCActor,
             likelihood_func,
             hyperparameter_bounds,
             prior_function,
-            mcmc_prop_distrs,
-            mcmc_args,
+            a["proposal_distributions"],
+            a["prior_args"],
             init_hyperparameters,
             max_iter,
             info,
-            mcmc_burn_in,
-            mcmc_break_condition,
-            mcmc_seed,
-            mcmc_log_scale,
+            a["burn_in"],
+            a["break_condition"],
+            a["seed"],
+            a["log_scale"],
             actor=True,
         )
         actor = actor_future.result()

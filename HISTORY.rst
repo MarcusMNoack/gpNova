@@ -22,6 +22,16 @@ A metric that is undefined for its input raises a ``ValueError`` instead of retu
 NaN: ``r2``/``nrmse`` of a ``y_test`` without variance, ``mape`` of a zero, ``nlpd``/``msll`` at zero variance,
 infinite ``y_test``, an empty test set, and an ``interval`` outside (0, 1).
 
+All settings of ``method='mcmc'`` are keys of :py:meth:`gpnova.GP.train`'s ``mcmc_args``: ``prior``,
+``prior_args``, ``proposal_distributions``, ``burn_in``, ``break_condition``, ``seed`` and ``log_scale``.
+The flags ``mcmc_prior``, ``mcmc_prop_distrs``, ``mcmc_burn_in``, ``mcmc_break_condition``, ``mcmc_seed``
+and ``mcmc_log_scale`` are gone. The data a custom prior receives as its third argument, which used to be
+all of ``mcmc_args``, is now ``mcmc_args['prior_args']``. An unknown key raises a ``ValueError``, whatever
+the method, as does an invalid ``burn_in``, ``break_condition`` or ``prior`` (were ``AssertionError``\ s).
+``bo_args['log_scale']`` takes the same values as ``mcmc_args['log_scale']``: ``"auto"`` (the default) for
+the guess from the bounds, ``True`` for all, ``False`` or ``None`` for none (``None`` used to mean the
+guess), or a boolean mask.
+
 :py:meth:`gpnova.GP.train` takes ``tolerance=None`` by default (was 1e-4): ``method='local'`` then uses
 scipy's own stopping rules, ``'global'`` keeps 1e-4. For L-BFGS-B, ``tol`` sets a relative ``ftol``, and the
 negative log likelihood grows with the number of points, so 1e-4 stopped ever further from the optimum

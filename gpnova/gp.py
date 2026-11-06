@@ -11,6 +11,7 @@ from .gp_likelihood import GPlikelihood
 from .gp_training import GPtraining
 from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
+from .gp_mcmc import resolve_mcmc_args
 from .kernels import CoregionalizationKernel, COREGIONALIZATION_MAX_OUTPUTS
 import importlib
 warnings.simplefilter("once", UserWarning)
@@ -1064,13 +1065,7 @@ class GP:
               pop_size=20,
               tolerance=None,
               max_iter=10000,
-              mcmc_prior=None,
-              mcmc_prop_distrs="normal",
-              mcmc_args={},
-              mcmc_burn_in=0.5,
-              mcmc_break_condition="default",
-              mcmc_seed=None,
-              mcmc_log_scale="auto",
+              mcmc_args=None,
               n_restarts=5,
               bo_args=None,
               local_optimizer="L-BFGS-B",
@@ -1126,7 +1121,7 @@ class GP:
             If method = ``mcmc``,
             the attribute :py:attr:`gpnova.GP.mcmc_info` is updated and contains convergence and distribution information
             (see :py:func:`gpnova.gp_mcmc.summarize`). The trained hyperparameters are the median of the chain
-            after burn-in (``mcmc_burn_in``); the proposal adapts toward a 23% acceptance rate.
+            after burn-in (``mcmc_args['burn_in']``); the proposal adapts toward a 23% acceptance rate.
             For ``hgdl``, please provide a :py:class:`distributed.Client`.
             ``bo`` runs Bayesian optimization over the hyperparameters, using a small
             :py:class:`gpnova.GP` as its own surrogate. It is the method to reach for when the
@@ -1160,46 +1155,50 @@ class GP:
         max_iter : int, optional
             Maximum number of iterations for global and local optimizers. Default = 10000.
             For ``method='mcmc'`` it is the maximum length of the chain, reached exactly with
-            ``mcmc_break_condition=None``.
+            ``mcmc_args['break_condition']=None``.
             For ``method='bo'`` this is instead a *cap* on the number of objective-function
             evaluations, including the initial design, because each one is an expensive
             likelihood. It is a ceiling rather than a target: the search stops on its own
             once the best value found and its location have both stopped moving, which
             typically takes a few dozen evaluations. See ``patience`` in ``bo_args``.
-        mcmc_prior : callable, optional
-            A function that defines the prior probability distribution for the MCMC sampler.
-            The form of the function is f(x, bounds, args) and returns a scalar.
-            The default is a uniform distribution within the ``hyperparameter_bounds``. The ``args`` are the same as the ``args`` of the GP instance.
-        mcmc_prop_distrs : list of callables, optional
-            A list of functions that define the proposal distributions for the MCMC sampler. 
-            Each function should have the form f(x, para, obj) and return a vector of the same shape as x.
-            See :py:class:`~gpnova.gp_mcmc.ProposalDistribution` in the documentation for more information.
         mcmc_args : dict, optional
-            A dictionary of additional arguments for the MCMC sampler. The default is an empty dictionary.
-        mcmc_burn_in : float, optional
-            Fraction of the chain, from its start, left out of the summaries -- among them
-            ``median(x)``, which becomes the trained hyperparameters. Default 0.5.
-        mcmc_break_condition : str or callable or None, optional
-            When the chain ends before ``max_iter``. The default, ``"default"``, is a
-            single-chain convergence heuristic: from 400 states on, checked every 100, it ends
-            the chain after two passing checks in a row -- every hyperparameter with an
-            effective sample size of at least 50 and a Geweke z-score below 2 on the
-            post-burn-in chain, and some proposal accepted since the last check. ``None``
-            runs exactly ``max_iter`` steps; a callable gets the
-            :py:class:`gpnova.gp_mcmc.gpMCMC` instance after every step and returns True to stop.
-            To check convergence properly, run several chains and compare them with
-            :py:func:`gpnova.gp_mcmc.split_rhat` and :py:func:`gpnova.gp_mcmc.ess`.
-        mcmc_seed : int or np.random.Generator, optional
-            Makes the MCMC reproducible. The default, None, uses the global ``np.random``.
-        mcmc_log_scale : str or bool or np.ndarray, optional
-            Which hyperparameters the MCMC samples in log space. The posterior is the same
-            either way (the Jacobian is included), only the mixing speed differs. The default,
-            ``"auto"``, logs a hyperparameter whose bounds are both positive and span at least
-            a decade (upper/lower >= 10), and none when ``mcmc_prop_distrs`` are custom.
-            Scale-like hyperparameters such as variances and length scales mix several times
-            faster in log space; one that enters additively, such as a location, can mix
-            slower, which is what the decade threshold guards against. True, False or a
-            boolean mask override it.
+            Settings for ``method='mcmc'``; ignored otherwise. A key not listed here raises a
+            ``ValueError``, so a misspelled setting is never silently ignored. Recognized keys:
+
+            - ``prior`` : callable ``f(hps, bounds, prior_args) -> float``, the log prior
+              density. The default, None, is uniform within ``hyperparameter_bounds``.
+            - ``prior_args`` : passed to ``prior`` as its third argument, for any data the
+              prior needs. Default None.
+            - ``proposal_distributions`` : ``"normal"`` (default), an adaptive Gaussian random
+              walk over all hyperparameters, or a list of
+              :py:class:`gpnova.gp_mcmc.ProposalDistribution`, each proposing a block of them
+              with a function ``f(x, para, obj)`` returning a vector of the shape of ``x``.
+            - ``burn_in`` : fraction of the chain, from its start, left out of the summaries
+              -- among them ``median(x)``, which becomes the trained hyperparameters. A float
+              in [0, 1); default 0.5.
+            - ``break_condition`` : when the chain ends before ``max_iter``. The default,
+              ``"default"``, is a single-chain convergence heuristic: from 400 states on,
+              checked every 100, it ends the chain after two passing checks in a row --
+              every hyperparameter with an effective sample size of at least 50 and a
+              Geweke z-score below 2 on the post-burn-in chain, and some proposal accepted
+              since the last check. None runs exactly ``max_iter`` steps; a callable gets
+              the :py:class:`gpnova.gp_mcmc.gpMCMC` instance after every step and returns
+              True to stop. To check convergence properly, run several chains and compare
+              them with :py:func:`gpnova.gp_mcmc.split_rhat` and
+              :py:func:`gpnova.gp_mcmc.ess`.
+            - ``seed`` : int or ``np.random.Generator``; makes the chain reproducible. The
+              default, None, uses the global ``np.random``.
+            - ``log_scale`` : which hyperparameters are sampled in log space. The posterior
+              is the same either way (the Jacobian is included), only the mixing speed
+              differs. The default, ``"auto"``, logs a hyperparameter whose bounds are both
+              positive and span at least a decade (upper/lower >= 10), and none with custom
+              ``proposal_distributions``. Scale-like hyperparameters such as variances and
+              length scales mix several times faster in log space; one that enters
+              additively, such as a location, can mix slower, which is what the decade
+              threshold guards against. True logs all, False or None none, and a boolean
+              mask chooses per hyperparameter.
+
+            For example ``mcmc_args={"burn_in": 0.2, "seed": 3, "break_condition": None}``.
         bo_args : dict, optional
             Settings for ``method='bo'``; ignored otherwise. Recognized keys:
 
@@ -1219,15 +1218,16 @@ class GP:
               deterministic objective simply drives it to that bound and the surrogate
               interpolates, so ``method='bo'`` is usable with any objective.
             - ``log_scale`` : which hyperparameters are searched in log space. The
-              default guesses from the bounds -- log wherever both are strictly positive,
+              default, ``"auto"``, guesses from the bounds -- log wherever both are strictly positive,
               linear otherwise -- because length scales, variances and noise are
               scale-like and a log makes the likelihood far more stationary in them.
               Positivity is only a proxy for that, though. A hyperparameter that is
               positive but enters the likelihood *additively* -- a position or center in
               a non-stationary or Gibbs kernel, a mixing weight, a correlation -- is hurt
-              by the log, the more so the more decades its bounds span. Pass ``False`` to
-              search everything linearly, ``True`` for everything logarithmically, or a
-              per-dimension sequence of booleans. This is the setting to reach for when a
+              by the log, the more so the more decades its bounds span. Pass ``False`` or
+              None to search everything linearly, ``True`` for everything logarithmically,
+              or a per-dimension sequence of booleans -- the values ``mcmc_args['log_scale']``
+              takes, though the two ``"auto"`` rules differ. This is the setting to reach for when a
               custom kernel's hyperparameters are not all scale-like.
             - ``n_init`` : size of the space-filling (Sobol) initial design.
               Default ``2*(d+1)`` clipped into ``[5, 10*d]``, where ``d = len(hyperparameters)``.
@@ -1322,6 +1322,8 @@ class GP:
         -------
         optimized hyperparameters (only fyi, gp is already updated) : np.ndarray
         """
+        # validated whatever the method, so a misspelled key fails here, before any work
+        mcmc_args = resolve_mcmc_args(mcmc_args)
         # The default: local optimization with restarts -- measured, as accurate as MCMC on
         # held-out data and 2-4x faster -- synchronous or asynchronous, except under gp2Scale,
         # whose stochastic log-determinant needs a method that tolerates noise.
@@ -1383,9 +1385,6 @@ class GP:
                 warnings.warn("MCMC always optimizes the log marginal likelihood; "
                               "the user-defined objective_function is ignored.")
             objective_function = self.marginal_likelihood.log_likelihood
-            assert 0. <= mcmc_burn_in < 1., "mcmc_burn_in must be a fraction in [0, 1)"
-            assert mcmc_break_condition is None or mcmc_break_condition == "default" or \
-                callable(mcmc_break_condition), "mcmc_break_condition must be None, 'default' or a callable"
         elif objective_function is None:
             objective_function = self.marginal_likelihood.neg_log_likelihood
         if user_provided_obj and objective_function_gradient is None and method in ('local', 'hgdl'):
@@ -1445,13 +1444,7 @@ class GP:
                 pop_size=pop_size,
                 tolerance=tolerance,
                 max_iter=max_iter,
-                mcmc_prior=mcmc_prior,
-                mcmc_prop_distrs=mcmc_prop_distrs,
                 mcmc_args=mcmc_args,
-                mcmc_burn_in=mcmc_burn_in,
-                mcmc_break_condition=mcmc_break_condition,
-                mcmc_seed=mcmc_seed,
-                mcmc_log_scale=mcmc_log_scale,
                 n_restarts=n_restarts,
                 bo_args=bo_args,
                 local_optimizer=local_optimizer,
@@ -1479,13 +1472,7 @@ class GP:
                 pop_size=pop_size,
                 tolerance=tolerance,
                 max_iter=max_iter,
-                mcmc_prior=mcmc_prior,
-                mcmc_prop_distrs=mcmc_prop_distrs,
                 mcmc_args=mcmc_args,
-                mcmc_burn_in=mcmc_burn_in,
-                mcmc_break_condition=mcmc_break_condition,
-                mcmc_seed=mcmc_seed,
-                mcmc_log_scale=mcmc_log_scale,
                 n_restarts=n_restarts,
                 bo_args=bo_args,
                 local_optimizer=local_optimizer,

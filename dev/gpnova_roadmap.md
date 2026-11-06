@@ -1,12 +1,12 @@
 # Roadmap to gpNova 1.0.0
 
-**Status:** Planning document. Nothing below is decided unless marked so.
+**Status:** Planning document. Nothing below is decided unless marked so. Items are marked **Done** as they land, with the commit.
 
 ---
 
 ## 1. Decisions so far
 
-- **gpNova is internal for now.** Nothing user-facing has changed. The planned repository is `github.com/MarcusMNoack/gpNova`; there is no remote yet. The import and PyPI name is `gpnova`.
+- **gpNova is internal for now.** Nothing user-facing has changed. The repository is `github.com/MarcusMNoack/gpNova`, private since 2026-11-02. The import and PyPI name is `gpnova`.
 - **gpNova 1.0.0 is the final API, so every breaking change has to land before it.** Moving users to gpNova changes only the import path, so 1.0.0 is where semantic versioning allows the breaks. Deprecations should land first wherever possible, so 1.0.0 only removes what users were already warned about.
 - **Waiting for the license (as of 2026-11-04).** The software disclosure form is the related paperwork. gpNova stays private until the license arrives; other work can continue in the meantime.
 - **Open:** the timing.
@@ -43,7 +43,8 @@ Capabilities relevant to the framing:
 4. **A consistent posterior result contract. Done** as a strict, documented contract on the existing dicts: the same keys and shapes in every mode (`GP` class docstring, Notes), with independent outputs defined as the Cartesian GP with a kernel that is zero between outputs. **Follow-up for 1.0.0:** result objects — a frozen dataclass per method with readable attributes (`mean`, `variance`, `covariance`, …) and the shape table as field docs, implementing read-only `Mapping` under the old keys for a deprecation period. Not named tuples: the old keys are not identifiers, positional unpacking would make field order API, and tuple `==` on arrays raises.
 5. **Typed options instead of the `args` dict.** `args` has grown to dozens of string keys (preconditioners, imate, low rank, Kronecker, GPU). A misspelled key is silently ignored. Typed option groups would catch that.
 6. **The extension modules** `ggmp.py` and `deep_kernel_network.py` are excluded from the tests and from coverage. Drop them, move them to a separate package, or bring them under test.
-7. **Remove `posterior_mean_grad`'s `component`,** deprecated (FutureWarning): the gradient covers every requested output.
+7. **Remove `posterior_mean_grad`'s `component`,** deprecated (FutureWarning): the gradient covers every requested output. This might be wrong, `component` here refers to the direction of the input space not the output index. Please check. 
+8. **One contract for the validation metrics. Done** (`4a7126a`): `y_test` is (V)/(V, 1) single-task or (V, No) multi-task, every metric takes `x_out`, an undefined score raises `ValueError` instead of returning inf/NaN, and `nlpd`/`crps`/`msll` use the predictive variance by default, so their values change.
 
 ### 3.2 Non-breaking: any release, ideally before 1.0.0
 
@@ -53,10 +54,11 @@ Capabilities relevant to the framing:
 4. **Per-output noise in Kronecker mode**, e.g. per-pixel detector noise. `KroneckerFactorization` already takes per-axis noise, so this is additive if wanted.
 5. **Report the imate bug upstream:** `convergence_tools.cpp:204` compares against `error_rtol * mean` instead of `|mean|`; gpNova works around it.
 6. **Unmeasured cases:** the lazy preconditioner above N = 10⁵ (its intended range); preconditioner choice in 2-D/3-D; HGDL's BLAS oversubscription on non-nanny Dask workers (a per-walker thread cap was proposed).
-7. **train args vs flags:** There are bo_args in the input flags but also several mcmc options we can set. We should transition to "mcmc_args" following the existing "bo_args"
+7. **MCMC settings in `mcmc_args`, like `bo_args`. Done:** the six `mcmc_*` flags of `train` are keys of `mcmc_args` (`prior`, `prior_args`, `proposal_distributions`, `burn_in`, `break_condition`, `seed`, `log_scale`), validated by `gp_mcmc.resolve_mcmc_args`: an unknown key raises. No compatibility for the old flags (gpNova is new software). The prior's data, formerly all of `mcmc_args`, is `prior_args`. Follow-up: give `bo_args` the same unknown-key check.
 8. **One log-scale rule for hyperparameters.** `mcmc` logs a hyperparameter when its bounds are positive and span at least a decade (`gp_mcmc.resolve_log_scale`); `bo` logs whenever they are positive (`gp_bo._LogAffineTransform`). They disagree on bounds like [0.1, 0.9] or [1, 5]. Aligning them leaves one rule to document, though the decade threshold would not prevent the harm BO's docstring measures for additive parameters at wide bounds ([0.1, 100]).
-9. **Consistent log-scale override values.** `mcmc_log_scale` takes `"auto"` for its default guess, `bo_args["log_scale"]` takes `None`. Settle on one, together with the move to `mcmc_args` (item 7).
+9. **Consistent log-scale override values. Done** with item 7: `mcmc_args["log_scale"]` and `bo_args["log_scale"]` both take `"auto"` (default, the guess), True, False/None (none) and a mask. `None` used to mean the guess in `bo_args`.
 10. **Override for the `local` restart draws.** Restart points are drawn log-uniformly by a hard-coded `resolve_log_scale("auto", bounds)` in `GPtraining.local_optimize`, so a positive, additive hyperparameter cannot opt out. Low cost, since it only changes where the starts land.
+11. **Local training's stopping rule and failed starts. Done** (`8d2bb57`), from a real test's notes. `tolerance` defaults to None: scipy's own stopping rules for `local` (1e-4 for `global`), because 1e-4 set L-BFGS-B's relative `ftol`, which loosens in absolute terms as the total likelihood grows with N. A start that raises is skipped and the best of the others kept. An early stop under TNC, SLSQP or COBYLA no longer fails. Left as is: L-BFGS-B's first unscaled step lands on the box's bounds; the line search recovers.
 
 ### 3.3 Known scaling limits, for the docs
 
