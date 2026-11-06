@@ -33,7 +33,7 @@ class GPtraining:
               init_hyperparameters=None,
               method="global",
               pop_size=20,
-              tolerance=0.0001,
+              tolerance=None,
               max_iter=120,
               local_optimizer="L-BFGS-B",
               global_optimizer="genetic",
@@ -73,7 +73,7 @@ class GPtraining:
                 hyperparameter_bounds,
                 maxiter=max_iter,
                 popsize=pop_size,
-                tol=tolerance,
+                tol=1e-4 if tolerance is None else tolerance,
                 disp=info,
                 polish=False,
                 x0=init_hyperparameters.reshape(1, -1),
@@ -198,7 +198,7 @@ class GPtraining:
               init_hyperparameters=None,
               method="global",
               pop_size=20,
-              tolerance=0.0001,
+              tolerance=None,
               max_iter=120,
               local_optimizer="L-BFGS-B",
               global_optimizer="genetic",
@@ -333,7 +333,7 @@ class GPtraining:
                     init_hyperparameters,
                     n_restarts=5,
                     local_optimizer="L-BFGS-B",
-                    tolerance=0.0001,
+                    tolerance=None,
                     max_iter=120,
                     constraints=(),
                     info=False,
@@ -676,7 +676,7 @@ class GPtraining:
                        init_hyperparameters,
                        n_restarts=5,
                        local_optimizer="L-BFGS-B",
-                       tolerance=0.0001,
+                       tolerance=None,
                        max_iter=120,
                        constraints=(),
                        info=False,
@@ -703,7 +703,14 @@ class GPtraining:
                 start[log_scale] = np.exp(np.random.uniform(np.log(hyperparameter_bounds[log_scale, 0]),
                                                             np.log(hyperparameter_bounds[log_scale, 1])))
             starts.append(start)
-        best = None
+        # `tolerance=None` leaves the stopping rules to scipy. scipy's `tol` sets both of
+        # L-BFGS-B's: ftol, relative to |f|, and gtol, absolute. For a total negative log
+        # likelihood, which grows with N, gtol never fires (every measured run stopped on
+        # ftol) and ftol's absolute step, tol * |f|, grows with N: at the former 1e-4 it
+        # left up to 0.5 nats at N = 200, several per step at N ~ 1e5. scipy's ftol
+        # (~2.2e-9) cost 1-13 extra evaluations in those runs. Scaling f per observation
+        # would not help, since a relative test does not see the scale.
+        best, error = None, None
         for k, start in enumerate(starts):
             # the first start always runs, so there is a result however early the stop
             if k > 0 and early_stop is not None and early_stop(): break
@@ -725,19 +732,33 @@ class GPtraining:
                     if callback is not None:
                         callback(intermediate_result.x, float(intermediate_result.fun), k, _local_state["i"])
                     if early_stop is not None and early_stop(): raise StopIteration
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                OptimumEvaluation = minimize(
-                    objective_function,
-                    start,
-                    method=local_optimizer,
-                    jac=objective_function_gradient,
-                    hess=objective_function_hessian,
-                    bounds=hyperparameter_bounds,
-                    tol=tolerance,
-                    callback=progress,
-                    constraints=constraints,
-                    options={"maxiter": max_iter})
+            # One failed evaluation (e.g. a Cholesky breakdown at a corner of the box, where
+            # L-BFGS-B's first unscaled step x0 - g usually lands) ends that start only; the
+            # others' results are kept. log_likelihood re-raises linear-algebra failures as a
+            # plain Exception, so this cannot catch LinAlgError alone.
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    OptimumEvaluation = minimize(
+                        objective_function,
+                        start,
+                        method=local_optimizer,
+                        jac=objective_function_gradient,
+                        hess=objective_function_hessian,
+                        bounds=hyperparameter_bounds,
+                        tol=tolerance,
+                        callback=progress,
+                        constraints=constraints,
+                        options={"maxiter": max_iter})
+            except StopIteration:
+                # early_stop() under an optimizer that lets the callback's StopIteration
+                # escape instead of honoring it (TNC, SLSQP, COBYLA): this start has no result
+                break
+            except Exception as e:
+                error = e
+                warnings.warn(f"gpNova local optimization: start {k + 1} of {len(starts)} failed and "
+                              f"is skipped: {e}")
+                continue
             if OptimumEvaluation["success"]:
                 logger.debug(f"gpNova local optimization successfully concluded with result: "
                              f"{OptimumEvaluation['fun']} at {OptimumEvaluation['x']}")
@@ -745,6 +766,10 @@ class GPtraining:
                 logger.debug("gpNova local optimization not successful.")
             if best is None or OptimumEvaluation["fun"] < best["fun"]:
                 best = OptimumEvaluation
+        if best is None:
+            if error is not None: raise error   # every start that ran failed
+            # stopped during the first start by an optimizer that returns nothing then
+            return starts[0], float(objective_function(starts[0]))
         return best["x"], float(best["fun"])
 
     @staticmethod

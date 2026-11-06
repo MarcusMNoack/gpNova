@@ -3691,6 +3691,58 @@ def test_local_optimize_reports_every_iteration_and_keeps_the_best_start(capsys)
     assert "start 2 of 2" in printed and "gpNova local iteration 1:" in printed
 
 
+def test_local_optimize_default_tolerance_does_not_loosen_with_the_objective_scale():
+    """A total negative log likelihood grows with N; scipy's relative ftol at tol=1e-4 then stops
+    while each step still gains ~1e-4 |f|. The default (None) uses scipy's ftol (~2e-9)."""
+    from gpnova.gp_training import GPtraining
+    from scipy.optimize import rosen, rosen_der
+    bounds = np.array([[-2., 2.]] * 3)
+
+    def large(x): return 1e4 + rosen(x)   # the same minimizer, an objective of a large fit's size
+    _, f_explicit = GPtraining.local_optimize(large, rosen_der, None, bounds, np.full(3, -1.5), n_restarts=1,
+                                              tolerance=1e-4, max_iter=1000)
+    _, f_default = GPtraining.local_optimize(large, rosen_der, None, bounds, np.full(3, -1.5), n_restarts=1,
+                                             max_iter=1000)
+    assert f_explicit - 1e4 > 1e-2, "an explicit tolerance is still passed to scipy"
+    assert f_default - 1e4 < 1e-6
+
+
+def test_local_optimize_skips_a_failing_start_and_keeps_the_others():
+    """A start whose evaluation raises (a failed factorization at a corner) costs that start
+    only. log_likelihood re-raises such failures as a plain Exception, so that is what is used."""
+    from gpnova.gp_training import GPtraining
+    bounds = np.array([[-2., 2.]] * 2)
+
+    def f(x):
+        if x[0] < -1.: raise Exception("Linear algebra failed for hyperparameters ...")
+        return float(np.sum((x - 1.) ** 2))
+
+    np.random.seed(1)
+    with pytest.warns(UserWarning, match="start 1 of 6 failed and is skipped"):
+        x, fx = GPtraining.local_optimize(f, lambda x: 2. * (x - 1.), None, bounds, np.full(2, -1.5),
+                                          n_restarts=6, max_iter=100)
+    assert np.allclose(x, 1., atol=1e-6) and fx < 1e-10
+
+
+def test_local_optimize_raises_when_every_start_fails():
+    from gpnova.gp_training import GPtraining
+
+    def f(x): raise ValueError("boom")
+    with pytest.warns(UserWarning, match="failed and is skipped"), pytest.raises(ValueError, match="boom"):
+        GPtraining.local_optimize(f, None, None, np.array([[0., 1.]]), np.array([0.5]), n_restarts=2)
+
+
+def test_local_optimize_stop_under_an_optimizer_that_lets_stopiteration_escape():
+    """TNC, SLSQP and COBYLA do not honor the callback's StopIteration; it reaches
+    local_optimize, which ends the run there instead of failing."""
+    from gpnova.gp_training import GPtraining
+    from scipy.optimize import rosen, rosen_der
+    x0 = np.full(3, -1.5)
+    x, f = GPtraining.local_optimize(rosen, rosen_der, None, np.array([[-2., 2.]] * 3), x0, n_restarts=3,
+                                     local_optimizer="TNC", early_stop=lambda: True)
+    assert np.array_equal(x, x0) and f == rosen(x0)
+
+
 def test_bo_actor_runs_and_switches_to_the_recommendation():
     """While running, `x` is the best point observed; when finished it becomes the
     noise-aware recommendation and the extra diagnostics appear."""

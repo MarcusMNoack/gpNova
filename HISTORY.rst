@@ -22,6 +22,14 @@ A metric that is undefined for its input raises a ``ValueError`` instead of retu
 NaN: ``r2``/``nrmse`` of a ``y_test`` without variance, ``mape`` of a zero, ``nlpd``/``msll`` at zero variance,
 infinite ``y_test``, an empty test set, and an ``interval`` outside (0, 1).
 
+:py:meth:`gpnova.GP.train` takes ``tolerance=None`` by default (was 1e-4): ``method='local'`` then uses
+scipy's own stopping rules, ``'global'`` keeps 1e-4. For L-BFGS-B, ``tol`` sets a relative ``ftol``, and the
+negative log likelihood grows with the number of points, so 1e-4 stopped ever further from the optimum
+as the data grew; **local fits now run a few iterations longer and get closer**. An explicit ``tolerance``
+behaves as before. A local start that raises (e.g. a failed factorization) is now skipped with a warning and
+the best of the others kept, where it used to end the whole training run; only if every start fails does the
+error propagate. A stop of asynchronous ``local`` training under TNC, SLSQP or COBYLA no longer fails.
+
 ``x_out`` holds output indices in every mode. ``'cartesian'`` used to accept any number, returning
 misleading results for values between the outputs and the prior for values outside them; those now raise a
 ``ValueError``. Predictions between tasks are a single-task GP with the task as an input.

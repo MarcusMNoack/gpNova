@@ -389,8 +389,11 @@ def _fit_surrogate(u_data, y_data, v_data, dim, train_max_iter):
         gp = GP(u_data, y_data, linalg_mode="CholInv", **kwargs)
         # method='local', never 'bo' -- this is where the recursion stops. A single run:
         # each surrogate fit is warm-started from the previous one (`init`), and restarts
-        # would multiply the cost of every BO iteration
-        gp.train(hyperparameter_bounds=bounds, method="local", max_iter=train_max_iter, n_restarts=1)
+        # would multiply the cost of every BO iteration. tolerance=1e-4, not train()'s
+        # default (scipy's much tighter ftol): the surrogate sees a few dozen points, so the
+        # large-N reason for the default does not apply, and a cheap fit is the point here
+        gp.train(hyperparameter_bounds=bounds, method="local", max_iter=train_max_iter, n_restarts=1,
+                 tolerance=1e-4)
     gp._bo_mean_function = mean_f
     gp._bo_learned_noise = None if v_data is not None else float(gp.hyperparameters[dim + 1])
     return gp

@@ -1062,7 +1062,7 @@ class GP:
               init_hyperparameters=None,
               method=None,
               pop_size=20,
-              tolerance=0.0001,
+              tolerance=None,
               max_iter=10000,
               mcmc_prior=None,
               mcmc_prop_distrs="normal",
@@ -1147,7 +1147,16 @@ class GP:
             of 20 runs from uniform random starts did, with test errors 6-10 times too large.
             ``n_restarts=1`` runs once from the starting point.
         tolerance : float, optional
-            Used as termination criterion for local optimizers. Default = 0.0001.
+            Termination criterion: scipy's ``tol`` for ``method='local'`` and for
+            ``differential_evolution`` with ``method='global'``. The default, None, means
+            scipy's own stopping rules for ``local`` and 1e-4 for ``global``. For L-BFGS-B,
+            ``tol`` sets both ``ftol``, relative to the objective, and ``gtol``, an absolute
+            gradient norm; since the negative log likelihood grows with the number of points,
+            a fixed ``tol`` such as 1e-4 stops ever earlier in absolute terms as the data
+            grows (0.5 nats short of the optimum at N=200).
+            For ``local``, a start that raises (e.g. a failed factorization) is skipped with a
+            warning and the best of the others kept; only if every start fails does the error
+            propagate.
         max_iter : int, optional
             Maximum number of iterations for global and local optimizers. Default = 10000.
             For ``method='mcmc'`` it is the maximum length of the chain, reached exactly with
