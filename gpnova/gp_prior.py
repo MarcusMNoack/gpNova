@@ -245,14 +245,16 @@ class GPprior:
             raise Exception("No valid kernel function signature")
 
     def compute_mean(self, x, hyperparameters):
-        """computes the mean from some x"""
+        """The prior mean at the points ``x``, checked: every caller -- the prior, training at
+        trial hyperparameters, the posterior at prediction points, finite differences -- gets
+        the same clear error for a malformed mean instead of a broadcasting error far away."""
         if self.m_n_params == 2:
             m = self.mean_function(x, hyperparameters)
         elif self.m_n_params == 3:
             m = self.mean_function(x, hyperparameters, self.args)
         else:
             raise Exception("No valid mean function signature")
-        return m
+        return self._check_mean(m, len(x))
 
     def dk_dh(self, x1, x2, hyperparameters, direction=None):
         if self.gradient_per_direction:
@@ -322,22 +324,30 @@ class GPprior:
     def _compute_prior(self, x_data, hyperparameters):
         m = self.compute_mean(x_data, hyperparameters)
         K = self.compute_prior_covariance_matrix(x_data, hyperparameters)
-        self._check_mean(m, len(x_data))
         if self.kronecker: return m, self._check_kronecker_prior(K, len(x_data))
         assert np.ndim(K) == 2, "prior covariance K must be 2-d"
         logger.debug("Prior mean and covariance matrix successfully computed.")
         return m, K
 
     def _check_mean(self, m, n):
-        """The prior mean must be (n,), shared by all columns of y_data, or (n, k), one per column."""
+        """The prior mean at n points as a float array: (n,), shared by all columns of y_data,
+        or (n, k), one per column, and finite. Anything else raises a ValueError."""
+        try:
+            m = np.asarray(m, dtype=float)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"The prior mean function must return numbers, got {type(m).__name__}: {e}") from e
         k = self.y_data.shape[1]
-        if np.shape(m) in ((n,), (n, k)): return
-        if self.kronecker: columns = f"the {k} outputs (Kronecker mode: the mean function receives the inputs only)"
-        elif k > 1: columns = f"the {k} columns of y_data (right-hand sides)"
-        else: columns = "the single column of y_data"
-        raise ValueError(f"The prior mean function returned an array of shape {np.shape(m)} for {n} points. "
-                         f"Expected ({n},) -- one value per point, shared by {columns} -- or ({n}, {k}), "
-                         f"one value per point and column.")
+        if m.shape not in ((n,), (n, k)):
+            if self.kronecker: columns = f"the {k} outputs (Kronecker mode: the mean function receives the inputs only)"
+            elif k > 1: columns = f"the {k} columns of y_data (right-hand sides)"
+            else: columns = "the single column of y_data"
+            raise ValueError(f"The prior mean function returned an array of shape {m.shape} for {n} points. "
+                             f"Expected ({n},) -- one value per point of x, shared by {columns} -- or ({n}, {k}), "
+                             f"one value per point of x and column.")
+        if not np.all(np.isfinite(m)):
+            raise ValueError(f"The prior mean function returned {np.count_nonzero(~np.isfinite(m))} non-finite "
+                             f"value(s) (NaN or inf) for {n} points.")
+        return m
 
     def _check_kronecker_prior(self, K, n):
         """The kernel's factor list in Kronecker mode, validated."""
@@ -366,7 +376,6 @@ class GPprior:
         if self._default_mean: m = self.compute_mean(self.x_data, hyperparameters)
         else: m = self._update_mean(x_new, hyperparameters)
         K = self._update_prior_covariance_matrix(x_old, x_new, hyperparameters)
-        self._check_mean(m, len(self.x_data))
         assert np.ndim(K) == 2, "updated covariance K must be 2-d"
         return m, K
 

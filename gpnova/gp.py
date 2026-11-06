@@ -158,10 +158,13 @@ class GP:
         It accepts as input
         an array of positions (of shape N1 x D) and hyperparameters (a 1d array of length D+1 for the default kernel).
         Optionally, the third argument ``args`` can be defined.
-        The return value is a 1d array of length N1. With ``multi_task_mode`` ``'independent'`` or
+        The return value is a 1d array of length N1, one value per point of ``x`` -- the
+        function is called with the data, with prediction points and during training, so it must
+        not return a fixed, precomputed array. With ``multi_task_mode`` ``'independent'`` or
         ``'kronecker'`` it may instead be of shape (N1, No), one mean per output; a 1d mean is
-        shared by all of them. Any other shape raises. With ``'cartesian'`` the positions are
-        the (N1 x D+1) [x, output] points and the return value is 1d.
+        shared by all of them. With ``'cartesian'`` the positions are the (N1 x D+1)
+        [x, output] points and the return value is 1d. Any other shape, and any NaN or inf,
+        raises a ``ValueError`` wherever the mean is evaluated.
         If prior_mean_function is not provided, :py:meth:`gpnova.GP._default_mean_function` is used,
         which is each output's average of ``y_data``: shape (N1, No) with ``'independent'`` and
         ``'kronecker'``; with ``'cartesian'`` every (point, output) pair gets the average of its

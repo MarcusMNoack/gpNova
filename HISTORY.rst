@@ -30,6 +30,10 @@ Noise is a vector: a ``noise_function`` returns one variance per point, shape (l
 per direction with ``gradient_per_direction=True``. Anything else, a noise matrix (dense or sparse) included,
 raises a ``ValueError``. Correlated noise belongs in the kernel function.
 
+The prior mean is checked wherever it is evaluated -- in training, at prediction points, in gradients --
+not only on the data: a shape other than (N,) or (N, No), or a NaN or inf, raises a ``ValueError`` naming
+the mean function. A mean that returns a list now works.
+
 :py:meth:`gpnova.GP.posterior_mean_grad` no longer takes ``component``; select outputs with ``x_out``.
 ``GP.get_hyperparameters()`` is gone; use the :py:attr:`gpnova.GP.hyperparameters` property.
 

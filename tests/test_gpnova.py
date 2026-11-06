@@ -4483,6 +4483,43 @@ def test_a_prior_mean_per_right_hand_side():
             raise AssertionError("a mean of the wrong shape must raise")
 
 
+def test_a_malformed_prior_mean_raises_wherever_it_is_evaluated():
+    """The mean is checked in compute_mean, so a mistake that construction cannot see -- a
+    precomputed array, a shape that depends on the hyperparameters, NaN -- gets the same clear
+    error in prediction and training, not a broadcasting error far away."""
+    rng = np.random.default_rng(0)
+    x, xp, y, h = rng.random((20, 2)), rng.random((7, 2)), rng.random((20, 3)), np.array([1., .5, .5])
+    fixed = np.zeros(20)
+    gp = GP(x, y, h, prior_mean_function=lambda xx, hh: fixed)   # right length for the data only
+    with pytest.raises(ValueError, match=r"shape \(20,\) for 7 points"):
+        gp.posterior_mean(xp)
+    with pytest.raises(ValueError, match="shape"):
+        gp.posterior_mean_grad(xp, direction=0)
+
+    def by_hyperparameters(xx, hh): return np.zeros(len(xx)) if hh[0] < 2 else np.zeros((len(xx), 2))
+    gp = GP(x, y, h, prior_mean_function=by_hyperparameters)
+    with pytest.raises(ValueError, match=r"shape \(20, 2\) for 20 points"):
+        gp.log_likelihood(h * np.array([3., 1., 1.]))
+    with pytest.raises(ValueError, match=r"shape \(20, 2\)"):
+        gp.neg_log_likelihood_gradient(h * np.array([3., 1., 1.]))
+
+    def nan_at_new_points(xx, hh): return np.zeros(len(xx)) if len(xx) == 20 else np.full(len(xx), np.nan)
+    gp = GP(x, y, h, prior_mean_function=nan_at_new_points)
+    with pytest.raises(ValueError, match="1 non-finite|7 non-finite"):
+        gp.posterior_mean(xp)
+    with pytest.raises(ValueError, match="non-finite"):
+        GP(x, y, h, prior_mean_function=lambda xx, hh: np.full(len(xx), np.inf))
+
+    # a list is converted, not rejected; something that is not numbers is
+    listed = GP(x, y, h, prior_mean_function=lambda xx, hh: [0.] * len(xx))
+    reference = GP(x, y, h, prior_mean_function=lambda xx, hh: np.zeros(len(xx)))
+    assert np.allclose(listed.posterior_mean(xp)["m(x)"], reference.posterior_mean(xp)["m(x)"])
+    with pytest.raises(ValueError, match="must return numbers"):
+        GP(x, y, h, prior_mean_function=lambda xx, hh: ["a"] * len(xx))
+    with pytest.raises(ValueError, match=r"shape \(\) for 20 points"):
+        GP(x, y, h, prior_mean_function=lambda xx, hh: 0.5)
+
+
 def test_prior_default_mean_rejects_bad_y_shapes():
     gp = _tiny_gp()
     original = gp.data.y_data
