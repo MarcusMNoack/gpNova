@@ -5,7 +5,10 @@ History
 Unreleased
 ----------
 
-The gpNova code base. :py:class:`gpnova.GP` is its one GP class, for single- and multi-task GPs.
+The gpNova code base. :py:class:`gpnova.GP` is its one GP class, for single- and multi-task GPs; the shape
+of ``y_data`` decides between them and ``multi_task_mode`` (``'independent'``, ``'cartesian'``,
+``'kronecker'``) how several outputs are modeled. Every posterior and information method returns the same
+keys and shapes in every mode (the ``GP`` class docstring, Notes).
 
 :py:meth:`gpnova.GP.nlpd`, :py:meth:`gpnova.GP.crps` and :py:meth:`gpnova.GP.msll` now use the predictive
 variance, including the noise, like the other interval metrics, so **their values change**. They take
@@ -21,6 +24,14 @@ All of them take ``x_out`` to score only the requested outputs, as the posterior
 A metric that is undefined for its input raises a ``ValueError`` instead of returning ``inf``, ``-inf`` or
 NaN: ``r2``/``nrmse`` of a ``y_test`` without variance, ``mape`` of a zero, ``nlpd``/``msll`` at zero variance,
 infinite ``y_test``, an empty test set, and an ``interval`` outside (0, 1).
+
+Noise is a vector: a ``noise_function`` returns one variance per point, shape (len(x),), and a
+``noise_function_grad`` one derivative per hyperparameter and point, shape (len(hyperparameters), N), or (N,)
+per direction with ``gradient_per_direction=True``. Anything else, a noise matrix (dense or sparse) included,
+raises a ``ValueError``. Correlated noise belongs in the kernel function.
+
+:py:meth:`gpnova.GP.posterior_mean_grad` no longer takes ``component``; select outputs with ``x_out``.
+``GP.get_hyperparameters()`` is gone; use the :py:attr:`gpnova.GP.hyperparameters` property.
 
 All settings of ``method='mcmc'`` are keys of :py:meth:`gpnova.GP.train`'s ``mcmc_args``: ``prior``,
 ``prior_args``, ``proposal_distributions``, ``burn_in``, ``break_condition``, ``seed`` and ``log_scale``.

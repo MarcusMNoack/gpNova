@@ -5,13 +5,20 @@ import inspect
 from scipy.sparse import issparse
 
 
-def _warn_matrix_noise(source):
-    # FutureWarning rather than DeprecationWarning: the latter is hidden outside __main__,
-    # and the users this concerns call gpNova from scripts and notebooks
-    warnings.warn(
-        f"A {source} returning a noise matrix is deprecated: return the noise variances as a "
-        f"vector (one per data point). Correlated noise belongs in the kernel function. "
-        f"linalg_mode 'low_rank' already requires vector noise.", FutureWarning, stacklevel=3)
+def _check_noise_shape(value, shape, source):
+    """The noise and its gradient are vectors over the points: gpNova has no matrix noise.
+
+    Correlated noise is part of the covariance, so it belongs in the kernel function; every
+    linear-algebra mode adds the noise to K's diagonal, and the low-rank and Kronecker modes
+    could not represent anything else.
+    """
+    if issparse(value) or not isinstance(value, np.ndarray) or value.shape != shape:
+        got = "a sparse matrix" if issparse(value) else (
+            f"shape {value.shape}" if isinstance(value, np.ndarray) else type(value).__name__)
+        raise ValueError(
+            f"The {source} must return a np.ndarray of shape {shape}: the noise as a vector of "
+            f"variances, one per point (got {got}). Correlated noise belongs in the kernel function.")
+    return value
 
 
 class GPlikelihood:
@@ -93,7 +100,7 @@ class GPlikelihood:
     ##################################################################################
     #functions available from outside the class
     def update_state(self):
-        logger.debug("Updating noise matrix V after new hyperparameters communicated.")
+        logger.debug("Updating the noise variances V after new hyperparameters communicated.")
         self.V = self.calculate_V(self.x_data, self.hyperparameters)
 
     def calculate_V(self, x_data, hyperparameters):
@@ -101,18 +108,15 @@ class GPlikelihood:
         if self.v_n_params == 2: noise = self.noise_function(x_data, hyperparameters)
         elif self.v_n_params == 3: noise = self.noise_function(x_data, hyperparameters, self.args)
         else: raise Exception("No valid noise function signature.")
-        if np.ndim(noise) == 2 or issparse(noise): _warn_matrix_noise("noise_function")
-        return noise
+        return _check_noise_shape(noise, (len(x_data),), "noise_function")
 
     def calculate_V_grad(self, x, hyperparameters, direction=None):
         logger.debug("calculating noise gradient")
         if self.gradient_per_direction is True:
             grad = self.noise_function_grad(x, hyperparameters, direction)
-            if np.ndim(grad) == 2: _warn_matrix_noise("noise_function_grad")
-        else:
-            grad = self.noise_function_grad(x, hyperparameters)
-            if np.ndim(grad) == 3: _warn_matrix_noise("noise_function_grad")
-        return grad
+            return _check_noise_shape(grad, (len(x),), "noise_function_grad (gradient_per_direction=True)")
+        grad = self.noise_function_grad(x, hyperparameters)
+        return _check_noise_shape(grad, (len(hyperparameters), len(x)), "noise_function_grad")
 
     ##################################################################################
     def _default_noise_function(self, x, hyperparameters):

@@ -46,7 +46,6 @@ class GPposterior:
     def _new_KVinvY(self, K, V, m):
         """KVinvY for explicit hyperparameters; ``"low_rank"`` keeps K and the noise vector apart."""
         if self.kv_mode in ("low_rank", "kronecker"): return self.compute_new_KVinvY(None, m, K=K, V=V)
-        if np.ndim(V) == 1: V = np.diag(V)
         return self.compute_new_KVinvY(self.addKV(K, V), m)
 
     def compute_prior_covariance_matrix(self, x_data, hyperparameters):
@@ -281,12 +280,8 @@ class GPposterior:
             m = self.mean_columns(self.compute_mean(x_in, hyperparameters)) + np.asarray(k.T @ KVinvY)
         return self._mean_result(x_pred, x_out, self._per_output(m, x_out))
 
-    def posterior_mean_grad(self, x_pred, hyperparameters=None, x_out=None, direction=None, component=None):
+    def posterior_mean_grad(self, x_pred, hyperparameters=None, x_out=None, direction=None):
         self._reject_kronecker("posterior_mean_grad")
-        if component is not None:
-            warnings.warn("component is deprecated and will be removed in gpnova 1.0.0: the gradient covers "
-                          "every requested output; select one with x_out=[component].", FutureWarning, stacklevel=3)
-            if self.independent: x_out = [component]
         x_out = self._outputs(x_out)
         self._perform_input_checks(x_pred)
         KVinvY, hyperparameters = self._KVinvY_and_hyperparameters(hyperparameters)
@@ -688,16 +683,9 @@ class GPposterior:
                 }
 
     def add_noise(self, x_pred, v, S):
-        noise = self.noise_function(x_pred, self.hyperparameters)
-        assert isinstance(noise, np.ndarray), "noise function must return np.ndarray"
-        if np.ndim(noise) == 1:
-            v = v + noise
-            if S is not None: S = S + np.diag(noise)
-        elif np.ndim(noise) == 2:
-            v = v + np.diag(noise)
-            if S is not None: S = S + noise
-        else:
-            raise Exception("Wrong noise format: the noise function must return a 1-d or 2-d array")
+        noise = self.noise_function(x_pred, self.hyperparameters)   # a vector, checked there
+        v = v + noise
+        if S is not None: S = S + np.diag(noise)
         return v, S
 
     ###########################################################################

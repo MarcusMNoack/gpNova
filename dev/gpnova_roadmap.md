@@ -1,17 +1,18 @@
 # Roadmap to gpNova 1.0.0
 
-**Status:** Planning document. Nothing below is decided unless marked so. Items are marked **Done** as they land, with the commit.
+**Status:** Planning document. Nothing below is decided unless marked so. Finished items are removed; what changed is recorded in `HISTORY.rst`.
 
 ---
 
 ## 1. Decisions so far
 
 - **gpNova is internal for now.** Nothing user-facing has changed. The repository is `github.com/MarcusMNoack/gpNova`, private since 2026-11-02. The import and PyPI name is `gpnova`.
-- **gpNova 1.0.0 is the final API, so every breaking change has to land before it.** Moving users to gpNova changes only the import path, so 1.0.0 is where semantic versioning allows the breaks. Deprecations should land first wherever possible, so 1.0.0 only removes what users were already warned about.
+- **gpNova 1.0.0 is the final API, so every breaking change has to land before it.**
+- **No backward compatibility, no deprecations (decided 2026-11-06).** gpNova is new software, rolled out as part of a major gpCAM update that carries a clear warning and a summary of the changes. Breaking changes land directly: no FutureWarnings, no aliases for old arguments. What is needed instead is that the new API is correctly documented (docstrings, `HISTORY.rst`), and that removed inputs fail with a clear error rather than being ignored.
 - **Waiting for the license (as of 2026-11-04).** The software disclosure form is the related paperwork. gpNova stays private until the license arrives; other work can continue in the meantime.
 - **Open:** the timing.
 - **No shim.** At the moment of the switch, the predecessor package gets a final release from the same code, and there is never another one. All development continues in gpNova. Consequences:
-  - It works because almost all users come through gpCAM: once gpCAM depends on `gpnova`, they move without noticing.
+  - It works because almost all users come through gpCAM: once gpCAM depends on `gpnova`, they move with that major gpCAM update, whose warning and summary of changes tell them what is different.
   - **Pickles:** gpNova does not load objects pickled with the predecessor; users use one package or the other. No compatibility aliases (decided). gpCAM's changelog should say so at the switch.
 
 ---
@@ -35,16 +36,12 @@ Capabilities relevant to the framing:
 
 ## 3. Candidate changes
 
-### 3.1 Breaking: must be in 1.0.0 (deprecate first where possible)
+### 3.1 Breaking: must be in 1.0.0 (made directly, no deprecations; see §1)
 
-1. **One class. Done:** `GP` takes `multi_task_mode`, and the shape of `y_data` decides single- vs. multi-task, with one data representation per mode.
-2. **Remove matrix-valued noise.** A noise function or gradient returning a matrix is deprecated (FutureWarning). Correlated noise belongs in the kernel; the low-rank and Kronecker modes already require vector noise.
-3. **Make the multi-task setting an explicit argument. Done** with item 1.
-4. **A consistent posterior result contract. Done** as a strict, documented contract on the existing dicts: the same keys and shapes in every mode (`GP` class docstring, Notes), with independent outputs defined as the Cartesian GP with a kernel that is zero between outputs. **Follow-up for 1.0.0:** result objects — a frozen dataclass per method with readable attributes (`mean`, `variance`, `covariance`, …) and the shape table as field docs, implementing read-only `Mapping` under the old keys for a deprecation period. Not named tuples: the old keys are not identifiers, positional unpacking would make field order API, and tuple `==` on arrays raises.
-5. **Typed options instead of the `args` dict.** `args` has grown to dozens of string keys (preconditioners, imate, low rank, Kronecker, GPU). A misspelled key is silently ignored. Typed option groups would catch that.
-6. **The extension modules** `ggmp.py` and `deep_kernel_network.py` are excluded from the tests and from coverage. Drop them, move them to a separate package, or bring them under test.
-7. **Remove `posterior_mean_grad`'s `component`,** deprecated (FutureWarning): the gradient covers every requested output. This might be wrong, `component` here refers to the direction of the input space not the output index. Please check. 
-8. **One contract for the validation metrics. Done** (`4a7126a`): `y_test` is (V)/(V, 1) single-task or (V, No) multi-task, every metric takes `x_out`, an undefined score raises `ValueError` instead of returning inf/NaN, and `nlpd`/`crps`/`msll` use the predictive variance by default, so their values change.
+1. **Result objects for the posterior methods.** The posterior contract is in place on plain dicts: the same keys and shapes in every mode (`GP` class docstring, Notes). Next: a frozen dataclass per method with readable attributes (`mean`, `variance`, `covariance`, …) and the shape table as field docs, optionally implementing read-only `Mapping` under the old keys; a deprecation period is not needed (§1). Not named tuples: the old keys are not identifiers, positional unpacking would make field order API, and tuple `==` on arrays raises.
+2. **Typed options instead of the `args` dict.** `args` has grown to dozens of string keys (preconditioners, imate, low rank, Kronecker, GPU). A misspelled key is silently ignored. Typed option groups would catch that.
+3. **The extension modules** `ggmp.py` and `deep_kernel_network.py` are excluded from the tests and from coverage. Drop them, move them to a separate package, or bring them under test.
+4. **ADAM Issues** Adam in gpNova has three limitations, from reading the code: It ignores the bounds. Its learning rate is fixed at 0.01 and can't be set through train. It returns the last iterate rather than the best one seen.
 
 ### 3.2 Non-breaking: any release, ideally before 1.0.0
 
@@ -54,11 +51,9 @@ Capabilities relevant to the framing:
 4. **Per-output noise in Kronecker mode**, e.g. per-pixel detector noise. `KroneckerFactorization` already takes per-axis noise, so this is additive if wanted.
 5. **Report the imate bug upstream:** `convergence_tools.cpp:204` compares against `error_rtol * mean` instead of `|mean|`; gpNova works around it.
 6. **Unmeasured cases:** the lazy preconditioner above N = 10⁵ (its intended range); preconditioner choice in 2-D/3-D; HGDL's BLAS oversubscription on non-nanny Dask workers (a per-walker thread cap was proposed).
-7. **MCMC settings in `mcmc_args`, like `bo_args`. Done:** the six `mcmc_*` flags of `train` are keys of `mcmc_args` (`prior`, `prior_args`, `proposal_distributions`, `burn_in`, `break_condition`, `seed`, `log_scale`), validated by `gp_mcmc.resolve_mcmc_args`: an unknown key raises. No compatibility for the old flags (gpNova is new software). The prior's data, formerly all of `mcmc_args`, is `prior_args`. Follow-up: give `bo_args` the same unknown-key check.
+7. **Unknown-key check for `bo_args`.** `mcmc_args` raises on an unknown key (`gp_mcmc.resolve_mcmc_args`); `bo_args` still ignores one silently.
 8. **One log-scale rule for hyperparameters.** `mcmc` logs a hyperparameter when its bounds are positive and span at least a decade (`gp_mcmc.resolve_log_scale`); `bo` logs whenever they are positive (`gp_bo._LogAffineTransform`). They disagree on bounds like [0.1, 0.9] or [1, 5]. Aligning them leaves one rule to document, though the decade threshold would not prevent the harm BO's docstring measures for additive parameters at wide bounds ([0.1, 100]).
-9. **Consistent log-scale override values. Done** with item 7: `mcmc_args["log_scale"]` and `bo_args["log_scale"]` both take `"auto"` (default, the guess), True, False/None (none) and a mask. `None` used to mean the guess in `bo_args`.
-10. **Override for the `local` restart draws.** Restart points are drawn log-uniformly by a hard-coded `resolve_log_scale("auto", bounds)` in `GPtraining.local_optimize`, so a positive, additive hyperparameter cannot opt out. Low cost, since it only changes where the starts land.
-11. **Local training's stopping rule and failed starts. Done** (`8d2bb57`), from a real test's notes. `tolerance` defaults to None: scipy's own stopping rules for `local` (1e-4 for `global`), because 1e-4 set L-BFGS-B's relative `ftol`, which loosens in absolute terms as the total likelihood grows with N. A start that raises is skipped and the best of the others kept. An early stop under TNC, SLSQP or COBYLA no longer fails. Left as is: L-BFGS-B's first unscaled step lands on the box's bounds; the line search recovers.
+9. **Override for the `local` restart draws.** Restart points are drawn log-uniformly by a hard-coded `resolve_log_scale("auto", bounds)` in `GPtraining.local_optimize`, so a positive, additive hyperparameter cannot opt out. Low cost, since it only changes where the starts land.
 
 ### 3.3 Known scaling limits, for the docs
 
@@ -81,8 +76,8 @@ Capabilities relevant to the framing:
 ## 5. Suggested order
 
 1. Fix the ADAM bounds bug (§3.2.1).
-2. Release the deprecations for everything open in §3.1.
+2. Make the remaining breaking changes in §3.1, directly (§1).
 3. Non-breaking features as wanted, matrix-free low rank first (§3.2).
 4. Receive the license (§1), which is required before anything goes public.
-5. Release gpNova 1.0.0: the deprecated pieces removed, the final API. The predecessor gets its final release from the same code, with no shim.
-6. gpCAM switches its dependency, which moves almost all users.
+5. Release gpNova 1.0.0, the final API. The predecessor gets its final release from the same code, with no shim.
+6. A major gpCAM update switches its dependency, with a clear warning and a summary of the changes; that moves almost all users.

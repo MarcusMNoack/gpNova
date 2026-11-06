@@ -770,35 +770,22 @@ class GPkv:
 
     @staticmethod
     def addKV(K, V):
-        assert np.ndim(K) == 2, "K must be a 2-d matrix"
-        assert K.shape[0] == K.shape[1], "K must be square"
-
+        """K + diag(V): the noise variances ``V``, a vector, added to the diagonal of K, which
+        is dense or (gp2Scale) sparse. gpNova has no matrix noise; see ``GPlikelihood``."""
+        assert np.ndim(K) == 2 and K.shape[0] == K.shape[1], "K must be a square matrix"
+        if not (issparse(K) or isinstance(K, np.ndarray)):
+            raise Exception(f"K+V not possible with K of type {type(K).__name__}: "
+                            "K must be a np.ndarray or a scipy sparse matrix")
+        assert isinstance(V, np.ndarray) and V.shape == (K.shape[0],), \
+            "V must be the noise variances, a vector with one entry per row of K"
+        KV = K.copy()
         if issparse(K):
-            if issparse(V):
-                KV = K + V
-                return KV
-            else:
-                assert np.ndim(V) == 1, "K is sparse but V is a dense matrix; expected 1-d diagonal"
-                assert len(V) == K.shape[0], "diagonal noise V length must match K dimension"
-                logger.debug("Evaluating K+V in gp2Scale")
-                KV = K.copy()
-                K_diag = K.diagonal()
-                KV.setdiag(K_diag + V)
-                logger.debug("K+V in gp2Scale Computed")
-                return KV
-        elif isinstance(K, np.ndarray):
-            if issparse(V): V = V.toarray()
-            assert isinstance(V, np.ndarray), "K is np.ndarray, V is not"
-            assert np.ndim(V) == 1 or np.ndim(V) == 2, "V has strange dimensionality"
-            if np.ndim(V) == 2:
-                KV = K + V
-                return KV
-            else:
-                KV = K.copy()
-                np.fill_diagonal(KV, np.diag(K) + V)
-                return KV
+            logger.debug("Evaluating K+V in gp2Scale")
+            KV.setdiag(K.diagonal() + V)
+            logger.debug("K+V in gp2Scale Computed")
         else:
-            raise Exception("K+V not possible with the given formats")
+            np.fill_diagonal(KV, np.diag(K) + V)
+        return KV
 
     def solve(self, b, x0=None):
         # x0 shape normalization (zero-pad / column-broadcast) is handled inside

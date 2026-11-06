@@ -304,15 +304,13 @@ class GPMarginalLikelihood:
         B = KVinvY if component is None else KVinvY[:, [component]]
         a = None
         if self.gradient_per_direction is False:
+            # (H, N): one noise-variance derivative per hyperparameter and point, checked in
+            # GPlikelihood; a shape error there is the user's to see, not the message below
+            noise_der = self.calculate_V_grad(self.x_data, hyperparameters)
             try:
-                noise_der = self.calculate_V_grad(self.x_data, hyperparameters)
-                assert np.ndim(noise_der) == 2 or np.ndim(noise_der) == 3, \
-                    "noise gradient must be 2-d (diagonal per hyperparameter) or 3-d (full matrix per hyperparameter)"
-                if np.ndim(noise_der) == 2:
-                    noise_der_V = np.zeros((len(hyperparameters), len(self.x_data), len(self.x_data)))
-                    for i in range(len(hyperparameters)): np.fill_diagonal(noise_der_V[i], noise_der[i])
-                else: noise_der_V = noise_der
-                dK_dH = self.dk_dh(self.x_data, self.x_data, hyperparameters) + noise_der_V
+                dK_dH = np.array(self.dk_dh(self.x_data, self.x_data, hyperparameters), dtype=float)
+                diagonal = np.arange(len(self.x_data))
+                dK_dH[:, diagonal, diagonal] += noise_der
             except Exception as e:
                 raise Exception(
                     "The gradient evaluation dK/dh + dNoise/dh was not successful. "
@@ -334,16 +332,9 @@ class GPMarginalLikelihood:
             if self.gradient_per_direction is False:
                 matr = a[i]
             else:
+                noise_der = self.calculate_V_grad(self.x_data, hyperparameters, direction=i)   # (N,)
                 try:
-                    noise_der = self.calculate_V_grad(self.x_data, hyperparameters, direction=i)
-                    assert np.ndim(noise_der) == 2 or np.ndim(noise_der) == 1, \
-                        "noise gradient in gradient_per_direction mode must be 1-d (diagonal) or 2-d (full matrix)"
-                    if np.ndim(noise_der) == 1:
-                        dK_dH = self.dk_dh(
-                            self.x_data, self.x_data, hyperparameters, direction=i) + np.diag(noise_der)
-                    else:
-                        dK_dH = self.dk_dh(
-                            self.x_data, self.x_data, hyperparameters, direction=i) + noise_der
+                    dK_dH = self.dk_dh(self.x_data, self.x_data, hyperparameters, direction=i) + np.diag(noise_der)
                 except Exception as e:
                     raise Exception(
                         "The gradient evaluation dK/dh + dNoise/dh was not successful. "

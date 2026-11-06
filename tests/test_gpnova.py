@@ -434,7 +434,7 @@ def test_linalg_modes():
 
 def test_train_basic(client):
     def noiseC(x,hps):
-        return np.identity((len(x)))
+        return np.ones(len(x))
 
     my_gp1 = GP(x_data, y_data, np.array([1., 1., 1., 1., 1., 1.]), noise_function = noiseC)
     my_gp1.train(hyperparameter_bounds=np.array([[0.01,1],[0.01,10],[0.01,10],[0.01,10],[0.01,10],[0.01,10]]),
@@ -4394,21 +4394,6 @@ def test_posterior_gradients_agree_with_the_posterior():
             assert np.allclose(diagonal, g["dv/dx"])
 
 
-def test_posterior_mean_grad_component_is_deprecated():
-    rng = np.random.default_rng(6)
-    x, y, xp = rng.random((10, 2)), rng.random((10, 3)), rng.random((3, 2))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        independent, single = GP(x, y, np.ones(3)), GP(x, y[:, 0], np.ones(3))
-    with pytest.warns(FutureWarning, match="component is deprecated"):
-        selected = independent.posterior_mean_grad(xp, direction=0, component=2)
-    assert np.allclose(selected["dm/dx"], independent.posterior_mean_grad(xp, direction=0, x_out=[2])["dm/dx"])
-    assert np.array_equal(selected["x_out"], [2])
-    with pytest.warns(FutureWarning, match="component is deprecated"):
-        ignored = single.posterior_mean_grad(xp, direction=0, component=0)
-    assert np.allclose(ignored["dm/dx"], single.posterior_mean_grad(xp, direction=0)["dm/dx"])
-
-
 def test_data_shapes_are_checked_per_multi_task_mode():
     """Noise is (V, No) with multi_task_mode='cartesian' and (V) otherwise; appended outputs must
     match y_data's columns."""
@@ -4545,12 +4530,6 @@ def test_gp_properties_and_deprecated_accessor():
     assert gp.dask_client is None
     assert len(gp.m) == 15
     assert gp.mcmc_info is None
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        hps = gp.get_hyperparameters()
-    assert np.allclose(hps, gp.hyperparameters)
-    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
 
 
 def test_gp_warns_about_a_gpu_without_a_backend(monkeypatch):
@@ -4817,25 +4796,28 @@ def test_kv_rejects_an_unknown_mode_everywhere():
 def test_addKV_format_combinations():
     from gpnova.gp_kv import GPkv
 
+    """K dense or sparse, V the noise variances as a vector: gpNova has no matrix noise."""
     dense = np.array([[2.0, 0.1], [0.1, 3.0]])
     diag = np.array([0.5, 0.5])
-    assert np.allclose(np.diag(GPkv.addKV(dense, diag)), [2.5, 3.5])
-
-    full = np.diag(diag)
-    assert np.allclose(GPkv.addKV(dense, full), dense + full)
-
+    expected = dense + np.diag(diag)
+    KV = GPkv.addKV(dense, diag)
+    assert np.allclose(KV, expected) and np.allclose(dense, [[2.0, 0.1], [0.1, 3.0]]), "K is not modified"
     sp = sparse.csr_matrix(dense)
-    assert np.allclose(GPkv.addKV(sp, diag).toarray(), dense + full)
-    assert np.allclose(GPkv.addKV(sp, sparse.csr_matrix(full)).toarray(), dense + full)
-    # a sparse V against a dense K is densified rather than refused
-    assert np.allclose(GPkv.addKV(dense, sparse.csr_matrix(full)), dense + full)
-
-    try:
+    assert np.allclose(GPkv.addKV(sp, diag).toarray(), expected)
+    for bad_V in (np.diag(diag), sparse.csr_matrix(np.diag(diag)), np.ones(3), [0.5, 0.5]):
+        with pytest.raises(AssertionError, match="V must be the noise variances"):
+            GPkv.addKV(dense, bad_V)
+    with pytest.raises(AssertionError, match="square matrix"):
         GPkv.addKV("not a matrix", diag)
-    except Exception as e:
-        assert "2-d" in str(e) or "not possible" in str(e)
-    else:
-        raise AssertionError("a non-matrix K must be rejected")
+
+
+def test_kronecker_factorization_rejects_matrix_noise_from_a_direct_caller():
+    """GP checks the noise before it gets here; a direct caller is checked by the factorization."""
+    from gpnova.gp_lin_alg import calculate_kronecker_factorization
+    factors = [np.eye(3), np.eye(2)]
+    for bad in (np.eye(3) * 0.1, sparse.identity(3) * 0.1, np.full(2, 0.1)):
+        with pytest.raises(ValueError, match="vector of variances"):
+            calculate_kronecker_factorization(factors, bad)
 
 
 def test_kv_unpickles_older_states_without_preconditioner_slots():
@@ -4974,12 +4956,8 @@ def test_add_noise_rejects_an_unusable_noise_function():
     gp = GP(xx, yy, np.array([1., 1., 1.]),
             noise_function=lambda x, hps: np.full(len(x), 0.01))
     gp.likelihood.noise_function = lambda x, hps: np.ones((len(x), 2, 2))
-    try:
+    with pytest.raises(ValueError, match=r"must return a np.ndarray of shape \(3,\)"):
         gp.posterior_covariance(np.random.rand(3, 2), add_noise=True)
-    except Exception as e:
-        assert "Wrong noise format" in str(e)
-    else:
-        raise AssertionError("a 3-d noise array must not be silently dropped")
 
 
 def test_measured_noise_at_prediction_points():
@@ -5579,36 +5557,58 @@ def test_low_rank_mode_parsing_and_requirements():
         raise AssertionError("low_rank needs K and V apart")
 
 
-def test_matrix_noise_is_deprecated_and_rejected_by_low_rank():
-    """Noise is diagonal in gpNova; a noise matrix warns everywhere and fails in low_rank."""
-    def matrix_noise(x, h):
-        return np.eye(len(x)) * 0.02
+def test_noise_must_be_a_vector():
+    """gpNova has no matrix noise: the noise function returns one variance per point, its
+    gradient one derivative per hyperparameter and point. Correlated noise belongs in the kernel."""
+    def matrix_noise(x, h): return np.eye(len(x)) * 0.02
+    def sparse_noise(x, h): return sparse.identity(len(x)) * 0.02
+    def short_noise(x, h): return np.full(len(x) - 1, 0.02)
+    def list_noise(x, h): return [0.02] * len(x)
+    for noise in (matrix_noise, sparse_noise, short_noise, list_noise):
+        with pytest.raises(ValueError, match=r"noise_function must return a np.ndarray of shape \(200,\)"):
+            _rank_gp("Chol", noise_variances=None, noise_function=noise)
+    with pytest.raises(ValueError, match="got a sparse matrix"):
+        _rank_gp("Chol", noise_variances=None, noise_function=sparse_noise)
 
-    def matrix_noise_grad(x, h):
-        return np.zeros((len(h), len(x), len(x)))
+    def vector_noise(x, h): return np.full(len(x), 0.02)
+    def matrix_grad(x, h): return np.zeros((len(h), len(x), len(x)))
+    def matrix_grad_per_direction(x, h, direction): return np.zeros((len(x), len(x)))
+    gp = _rank_gp("Chol", noise_variances=None, noise_function=vector_noise, noise_function_grad=matrix_grad)
+    with pytest.raises(ValueError, match="noise_function_grad must return"):
+        gp.marginal_likelihood.neg_log_likelihood_gradient()
+    gp = _rank_gp("Chol", noise_variances=None, noise_function=vector_noise,
+                  noise_function_grad=matrix_grad_per_direction, gradient_per_direction=True)
+    with pytest.raises(ValueError, match=r"gradient_per_direction=True\) must return a np.ndarray of shape"):
+        gp.marginal_likelihood.neg_log_likelihood_gradient()
 
-    def matrix_noise_grad_per_direction(x, h, direction):
-        return np.zeros((len(x), len(x)))
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        gp = _rank_gp("Chol", noise_variances=None, noise_function=matrix_noise,
-                      noise_function_grad=matrix_noise_grad)
-        gp.marginal_likelihood.neg_log_likelihood_gradient()
-        gp = _rank_gp("Chol", noise_variances=None, noise_function=matrix_noise,
-                      noise_function_grad=matrix_noise_grad_per_direction, gradient_per_direction=True)
-        gp.marginal_likelihood.neg_log_likelihood_gradient()
-    sources = {"noise_function returning", "noise_function_grad returning"}
-    seen = {src for src in sources for w in caught
-            if issubclass(w.category, FutureWarning) and src in str(w.message)}
-    assert seen == sources
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            _rank_gp("low_rank_5", noise_variances=None, noise_function=matrix_noise)
-    except ValueError as e:
-        assert "diagonal noise" in str(e)
-    else:
-        raise AssertionError("low_rank must reject matrix noise")
+
+def test_noise_gradient_enters_the_likelihood_gradient_on_the_diagonal():
+    """Both gradient contracts give the finite-difference gradient of a noise hyperparameter."""
+    xx = np.random.default_rng(3).random((12, 2))
+    yy = np.sin(np.linalg.norm(xx, axis=1))
+    hps = np.array([1.0, 0.5, 0.05])
+
+    def kernel(x1, x2, h): return h[0] * np.exp(-(get_distance_matrix(x1, x2) / h[1]) ** 2)
+    def kernel_grad(x1, x2, h):
+        g = np.zeros((3, len(x1), len(x2)))
+        d = get_distance_matrix(x1, x2) / h[1]
+        g[0] = np.exp(-d ** 2)
+        g[1] = h[0] * np.exp(-d ** 2) * 2 * d ** 2 / h[1]
+        return g
+    def noise(x, h): return np.full(len(x), h[2]) * (1. + x[:, 0])
+    def noise_grad(x, h):
+        g = np.zeros((3, len(x)))
+        g[2] = 1. + x[:, 0]
+        return g
+    for per_direction in (False, True):
+        kw = dict(kernel_function_grad=(lambda x1, x2, h, d: kernel_grad(x1, x2, h)[d]) if per_direction else kernel_grad,
+                  noise_function_grad=(lambda x, h, d: noise_grad(x, h)[d]) if per_direction else noise_grad)
+        gp = GP(xx, yy, hps, kernel_function=kernel, noise_function=noise, gradient_per_direction=per_direction,
+                **kw)
+        analytic = gp.neg_log_likelihood_gradient(hyperparameters=hps)
+        nll, eps = gp.marginal_likelihood.neg_log_likelihood, 1e-6
+        fd = np.array([(nll(hps + eps * e) - nll(hps - eps * e)) / (2 * eps) for e in np.eye(3)])
+        assert np.allclose(analytic, fd, rtol=1e-4), (per_direction, analytic, fd)
 
 
 _KRON_OUT = (4, 3)   # output factor sizes of the Kronecker test kernels: 12 outputs
@@ -7125,34 +7125,6 @@ def test_mcmc_accepts_a_hugely_favourable_proposal():
                   prior_function=_module_level_prior, proposal_distributions=[pd])
     mcmc.run_mcmc(x0=np.array([4.0]), n_updates=30)
     assert len(mcmc.trace["f(x)"]) == 30
-
-
-def test_marginal_likelihood_gradient_per_direction_with_matrix_noise():
-    """gradient_per_direction with a 2-d noise gradient takes the non-diagonal branch."""
-    xx = np.random.rand(12, 2)
-    yy = np.sin(np.linalg.norm(xx, axis=1))
-    hps = np.array([1.0, 0.5, 0.5])
-
-    def kernel(x1, x2, hps):
-        return hps[0] * np.exp(-get_anisotropic_distance_matrix(x1, x2, hps[1:]) ** 2)
-
-    def kernel_grad(x1, x2, hps, direction):
-        eps = 1e-6
-        up, down = np.array(hps, dtype=float), np.array(hps, dtype=float)
-        up[direction] += eps
-        down[direction] -= eps
-        return (kernel(x1, x2, up) - kernel(x1, x2, down)) / (2 * eps)
-
-    def noise(x, hps):
-        return np.full(len(x), 0.01)
-
-    def noise_grad(x, hps, direction):
-        return np.zeros((len(x), len(x)))          # 2-d: a full matrix derivative
-
-    gp = GP(xx, yy, hps, kernel_function=kernel, kernel_function_grad=kernel_grad,
-            noise_function=noise, noise_function_grad=noise_grad, gradient_per_direction=True)
-    grad = gp.neg_log_likelihood_gradient(hyperparameters=hps)
-    assert grad.shape == (3,) and np.all(np.isfinite(grad))
 
 
 def test_bo_surrogate_helpers_handle_degenerate_inputs():

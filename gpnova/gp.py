@@ -181,14 +181,13 @@ class GP:
         is used if ``prior_mean_function`` is provided.
     noise_function : Callable, optional
         The noise function is a callable f(x,hyperparameters, [args]) that returns the noise
-        variances as a vector (1d np.ndarray) of len(x): gpNova models noise as diagonal.
-        Correlated noise belongs in ``kernel_function``. Returning a matrix of shape
-        (len(x), len(x)), dense or sparse, still works but is deprecated (FutureWarning), and
-        ``linalg_mode="low_rank_<r>"`` rejects it.
+        variances as a vector, a np.ndarray of shape (len(x),): gpNova models noise as
+        independent per point. Correlated noise belongs in ``kernel_function``; anything but
+        that vector, a matrix included, raises a ``ValueError``.
         The third argument ``args`` is optional.
         The input ``x`` is a numpy array of shape (N x D), (N x D+1) [x, output] points with
         ``multi_task_mode='cartesian'``. With ``'independent'`` and ``'kronecker'`` it returns one
-        variance per input point, the same for every output; Kronecker mode rejects matrix noise.
+        variance per input point, the same for every output.
         The hyperparameter array is the same that is communicated to mean and kernel functions.
         Only provide a noise function OR a noise variance vector, not both.
         This callable receives the full hyperparameter vector but must only use
@@ -198,10 +197,9 @@ class GP:
         at an input position with respect to the hyperparameters.
         It accepts as input an array of positions (of size N x D) and
         hyperparameters (a 1d array of length D+1 for the default kernel).
-        The return value is a 2d np.ndarray of shape (len(hyperparameters) x N), the derivatives
-        of the noise variances; with ``gradient_per_direction=True`` a 1d array of length N per
-        direction. The matrix forms (len(hyperparameters) x N x N), or N x N per direction, are
-        deprecated along with matrix-valued noise.
+        The return value is a np.ndarray of shape (len(hyperparameters), N), the derivatives
+        of the noise variances; with ``gradient_per_direction=True`` one of shape (N,) per
+        direction. Any other shape raises a ``ValueError``.
         If None is provided, either
         zeros are returned since the default noise function does not depend on
         hyperparameters, or, if ``noise_function`` is provided but no noise function gradient,
@@ -1620,22 +1618,6 @@ class GP:
         return hps
 
     ##################################################################################
-    def get_hyperparameters(self):
-        """
-        Get the current hyperparameters.
-
-        .. deprecated::
-            Use the :py:attr:`hyperparameters` property instead.
-
-        Returns
-        -------
-        hyperparameters : np.ndarray
-        """
-        warnings.warn('`get_hyperparameters()` is deprecated. Please use `hyperparameters`',
-                      DeprecationWarning, stacklevel=2)
-        return self.hyperparameters
-
-    ##################################################################################
     def get_prior_pdf(self):
         """
         Return the current GP prior covariance matrix and mean vector.
@@ -1742,7 +1724,7 @@ class GP:
         """
         return self.posterior.posterior_mean(x_pred, hyperparameters=hyperparameters, x_out=x_out)
 
-    def posterior_mean_grad(self, x_pred, hyperparameters=None, x_out=None, direction=None, component=None):
+    def posterior_mean_grad(self, x_pred, hyperparameters=None, x_out=None, direction=None):
         """
         This function calculates the gradient of the posterior mean for a set of input points.
 
@@ -1761,9 +1743,6 @@ class GP:
             default. Must be None for a single-task GP.
         direction : int, optional
             Direction of derivative, If None (default) the whole gradient will be computed.
-        component : int, optional
-            Deprecated, removed in 1.0.0: the gradient covers every requested output; for
-            ``'independent'`` outputs ``component`` means ``x_out=[component]``.
 
         Returns
         -------
@@ -1771,7 +1750,7 @@ class GP:
             With keys ``x``, ``x_out``, ``direction``, ``dm/dx``; shapes in the class Notes.
         """
         return self.posterior.posterior_mean_grad(x_pred, hyperparameters=hyperparameters,
-                                                  x_out=x_out, direction=direction, component=component)
+                                                  x_out=x_out, direction=direction)
 
     ###########################################################################
     def posterior_covariance(self, x_pred, x_out=None, variance_only=False, add_noise=False):
