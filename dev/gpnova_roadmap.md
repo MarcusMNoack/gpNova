@@ -54,6 +54,8 @@ Capabilities relevant to the framing:
 7. **Unknown-key check for `bo_args`.** `mcmc_args` raises on an unknown key (`gp_mcmc.resolve_mcmc_args`); `bo_args` still ignores one silently.
 8. **One log-scale rule for hyperparameters.** `mcmc` logs a hyperparameter when its bounds are positive and span at least a decade (`gp_mcmc.resolve_log_scale`); `bo` logs whenever they are positive (`gp_bo._LogAffineTransform`). They disagree on bounds like [0.1, 0.9] or [1, 5]. Aligning them leaves one rule to document, though the decade threshold would not prevent the harm BO's docstring measures for additive parameters at wide bounds ([0.1, 100]).
 9. **Override for the `local` restart draws.** Restart points are drawn log-uniformly by a hard-coded `resolve_log_scale("auto", bounds)` in `GPtraining.local_optimize`, so a positive, additive hyperparameter cannot opt out. Low cost, since it only changes where the starts land.
+10. **Implement the operator SLQ from the MD file** See the md file about an operator-valued SLQ as an alternative to IMATE. Perform tests
+11. **Implement and test a Vecchia preconditioner** See the md file about the Vecchia preconditior. Implement and test. 
 
 ### 3.3 Known scaling limits, for the docs
 
