@@ -34,6 +34,16 @@ The prior mean is checked wherever it is evaluated -- in training, at prediction
 not only on the data: a shape other than (N,) or (N, No), or a NaN or inf, raises a ``ValueError`` naming
 the mean function. A mean that returns a list now works.
 
+:py:meth:`gpnova.GP.gp_mutual_information`, :py:meth:`gpnova.GP.gp_total_correlation`,
+:py:meth:`gpnova.GP.gp_entropy` and :py:meth:`gpnova.GP.gp_entropy_grad` now include the data noise: they
+are about the observations y(x_data) and f(x_pred), so **their values change**. They used to treat the data
+as noise-free, which made a prediction at a data point return a value set by the 1e-9 jitter (mutual
+information about 10 instead of 0.5 log(1 + prior variance / noise)) and replicates singular.
+:py:meth:`gpnova.GP.joint_gp_prior` is unchanged: it is the prior over f.
+With ``add_noise=True``, :py:meth:`gpnova.GP.gp_relative_information_entropy` (and ``_set``) adds the noise to
+the prior as well as to the posterior; it used to compare the noise-free prior with the noisy posterior,
+which reported information gained far from any data.
+
 :py:meth:`gpnova.GP.posterior_mean_grad` no longer takes ``component``; select outputs with ``x_out``.
 ``GP.get_hyperparameters()`` is gone; use the :py:attr:`gpnova.GP.hyperparameters` property.
 

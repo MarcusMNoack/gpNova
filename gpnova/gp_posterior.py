@@ -110,6 +110,10 @@ class GPposterior:
         return self.prior.m
 
     @property
+    def V(self):
+        return self.likelihood.V
+
+    @property
     def gp2Scale(self):
         return self.data.gp2Scale
 
@@ -447,6 +451,23 @@ class GPposterior:
         kk = self.compute_covariances(x_in, x_in, self.hyperparameters)
         return K, k, kk
 
+    def _observed_joint_covariances(self, x_pred, x_out):
+        """:py:meth:`_joint_prior_covariances` with the data block K + V: the joint of the
+        observations y = f + noise and the requested pairs, which the information quantities are
+        about. What is known at x_data is y, never f; without V a prediction at a data point is
+        jitter-bound (log 1e-9) and replicates make the data block singular. Independent outputs
+        share one noise vector, as they share K."""
+        K, k, kk = self._joint_prior_covariances(x_pred, x_out)
+        return K + np.diag(self.V), k, kk
+
+    def _pair_noise(self, x_pred, x_out):
+        """The noise at the requested (point, output) pairs, flat and task-major, as
+        ``posterior_covariance(add_noise=True)`` adds it: one variance per input, shared by
+        the outputs, except in Cartesian mode, where the noise function sees the pairs."""
+        noise = self.noise_function(self._index_points(x_pred, x_out), self.hyperparameters)
+        if self.multi_task in ("independent", "kronecker"): noise = np.tile(noise, len(x_out))
+        return noise
+
     def _joint_prior_gradients(self, x_pred, x_out, direction):
         """dk/dx and d kk/dx of the joint prior, and the mean's derivative at the requested pairs,
         by central differences; for independent outputs those of one output (the mean's per output)."""
@@ -529,7 +550,7 @@ class GPposterior:
         self._reject_kronecker("gp_entropy")
         x_out = self._outputs(x_out)
         self._perform_input_checks(x_pred)
-        K, k, kk = self._joint_prior_covariances(x_pred, x_out)
+        K, k, kk = self._observed_joint_covariances(x_pred, x_out)
         S = np.block([[K, k], [k.T, kk]])
         S = S + np.identity(len(S)) * 1e-9
         entropy = self.entropy(S)
@@ -545,7 +566,7 @@ class GPposterior:
         self._reject_kronecker("gp_entropy_grad")
         x_out = self._outputs(x_out)
         self._perform_input_checks(x_pred)
-        K, k, kk = self._joint_prior_covariances(x_pred, x_out)
+        K, k, kk = self._observed_joint_covariances(x_pred, x_out)
         S1 = np.block([[K, k], [k.T, kk]])
         S1 = S1 + np.identity(len(S1)) * 1e-9
         k_g, kk_g, _ = self._joint_prior_gradients(x_pred, x_out, direction)
@@ -592,9 +613,9 @@ class GPposterior:
         return self.entropy(m1) + self.entropy(m2) - self.entropy(joint)
 
     def _noisy_joint_prior(self, x_pred, x_out, add_noise):
-        """K, kk and the joint covariance of the data and the requested pairs, kk jittered and with
-        the noise if ``add_noise``; for independent outputs those of one output."""
-        K, k, kk = self._joint_prior_covariances(x_pred, x_out)
+        """K + V, kk and the joint covariance of the observations and the requested pairs, kk
+        jittered and with the noise if ``add_noise``; for independent outputs those of one output."""
+        K, k, kk = self._observed_joint_covariances(x_pred, x_out)
         kk = kk + np.identity(len(kk)) * 1e-9
         if add_noise: v, kk = self.add_noise(self._index_points(x_pred, x_out), np.diag(kk), kk)
         return K, kk, np.block([[K, k], [k.T, kk]])
@@ -640,6 +661,8 @@ class GPposterior:
         self._perform_input_checks(x_pred)
         prio_mean, kk = self._prior_at(x_pred, x_out)
         kk = kk + (np.identity(len(kk)) * 1e-9)
+        # prior and posterior over the same quantity: f(x_pred), or with add_noise y(x_pred)
+        if add_noise: kk = kk + np.diag(self._pair_noise(x_pred, x_out))
         post_cov = self.posterior_covariance(x_pred, x_out=x_out, add_noise=add_noise)["S_flat"]
         post_cov = post_cov + (np.identity(len(post_cov)) * 1e-9)
         post_mean = self.posterior_mean(x_pred, x_out=x_out)["m(x)_flat"]

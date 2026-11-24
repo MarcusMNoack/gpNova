@@ -1861,7 +1861,8 @@ class GP:
     ###########################################################################
     def gp_entropy(self, x_pred, x_out=None):
         """
-        Function to compute the entropy of the gp prior probability distribution.
+        Function to compute the entropy of the joint prior distribution of the observations
+        y(x_data) = f(x_data) + noise and f(x_pred).
 
         Parameters
         ----------
@@ -1882,7 +1883,8 @@ class GP:
     ###########################################################################
     def gp_entropy_grad(self, x_pred, direction, x_out=None):
         """
-        Function to compute the gradient of entropy of the prior in a given direction.
+        Function to compute the gradient of :py:meth:`gp_entropy` for moving all points of
+        x_pred together in a given direction.
 
         Parameters
         ----------
@@ -1933,7 +1935,8 @@ class GP:
     def gp_mutual_information(self, x_pred, x_out=None, add_noise=False):
         """
         Function to calculate the mutual information between
-        the random variables f(x_data) and f(x_pred).
+        the observations y(x_data) = f(x_data) + noise and the random variables f(x_pred).
+        For one prediction point it is 0.5 * log(prior variance / posterior variance).
         The mutual information is always positive, as it is a KL divergence, and is bounded
         from below by 0. The maxima are expected at the data points. Zero is expected far from the
         data support.
@@ -1960,8 +1963,8 @@ class GP:
     def gp_total_correlation(self, x_pred, x_out=None, add_noise=False):
         """
         Function to calculate the interaction information between
-        the random variables f(x_data) and f(x_pred). This is the mutual information
-        of each f(x_pred) with f(x_data). It is also called the Multi-information.
+        the observations y(x_data) = f(x_data) + noise and the random variables f(x_pred).
+        This is the mutual information of each f(x_pred) with y(x_data). It is also called the Multi-information.
         It is best used when several prediction points are supposed to be mutually aware.
         The total correlation is always positive, as it is a KL divergence, and is bounded
         from below by 0. The maxima are expected at the data points. Zero is expected far from the
@@ -2003,7 +2006,8 @@ class GP:
             The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
             default. Must be None for a single-task GP.
         add_noise : bool, optional
-            If True the noise variances will be added to the posterior covariance. Default = False.
+            If True the noise variances will be added to the prior and the posterior covariance,
+            which then describe measurements y(x_pred) instead of f(x_pred). Default = False.
 
         Returns
         -------
@@ -2032,7 +2036,8 @@ class GP:
             The requested outputs of a multi-task GP as output indices, integers in 0 ... No - 1, all by
             default. Must be None for a single-task GP.
         add_noise : bool, optional
-            If True the noise variances will be added to the posterior covariance. Default = False.
+            If True the noise variances will be added to the prior and the posterior covariance,
+            which then describe measurements y(x_pred) instead of f(x_pred). Default = False.
 
         Returns
         -------

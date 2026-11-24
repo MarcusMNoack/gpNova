@@ -4277,6 +4277,10 @@ def test_independent_outputs_are_a_cartesian_gp_with_a_delta_kernel():
                 warnings.simplefilter("ignore")
                 a, b = (getattr(gp, method)(*arguments, x_out=x_out) for gp in (ind, cart))
             assert np.allclose(a[key], b[key], rtol=1e-6), method
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            a, b = (gp.gp_relative_information_entropy(xp, x_out=x_out, add_noise=True)["RIE"] for gp in (ind, cart))
+        assert np.isclose(a, b, rtol=1e-6)
 
 
 def _word_kernel(x1, x2, h):
@@ -4966,6 +4970,55 @@ def test_dense_K_warns_under_gp2Scale(client):
     del gp
     gc.collect()
     client.run(lambda: None)
+
+
+def test_information_methods_see_the_data_noise():
+    """MI, TC and the entropy are about the noisy observations y(x_data) and f(x_pred), so the data
+    block of the joint is K + V; without V they were set by the 1e-9 jitter at a data point. The
+    RIE compares prior and posterior of the same quantity, so add_noise adds the noise to both."""
+    def rbf(x1, x2, h):
+        return h[0] * np.exp(-0.5 * (x1[:, None, 0] - x2[None, :, 0]) ** 2 / h[1] ** 2)
+
+    # one point x=0, y=1, prior variance 1, noise 0.25, candidate x=0: 0.5 log(1 + 1/0.25)
+    gp = GP(np.array([[0.]]), np.array([1.]), init_hyperparameters=np.array([1., 1.]),
+            noise_variances=np.array([0.25]), kernel_function=rbf)
+    x = np.array([[0.]])
+    closed_form = 0.5 * np.log(1.0 + 1.0 / 0.25)
+    assert np.isclose(gp.gp_mutual_information(x)["mutual information"], closed_form, rtol=1e-6)
+    assert np.isclose(gp.gp_total_correlation(x)["total correlation"], closed_form, rtol=1e-6)
+    assert np.isclose(gp.posterior_covariance(x)["v(x)"][0], 0.2)
+    # the joint of y(0) (variance 1.25) and f(0) (variance 1), covariance 1: determinant 0.25
+    assert np.isclose(gp.gp_entropy(x)["entropy"], 1.0 + np.log(2 * np.pi) + 0.5 * np.log(0.25), rtol=1e-6)
+    # far from the data nothing is learned, about f or about a measurement y
+    far = np.array([[50.]])
+    for add_noise in (False, True):
+        assert abs(gp.gp_relative_information_entropy(far, add_noise=add_noise)["RIE"]) < 1e-8
+
+    # replicates: K alone is singular, K + V is not; two observations at noise 0.25 act as one at 0.125
+    gp = GP(np.array([[0.], [0.]]), np.array([1., 1.2]), init_hyperparameters=np.array([1., 1.]),
+            noise_variances=np.array([0.25, 0.25]), kernel_function=rbf)
+    closed_form = 0.5 * np.log(1.0 + 1.0 / 0.125)
+    assert np.isclose(gp.gp_mutual_information(x)["mutual information"], closed_form, rtol=1e-6)
+    assert np.isclose(gp.gp_total_correlation(x)["total correlation"], closed_form, rtol=1e-6)
+
+    # in general MI(y; f(x_pred)) = 0.5 (log|kk| - log|posterior covariance|)
+    rng = np.random.default_rng(3)
+    x_data = rng.random((15, 1))
+    gp = GP(x_data, np.sin(6 * x_data[:, 0]), init_hyperparameters=np.array([1., 0.3]),
+            noise_variances=rng.uniform(0.01, 0.1, 15), kernel_function=rbf)
+    xp = rng.random((4, 1))
+    kk = rbf(xp, xp, gp.hyperparameters) + 1e-9 * np.identity(4)
+    S = gp.posterior_covariance(xp)["S"]
+    expected = 0.5 * (np.linalg.slogdet(kk)[1] - np.linalg.slogdet(S)[1])
+    assert np.isclose(gp.gp_mutual_information(xp)["mutual information"], expected, rtol=1e-5)
+    # the entropy is H(y) + H(f(x_pred) | y); its gradient is for moving all of x_pred together
+    KV = rbf(x_data, x_data, gp.hyperparameters) + np.diag(gp.likelihood.V)
+    expected = 0.5 * (15 + 4) * (1 + np.log(2 * np.pi)) + 0.5 * (np.linalg.slogdet(KV)[1] + np.linalg.slogdet(S)[1])
+    assert np.isclose(gp.gp_entropy(xp)["entropy"], expected, rtol=1e-6)
+    eps = 1e-5
+    shifted = [gp.gp_entropy(xp + sign * eps)["entropy"] for sign in (1, -1)]
+    gradient = gp.gp_entropy_grad(xp, 0)["dH/dx"]
+    assert np.isclose(gradient, 0.5 * (shifted[0] - shifted[1]) / eps, rtol=1e-3)
 
 
 def test_kl_div_warns_on_a_negative_result(monkeypatch):
@@ -5800,6 +5853,8 @@ def test_kronecker_mode_matches_the_cartesian_gp():
             b = reference.posterior_covariance(xp, variance_only=False, add_noise=True)
             assert np.allclose(a["v(x)"], b["v(x)"], atol=1e-12)
             if not variance_only: assert np.allclose(a["S"], b["S"], atol=1e-12)
+        assert np.isclose(kron.gp_relative_information_entropy(xp, add_noise=True)["RIE"],
+                          reference.gp_relative_information_entropy(xp, add_noise=True)["RIE"], rtol=1e-8)
 
 
 def test_kronecker_mode_uses_an_analytic_kernel_gradient():
