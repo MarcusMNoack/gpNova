@@ -8,6 +8,7 @@
 2. **A compactly supported kernel reports its own support**, so gpNova computes the sparsity pattern once per training run and evaluates the kernel only on that pattern (§4). A user setting switches the fixed pattern on or off.
 3. **The user supplies the worst-case hyperparameters and is responsible for them** (decided 2026-11-30). The pattern depends only on them (§4.1).
 4. **A low-rank kernel returns its factor, not an operator** (§5).
+5. **Only the upper triangle is stored and evaluated** (decided 2026-11-30): half the kernel evaluations and half the memory at rest (§4.3).
 
 ## 2. Why
 
@@ -34,23 +35,24 @@ Mixing is rejected, not resolved: a kernel that returns a dense array for some c
 
 ### 4.1 Protocol
 
-A compactly supported kernel is an object with two methods besides `__call__`:
+A compactly supported kernel keeps the usual signature, `k(x1, x2, hps[, args])`, and adds one method:
 
 ```python
 class CompactKernel:
     def support(self, x1, x2, hps):
         """(rows, cols): every pair that can be nonzero at hps. No kernel values."""
-    def values(self, x1, x2, hps, rows, cols):
-        """The kernel on exactly those pairs, a 1-d array aligned with rows/cols."""
     def __call__(self, x1, x2, hps):
-        """Plain evaluation, sparse; for kernels used outside the fixed-pattern path."""
+        """On the fixed-pattern path: x1[i] and x2[i] form one pair, and the result is the
+        1-d array k(x1[i], x2[i]). Elsewhere: the usual (len(x1), len(x2)) matrix."""
 ```
+
+The kernel never sees the pattern (decided 2026-11-30): gpNova gathers the two points of every stored pair, `x[rows]` and `x[cols]`, and passes them as `x1` and `x2`. How the kernel tells a pairwise call from a matrix call is open (§7).
 
 Per training run:
 
 1. The user gives the worst-case hyperparameters `h_max` as `options.sparsity.support_hyperparameters`; without them, the fixed pattern raises an error saying so.
 2. It calls `support(x, x, h_max)` once and stores the pattern as CSR (`indptr`, `indices`), with an empty `data` array of the same length.
-3. Every evaluation calls `values(x, x, hps, rows, cols)` and writes the result into `data`. Nothing is converted, sorted or reassembled.
+3. Every evaluation calls the kernel on the gathered pairs and writes the result into `data`. Nothing is converted, sorted or reassembled.
 
 A kernel that is a plain function keeps today's path, so nothing existing breaks.
 
@@ -77,7 +79,11 @@ Nothing about the pattern requires evaluating the kernel on the full matrix: `su
 - CG, MINRES and imate work on CSR. The pivoted Cholesky reads rows from CSR.
 - The diagonal is always in the pattern: k(x, x) > 0 and V is added there (`GPkv.addKV` uses `setdiag`, which keeps the structure when the diagonal entries exist).
 - **Kept zeros.** Entries inactive at the current hyperparameters are stored as explicit zeros. SciPy drops explicit zeros in several operations (sums of matrices, products, `eliminate_zeros`), so arithmetic on K goes through `data` or through operations that preserve the structure.
-- **Optionally, half the evaluations.** Store the upper triangle's positions and a precomputed mirror map into the full pattern; `values` then runs on the upper triangle only, and filling the lower half is one indexed copy.
+- **Upper triangle only** (decision 5). The pattern holds the pairs with row ≤ column, and `values` runs on those. Every consumer of K must then work from the upper triangle U, with K = U + Uᵀ − diag(U):
+  - CG, MINRES: a symmetric matrix-vector product, `U @ v + U.T @ v - d * v`, as a `LinearOperator`. Two passes over U instead of one over K.
+  - The pivoted Cholesky: row j of K is row j of U plus column j of U.
+  - Incomplete Cholesky works from one triangle anyway; CHOLMOD accepts one triangle (`stype`).
+  - **imate does not**: it rejects a `LinearOperator`, and given the upper triangle alone it returns `nan` (checked 2026-11-30). So each imate call needs the full K built temporarily from U, and the peak memory is that of the full matrix again. With gpNova's own SLQ (roadmap §6.1) the log-determinant runs on the symmetric product above and the full K is never needed. ILU, `splu` and AMG also need the full matrix.
 
 ### 4.4 Distribution
 
@@ -135,14 +141,16 @@ An operator-like interface does fit the other half of §3.2.1: kernels that are 
 
 ## 7. Open questions
 
-1. **Upper triangle only?** Halving the evaluations (§4.3) costs one index array of the pattern's size. Worth it when kernel evaluation dominates; to be measured.
-2. **`values` on the GPU.** The pattern is host-side; evaluating `values` on a GPU needs the gathered input rows `x1[rows]`, `x2[cols]` on the device, which is nnz × D floats. Possibly in chunks.
+1. **Pairwise call or matrix call?** With one signature, a kernel called with `len(x1) == len(x2)` cannot know whether a matrix or pairwise values are wanted. Options: a keyword (`pairwise=True`), a separate method, or a kernel class that only ever works pairwise and leaves matrices to gpNova.
+2. **Kernel values on the GPU** (decided in outline 2026-11-30): only the input points that are needed go to the GPU, the values are computed there and come back to the host, where they are written into the pattern for the linear algebra. Two things to settle in the implementation:
+   - *Where the gather happens.* Gathered on the host, the pairs are two arrays of nnz × D numbers, 2·D times the size of the values that come back (12 GB each at nnz = 5·10⁸, D = 3), so the inputs, not the results, dominate the traffic, and they must go in chunks. Gathered on the GPU from x (N × D, small) and the pattern indices kept there across evaluations, only the values cross the bus. gpNova can do this without the kernel knowing.
+   - *The round trip.* imate copies K to its GPUs again for the log-determinant, so K crosses the bus twice per evaluation. With gpNova's own SLQ on the GPU (roadmap §6.1) it would stay there. To measure on Perlmutter against the CPU path.
 
-Settled: who supplies the worst case, and what happens for kernels whose support is not largest at a single corner (§4.1, the contract).
+Settled: who supplies the worst case, and what happens for kernels whose support is not largest at a single corner (§4.1, the contract); storing the upper triangle only (decision 5).
 
 ## 8. Order of work
 
 1. `LowRank` return type and the low-rank mode using it (§5.1). Small, exact, testable against today's low-rank mode; makes the Fourier kernel (§3.3.5) efficient.
-2. The `CompactKernel` protocol, `options.sparsity`, the CSR pattern store and its rules (§4), with the anisotropic Wendland kernel as the first implementation. Tested against today's gp2Scale path at the worst case and inside it.
+2. The `CompactKernel` protocol, `options.sparsity`, the upper-triangle CSR pattern store and its rules (§4), with the anisotropic Wendland kernel as the first implementation. Tested against today's gp2Scale path at the worst case and inside it.
 3. Distribution by row ranges (§4.4) and gp2Scale without Dask (§3.3.2).
-4. `SparsePlusLowRank` and the SPARKLE `GPkv` mode (§6), then SLE.
+4. `SparsePlusLowRank` and the SPARKLE `GPkv` mode (§6). SLE is tabled until these exist (roadmap §3.3.4).
