@@ -39,7 +39,7 @@ Capabilities relevant to the framing:
 ### 3.1 Breaking: must be in 1.0.0 (made directly, no deprecations; see §1)
 
 1. **Result objects for the posterior methods.** The posterior contract is in place on plain dicts: the same keys and shapes in every mode (`GP` class docstring, Notes). Next: a frozen dataclass per method with readable attributes (`mean`, `variance`, `covariance`, …) and the shape table as field docs, optionally implementing read-only `Mapping` under the old keys; a deprecation period is not needed (§1). Not named tuples: the old keys are not identifiers, positional unpacking would make field order API, and tuple `==` on arrays raises.
-2. **Typed options instead of the `args` dict.** `args` has grown to dozens of string keys (preconditioners, imate, low rank, Kronecker, GPU). A misspelled key is silently ignored. Typed option groups would catch that.
+2. **Typed `mcmc_args` and `bo_args`.** The constructor's settings are typed (`GPOptions`); `train()`'s `mcmc_args` and `bo_args` are still dicts. `mcmc_args` already rejects an unknown key, `bo_args` does not (see §3.2.6). Same style: frozen dataclasses, accepted as a dataclass or a nested dict.
 3. **The extension modules** `ggmp.py` and `deep_kernel_network.py` are excluded from the tests and from coverage. Drop them, move them to a separate package, or bring them under test.
 4. **Adam settings and result.** Adam is unconstrained by design (results outside the bounds are kept, with a warning). Two limitations remain: its learning rate is fixed at 0.01 and cannot be set through `train`, and it returns the last iterate rather than the best one seen.
 
@@ -62,6 +62,7 @@ Items 1–4 build on each other. The theory and a validated reference implementa
 2. **gp2Scale without Dask.** Item 1 makes the covariance computation, the only part gp2Scale distributes, much cheaper. gp2Scale can then run on one node without distributed computing: if no `dask_client` is given, check the size of the sparsity pattern, warn if it is too large for one node, and otherwise compute locally. Note that the stochastic log-determinant, not the covariance, dominates a gp2Scale likelihood evaluation; a fixed pattern also allows a sparse Cholesky with a reusable symbolic analysis, exact log-determinants and analytic gradients at moderate N.
 3. **SPARKLE gp2Scale** (SParse And low-Rank Kernel for Likelihood-driven Exact GPs). Kernels that return two terms, a sparse one and a low-rank one, K = S + UUᵀ. The linear algebra treats them separately: sparse solves and log-determinants with S + V, and a Q × Q Woodbury and determinant-lemma correction for UUᵀ. This scales like gp2Scale while allowing kernels with global support.
 4. **SLE with SPARKLE.** The sparse landmark embedding (SLE) kernel splits exactly into a sparse and a low-rank term (`dev/sle_gp2scale_plan_rev2.md`, Theorem 1), so item 3 covers it. Planned as the first class of a new module on top of `GP` that will collect classes setting up the GP in different ways.
+5. **New n-dim Fourier kernel** SPARKLE will require flexible low-rank far-field kernels. The Fourier kernel of `dev/fixed_rank_fourier_kernel_gpNova.md` and `dev/rff_kernel.py` serves that perpose. The kernel should be implemented in kernels.py and then it can be imported by users.  
 
 ### 3.4 Known scaling limits, for the docs
 

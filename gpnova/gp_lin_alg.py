@@ -2,8 +2,9 @@
 
 Provides Cholesky, LU, and sparse solvers with optional dispatch to PyTorch
 (CUDA / MPS) or CuPy GPU backends.  All public functions accept a
-``compute_device`` argument (``"cpu"`` or ``"gpu"``) and an ``args`` dict for
-fine-grained options such as ``"GPU_engine"`` and ``"GPU_device"``.
+``compute_device`` argument (``"cpu"`` or ``"gpu"``) and ``options``, a
+:py:class:`gpnova.options.GPOptions` or the same structure as a nested dict (None for the
+defaults), for fine-grained settings such as ``options.gpu.engine``.
 
 Also exposes a sparse preconditioner framework (``calculate_sparse_preconditioner``)
 with ILU, incomplete Cholesky, block Jacobi, additive Schwarz, and AMG
@@ -20,6 +21,8 @@ from scipy import sparse
 from scipy.linalg import cho_factor, cho_solve, solve_triangular
 from scipy.sparse import identity
 from scipy.sparse.linalg import cg, minres, onenormest, splu, spsolve, spsolve_triangular
+
+from .options import GPOptions, normalize_preconditioner_type
 
 warnings.simplefilter("once", UserWarning)
 
@@ -62,24 +65,25 @@ def _rank1_update_non_pd_message(disc):
 # GPU engine / device detection
 # --------------------------------------------------------------------------
 
-def _normalize_args(args):
-    return {} if args is None else args
+def _options(options):
+    """A :py:class:`GPOptions` from ``None`` (the defaults), a ``GPOptions`` or a nested dict."""
+    return GPOptions.coerce(options)
 
 
-def _torch_gpu_device(args=None):
+def _torch_gpu_device(options=None):
     """Return a usable torch device (CUDA or MPS) or ``None``.
 
-    Honors ``args["GPU_device"]`` (e.g. ``"cuda:1"``, ``"mps"``) and
-    ``args["GPU_device_index"]`` when picking the default CUDA device.
+    Honors ``options.gpu.device`` (e.g. ``"cuda:1"``, ``"mps"``) and
+    ``options.gpu.device_index`` when picking the default CUDA device.
     """
-    args = _normalize_args(args)
+    gpu = _options(options).gpu
     if importlib.util.find_spec("torch") is None:
         return None
     import torch
 
-    if "GPU_device" in args:
+    if gpu.device is not None:
         try:
-            requested_device = torch.device(str(args["GPU_device"]))
+            requested_device = torch.device(str(gpu.device))
         except Exception:
             return None
         if requested_device.type == "cuda":
@@ -90,8 +94,9 @@ def _torch_gpu_device(args=None):
         return requested_device
 
     if torch.cuda.is_available():  # pragma: no cover - needs a GPU
-        device_index = int(args.get("GPU_device_index",
-                                    torch.cuda.current_device() if torch.cuda.device_count() > 0 else 0))
+        device_index = gpu.device_index
+        if device_index is None:
+            device_index = torch.cuda.current_device() if torch.cuda.device_count() > 0 else 0
         return torch.device(f"cuda:{device_index}")
 
     mps_backend = getattr(torch.backends, "mps", None)
@@ -121,13 +126,12 @@ def _cupy_device_count_positive():  # pragma: no cover - needs cupy installed
 _GPU_ENGINE_ALIASES = {"torch": "torch", "pytorch": "torch", "cupy": "cupy"}
 
 
-def gpu_engine_unavailable_reason(engine, args=None):
+def gpu_engine_unavailable_reason(engine, options=None):
     """Why ``engine`` cannot be used right now, or ``None`` if it can.
 
     Separates the two failure modes a user needs to tell apart: the package is not
     installed at all, versus it is installed but exposes no usable device.
     """
-    args = _normalize_args(args)
     canonical = _GPU_ENGINE_ALIASES.get(str(engine).lower())
     if canonical is None:
         return (f"`{engine}` is not a supported GPU engine; "
@@ -135,7 +139,7 @@ def gpu_engine_unavailable_reason(engine, args=None):
     if canonical == "torch":
         if importlib.util.find_spec("torch") is None:
             return "pytorch is not installed"
-        if _torch_gpu_device(args) is None:
+        if _torch_gpu_device(options) is None:
             return "pytorch is installed but exposes no usable CUDA or MPS device"
         return None  # pragma: no cover - needs a GPU
     if importlib.util.find_spec("cupy") is None:
@@ -145,7 +149,7 @@ def gpu_engine_unavailable_reason(engine, args=None):
     return None  # pragma: no cover - needs a GPU
 
 
-def get_gpu_engine(args):
+def get_gpu_engine(options):
     """Return the active GPU engine name (``"torch"``, ``"cupy"``, or ``None``).
 
     Unlike a simple package-presence check, this also verifies that the selected
@@ -155,12 +159,12 @@ def get_gpu_engine(args):
     already means a GPU was asked for. A ``None`` result is therefore always a request
     that could not be honored, and always warrants a warning saying why -- silently
     computing on the CPU after the user asked for a GPU is the one outcome that helps
-    nobody. ``args["GPU_engine"]`` accepts ``"torch"`` (or ``"pytorch"``) and ``"cupy"``.
+    nobody. ``options.gpu.engine`` accepts ``"torch"`` (or ``"pytorch"``) and ``"cupy"``.
     """
-    args = _normalize_args(args)
-    if "GPU_engine" in args:
-        requested = args["GPU_engine"]
-        reason = gpu_engine_unavailable_reason(requested, args)
+    options = _options(options)
+    if options.gpu.engine is not None:
+        requested = options.gpu.engine
+        reason = gpu_engine_unavailable_reason(requested, options)
         if reason is None:  # pragma: no cover - needs a GPU
             return _GPU_ENGINE_ALIASES[str(requested).lower()]
         warnings.warn(
@@ -169,14 +173,14 @@ def get_gpu_engine(args):
             stacklevel=2)
         return None
 
-    if _torch_gpu_device(args) is not None:  # pragma: no cover - needs a GPU
+    if _torch_gpu_device(options) is not None:  # pragma: no cover - needs a GPU
         return "torch"
     if _cupy_gpu_available():  # pragma: no cover - needs a GPU
         return "cupy"
     warnings.warn(
         "A GPU was requested (compute_device='gpu') but no usable GPU backend was "
         "found. Install pytorch (with CUDA or MPS) or cupy, or select one explicitly "
-        "with args['GPU_engine']. Falling back to the CPU.",
+        "with options.gpu.engine. Falling back to the CPU.",
         stacklevel=2)
     return None
 
@@ -185,7 +189,7 @@ def _imate_gpu_enabled():
     """Whether imate can use a GPU for the stochastic log-determinant.
 
     imate ships its own CUDA backend. It does not go through pytorch or cupy, so neither
-    ``args["GPU_engine"]`` nor whether those packages are installed has any bearing here
+    ``options.gpu.engine`` nor whether those packages are installed has any bearing here
     -- gating on them would disable imate's GPU on a machine that has a perfectly good
     one. Ask imate itself.
     """
@@ -200,7 +204,7 @@ def _imate_gpu_enabled():
 # LU
 # --------------------------------------------------------------------------
 
-def calculate_sparse_LU_factor(M, args=None):
+def calculate_sparse_LU_factor(M, options=None):
     """Compute the sparse LU factorization of ``M`` via SuperLU."""
     assert sparse.issparse(M), "M must be a sparse matrix for LU factorization"
     logger.debug("calculate_sparse_LU_factor")
@@ -208,7 +212,7 @@ def calculate_sparse_LU_factor(M, args=None):
     return LU
 
 
-def calculate_LU_solve(LU, vec, args=None):
+def calculate_LU_solve(LU, vec, options=None):
     """Solve ``M x = vec`` given a pre-computed SuperLU factorization."""
     assert isinstance(vec, np.ndarray), "vec must be np.ndarray for LU solve"
     if np.ndim(vec) == 1: vec = vec.reshape(len(vec), 1)
@@ -221,7 +225,7 @@ def calculate_LU_solve(LU, vec, args=None):
     return res
 
 
-def calculate_LU_logdet(LU, args=None):
+def calculate_LU_logdet(LU, options=None):
     """Return log|det M| from a SuperLU factorization via the U diagonal."""
     logger.debug("calculate_LU_logdet")
     upper_diag = abs(LU.U.diagonal())
@@ -234,20 +238,20 @@ def calculate_LU_logdet(LU, args=None):
 # Dense Cholesky
 # --------------------------------------------------------------------------
 
-def calculate_Chol_factor(M, compute_device="cpu", args=None):
+def calculate_Chol_factor(M, compute_device="cpu", options=None):
     """Return the lower-triangular Cholesky factor of the symmetric PD matrix ``M``."""
     assert isinstance(M, np.ndarray), "M must be np.ndarray for Cholesky factorization"
-    args = _normalize_args(args)
-    if "Chol_factor_compute_device" in args: compute_device = args["Chol_factor_compute_device"]
+    options = _options(options)
+    if options.gpu.chol_factor_device is not None: compute_device = options.gpu.chol_factor_device
     logger.debug(f"calculate_Chol_factor on {compute_device}")
     try:
         if compute_device == "cpu":
             c, _ = cho_factor(M, lower=True)
         elif compute_device == "gpu":
-            engine = get_gpu_engine(args)
+            engine = get_gpu_engine(options)
             if engine == "torch":  # pragma: no cover
                 import torch
-                device = _torch_gpu_device(args)
+                device = _torch_gpu_device(options)
                 A = torch.as_tensor(M, device=device)
                 L = torch.linalg.cholesky(A)
                 c = L.detach().cpu().numpy()
@@ -269,7 +273,7 @@ def calculate_Chol_factor(M, compute_device="cpu", args=None):
     return c
 
 
-def update_Chol_factor(old_chol_factor, new_matrix, compute_device="cpu", args=None):
+def update_Chol_factor(old_chol_factor, new_matrix, compute_device="cpu", options=None):
     """Extend an existing Cholesky factor to cover ``new_matrix`` via rank-n update.
 
     Note: ``compute_device`` is currently fixed to ``"cpu"`` regardless of the
@@ -277,31 +281,30 @@ def update_Chol_factor(old_chol_factor, new_matrix, compute_device="cpu", args=N
     """
     assert isinstance(new_matrix, np.ndarray), "new_matrix must be np.ndarray for Cholesky update"
     compute_device = "cpu"
-    #if "update_Chol_factor_compute_device" in args: compute_device = args["update_Chol_factor_compute_device"]
     logger.debug(f"update_Chol_factor on {compute_device}")
     size = len(old_chol_factor)
     KV = new_matrix
     kk = KV[size:, size:]
     k = KV[size:, 0:size]
-    return cholesky_update_rank_n(old_chol_factor, k.T, kk, compute_device=compute_device, args=args)
+    return cholesky_update_rank_n(old_chol_factor, k.T, kk, compute_device=compute_device, options=options)
 
 
-def calculate_Chol_solve(factor, vec, compute_device="cpu", args=None):
+def calculate_Chol_solve(factor, vec, compute_device="cpu", options=None):
     """Solve ``A x = vec`` given the lower-triangular Cholesky factor of ``A``."""
     assert isinstance(vec, np.ndarray), "vec must be np.ndarray for Cholesky solve"
     if np.ndim(vec) == 1: vec = vec.reshape(len(vec), 1)
     if vec.dtype != factor.dtype:
         vec = vec.astype(factor.dtype, copy=False)
-    args = _normalize_args(args)
-    if "Chol_solve_compute_device" in args: compute_device = args["Chol_solve_compute_device"]
+    options = _options(options)
+    if options.gpu.chol_solve_device is not None: compute_device = options.gpu.chol_solve_device
     logger.debug(f"calculate_Chol_solve on {compute_device}")
     if compute_device == "cpu":
         res = cho_solve((factor, True), vec)
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = get_gpu_engine(options)
         if engine == "torch":  # pragma: no cover
             import torch
-            device = _torch_gpu_device(args)
+            device = _torch_gpu_device(options)
             L = torch.as_tensor(factor, device=device)
             b = torch.as_tensor(vec, device=device)
             y = torch.linalg.solve_triangular(L, b, upper=False)
@@ -328,19 +331,19 @@ def calculate_Chol_solve(factor, vec, compute_device="cpu", args=None):
     return res
 
 
-def calculate_Chol_logdet(factor, compute_device="cpu", args=None):
+def calculate_Chol_logdet(factor, compute_device="cpu", options=None):
     """Return log|det A| = 2 * sum(log(diag(L))) from the Cholesky factor ``L``."""
-    args = _normalize_args(args)
-    if "Chol_logdet_compute_device" in args: compute_device = args["Chol_logdet_compute_device"]
+    options = _options(options)
+    if options.gpu.chol_logdet_device is not None: compute_device = options.gpu.chol_logdet_device
     logger.debug(f"calculate_Chol_logdet on {compute_device}")
     if compute_device == "cpu":
         upper_diag = abs(factor.diagonal())
         logdet = 2.0 * np.sum(np.log(upper_diag))
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = get_gpu_engine(options)
         if engine == "torch":  # pragma: no cover
             import torch
-            device = _torch_gpu_device(args)
+            device = _torch_gpu_device(options)
             L = torch.as_tensor(factor, device=device)
             logdet = 2.0 * torch.sum(torch.log(torch.diag(L))).cpu().item()
         elif engine == "cupy":  # pragma: no cover
@@ -360,7 +363,7 @@ def calculate_Chol_logdet(factor, compute_device="cpu", args=None):
     return logdet
 
 
-def spai(A, m, args=None):
+def spai(A, m, options=None):
     """Sparse Approximate Inverse preconditioner via m-step SPAI iteration."""
     assert sparse.issparse(A), "A must be sparse for SPAI"
     assert isinstance(m, int), "m must be int (SPAI iteration count)"
@@ -386,45 +389,17 @@ def spai(A, m, args=None):
 # --------------------------------------------------------------------------
 # Sparse preconditioner framework
 #
-# `calculate_sparse_preconditioner(KV, args)` dispatches on
-# args["sparse_preconditioner_type"] (default "ilu") and returns
+# `calculate_sparse_preconditioner(KV, options)` dispatches on
+# options.preconditioner.type (default "ilu") and returns
 # (factor, operator). The factor is implementation-specific; the operator
 # is a scipy.sparse.linalg.LinearOperator suitable for passing as M to
 # cg/minres. `resolve_gp2scale_linalg_mode` lets a mode string like
-# "sparseCGpre_amg" auto-populate args["sparse_preconditioner_type"].
+# "sparseCGpre_amg" set options.preconditioner.type.
 # --------------------------------------------------------------------------
 
 def normalize_sparse_preconditioner_type(preconditioner_type):
-    """Resolve user-facing preconditioner aliases to canonical names."""
-    preconditioner_type = str(preconditioner_type).lower()
-    aliases = {
-        "ilu": "ilu",
-        "ic": "ichol",
-        "ichol": "ichol",
-        "incomplete_cholesky": "ichol",
-        "ichol0": "ichol0",
-        "native_ic": "native_incomplete_cholesky",
-        "native_ichol": "native_incomplete_cholesky",
-        "legacy_ic": "native_incomplete_cholesky",
-        "legacy_ichol": "native_incomplete_cholesky",
-        "native_incomplete_cholesky": "native_incomplete_cholesky",
-        "legacy_incomplete_cholesky": "native_incomplete_cholesky",
-        "block_jacobi": "block_jacobi",
-        "blockjacobi": "block_jacobi",
-        "schwarz": "additive_schwarz",
-        "additive_schwarz": "additive_schwarz",
-        "amg": "amg",
-    }
-    if preconditioner_type not in aliases:
-        raise ValueError(
-            "Unknown sparse preconditioner type "
-            f"{preconditioner_type!r}. Expected one of "
-            "{'ilu', 'ichol', 'ic', 'ichol0', 'incomplete_cholesky', "
-            "'native_ic', 'native_ichol', 'legacy_ic', 'legacy_ichol', "
-            "'block_jacobi', 'blockjacobi', "
-            "'schwarz', 'additive_schwarz', 'amg'}."
-        )
-    return aliases[preconditioner_type]
+    """Resolve user-facing preconditioner aliases to canonical names (``ValueError`` if unknown)."""
+    return normalize_preconditioner_type(preconditioner_type)
 
 
 def _raise_missing_ilupp(preconditioner_type, exc):
@@ -437,13 +412,8 @@ def _raise_missing_ilupp(preconditioner_type, exc):
     ) from exc
 
 
-def sparse_preconditioner_failure_guidance(args=None):
-    args = _normalize_args(args)
-    preconditioner_type = args.get("sparse_preconditioner_type")
-    try:
-        preconditioner_type = normalize_sparse_preconditioner_type(preconditioner_type)
-    except Exception:
-        preconditioner_type = str(preconditioner_type)
+def sparse_preconditioner_failure_guidance(options=None):
+    preconditioner_type = _options(options).preconditioner.resolved_type
 
     guidance = [
         "Practical guidance: preconditioner failures often mean the covariance graph is too dense or the factor is too expressive for available memory.",
@@ -452,7 +422,7 @@ def sparse_preconditioner_failure_guidance(args=None):
     ]
     if preconditioner_type == "ilu":
         guidance.append(
-            "For ILU, sweep `sparse_preconditioner_drop_tol` and `sparse_preconditioner_fill_factor`; looser drop tolerances and smaller fill factors are more likely to fit, while stronger factors may reduce solve time."
+            "For ILU, sweep `options.preconditioner.ilu_drop_tol` and `ilu_fill_factor`; looser drop tolerances and smaller fill factors are more likely to fit, while stronger factors may reduce solve time."
         )
     elif preconditioner_type in {"ichol", "ichol0"}:
         guidance.append(
@@ -463,39 +433,41 @@ def sparse_preconditioner_failure_guidance(args=None):
             "For block/local preconditioners, sweep block size and overlap; these may fit easily but can be weaker than ILU on large covariance systems."
         )
     guidance.append(
-        "Preconditioner reuse across nearby K+V updates is automatic: the cached factor is kept until K+V drifts past `sparse_preconditioner_max_matrix_drift`, so no refresh interval needs setting."
+        "Preconditioner reuse across nearby K+V updates is automatic: the cached factor is kept until K+V drifts past `options.preconditioner.max_matrix_drift`, so no refresh interval needs setting."
     )
     guidance.append(
-        "If MINRES returns with a poor raw residual, try a stricter `sparse_minres_tol` before judging the method."
+        "If MINRES returns with a poor raw residual, try a stricter `options.krylov.minres_tol` before judging the method."
     )
     return " ".join(guidance)
 
 
-def resolve_gp2scale_linalg_mode(mode, args=None):
-    """Split a mode string like ``"sparseCGpre_amg"`` into ``("sparseCGpre", args)``.
+def resolve_gp2scale_linalg_mode(mode, options=None):
+    """Split a mode string like ``"sparseCGpre_amg"`` into ``("sparseCGpre", options)``.
 
-    Stores the inferred preconditioner type in ``args["sparse_preconditioner_type"]``.
-    Raises ``ValueError`` if the inferred type conflicts with an explicit one.
+    Returns the canonical mode and a :py:class:`GPOptions` carrying what the mode string
+    implied: ``options.preconditioner.type`` for ``"sparseCGpre_<type>"`` /
+    ``"sparseMINRESpre_<type>"``, ``options.low_rank.rank`` for ``"low_rank_<r>"``. Raises
+    ``ValueError`` if that conflicts with an explicit setting.
     """
-    args = dict(_normalize_args(args))
+    options = _options(options)
     if not isinstance(mode, str):
-        return mode, args
+        return mode, options
 
     mode_lower = mode.lower()
     if mode_lower == "low_rank" or mode_lower.startswith("low_rank_"):
         suffix = mode_lower[len("low_rank_"):]
+        explicit = options.low_rank.rank
         if suffix:
             if not suffix.isdigit() or int(suffix) < 1:
                 raise ValueError(f"linalg_mode {mode!r}: the rank after 'low_rank_' must be a positive integer.")
-            explicit = args.get("low_rank_rank")
-            if explicit is not None and int(explicit) != int(suffix):
+            if explicit is not None and explicit != int(suffix):
                 raise ValueError(f"Conflicting low-rank specifications: mode {mode!r} implies rank "
-                                 f"{int(suffix)}, but args['low_rank_rank'] is {explicit}.")
-            args["low_rank_rank"] = int(suffix)
-        if args.get("low_rank_rank") is None:
+                                 f"{int(suffix)}, but options.low_rank.rank is {explicit}.")
+            options = options.replace(low_rank={"rank": int(suffix)})
+        elif explicit is None:
             raise ValueError("linalg_mode 'low_rank' needs the rank: use 'low_rank_<r>' or "
-                             "args['low_rank_rank'].")
-        return "low_rank", args
+                             "options.low_rank.rank.")
+        return "low_rank", options
     alias_prefixes = {
         "sparsecgpre_": "sparseCGpre",
         "sparseminrespre_": "sparseMINRESpre",
@@ -504,19 +476,16 @@ def resolve_gp2scale_linalg_mode(mode, args=None):
         if not mode_lower.startswith(prefix):
             continue
         inferred_type = normalize_sparse_preconditioner_type(mode_lower[len(prefix):])
-        explicit_type = args.get("sparse_preconditioner_type")
-        if explicit_type is not None:
-            explicit_type = normalize_sparse_preconditioner_type(explicit_type)
-            if explicit_type != inferred_type:
-                raise ValueError(
-                    f"Conflicting sparse preconditioner specifications: mode {mode!r} "
-                    f"implies {inferred_type!r}, but args['sparse_preconditioner_type'] "
-                    f"is {explicit_type!r}."
-                )
-        args["sparse_preconditioner_type"] = inferred_type
-        return canonical_mode, args
+        explicit_type = options.preconditioner.type
+        if explicit_type is not None and explicit_type != inferred_type:
+            raise ValueError(
+                f"Conflicting sparse preconditioner specifications: mode {mode!r} "
+                f"implies {inferred_type!r}, but options.preconditioner.type "
+                f"is {explicit_type!r}."
+            )
+        return canonical_mode, options.replace(preconditioner={"type": inferred_type})
 
-    return mode, args
+    return mode, options
 
 
 class LowRankPlusDiagonal:
@@ -591,17 +560,17 @@ def _pivoted_cholesky(K, rank, tol):
     return L[:, :k], float(residual.sum())
 
 
-def calculate_low_rank_factorization(K, V, rank, args=None):
+def calculate_low_rank_factorization(K, V, rank, options=None):
     """Factor K + V for ``linalg_mode="low_rank_<r>"``: a rank-``rank`` pivoted Cholesky of K.
 
     ``V`` must be the noise variances as a vector, all positive -- the Woodbury identity needs
     V^-1, which for a full noise matrix would cost what this mode avoids. If K turns out to have
     a lower rank, the factor is exact with that lower rank. If it has a higher one, the trace
-    left out after ``rank`` steps measures it: above ``args["low_rank_residual_tol"]`` (default
+    left out after ``rank`` steps measures it: above ``options.low_rank.residual_tol`` (default
     1e-8) times trace(K) a warning says the result is then a rank-``rank`` (Nystrom-type)
     approximation of K.
     """
-    args = _normalize_args(args)
+    options = _options(options)
     st = time.time()
     if sparse.issparse(V) or np.ndim(V) != 1:
         raise ValueError(
@@ -611,12 +580,12 @@ def calculate_low_rank_factorization(K, V, rank, args=None):
     if not np.all(np.isfinite(d)) or np.any(d <= 0.0):
         raise ValueError("linalg_mode 'low_rank' needs strictly positive, finite noise variances.")
     rank = max(1, min(int(rank), K.shape[0]))
-    L, residual = _pivoted_cholesky(K, rank, tol=float(args.get("low_rank_tol", 1e-12)))
+    L, residual = _pivoted_cholesky(K, rank, tol=float(options.low_rank.tol))
     trace = float(np.sum(K.diagonal()))
     relative_residual = residual / trace if trace > 0.0 else 0.0
     if L.shape[1] < rank:
         logger.debug("low-rank factorization: K has rank {} < {}; the factor is exact.", L.shape[1], rank)
-    if relative_residual > float(args.get("low_rank_residual_tol", 1e-8)):
+    if relative_residual > float(options.low_rank.residual_tol):
         warnings.warn(
             f"K appears to have a rank larger than {rank}: the rank-{rank} pivoted Cholesky factor "
             f"leaves out {relative_residual:.2e} of trace(K). linalg_mode 'low_rank' then "
@@ -773,11 +742,11 @@ def _as_symmetric_csr(KV):
     return ((A + A.T) * 0.5).tocsr()
 
 
-def _shifted_dense_cholesky(matrix, args=None, shift_key="sparse_preconditioner_shift"):
-    args = _normalize_args(args)
-    base_shift = float(args.get(shift_key, args.get("sparse_preconditioner_shift", 0.0)))
-    growth = float(args.get("sparse_preconditioner_shift_growth", 10.0))
-    attempts = int(args.get("sparse_preconditioner_shift_attempts", 5))
+def _shifted_dense_cholesky(matrix, options=None):
+    settings = _options(options).preconditioner
+    base_shift = float(settings.shift)
+    growth = float(settings.shift_growth)
+    attempts = int(settings.shift_attempts)
     eye = np.eye(matrix.shape[0], dtype=matrix.dtype)
     last_exc = None
     shift = base_shift
@@ -863,15 +832,15 @@ def _build_blockwise_operator(shape, local_models, dtype):
     return sparse.linalg.LinearOperator(shape, matvec=matvec, rmatvec=matvec, dtype=dtype)
 
 
-def _build_block_jacobi_preconditioner(KV, args=None):
-    args = _normalize_args(args)
+def _build_block_jacobi_preconditioner(KV, options=None):
+    options = _options(options)
     A = _as_symmetric_csr(KV)
-    block_size = int(args.get("sparse_preconditioner_block_size", 64))
+    block_size = options.preconditioner.block_size
     blocks = _build_graph_blocks(A, block_size)
     local_models = []
     for block in blocks:
         local_matrix = A[block][:, block].toarray()
-        factor, shift = _shifted_dense_cholesky(local_matrix, args)
+        factor, shift = _shifted_dense_cholesky(local_matrix, options)
         local_models.append({"indices": block, "factor": factor, "shift": shift})
 
     factor = {
@@ -883,18 +852,18 @@ def _build_block_jacobi_preconditioner(KV, args=None):
     return factor, operator
 
 
-def _build_additive_schwarz_preconditioner(KV, args=None):
-    args = _normalize_args(args)
+def _build_additive_schwarz_preconditioner(KV, options=None):
+    options = _options(options)
     A = _as_symmetric_csr(KV)
-    block_size = int(args.get("sparse_preconditioner_block_size", 64))
-    overlap = int(args.get("sparse_preconditioner_schwarz_overlap", 1))
+    block_size = options.preconditioner.block_size
+    overlap = options.preconditioner.schwarz_overlap
     base_blocks = _build_graph_blocks(A, block_size)
     local_models = []
 
     for base_block in base_blocks:
         local_indices = _expand_block_overlap(A, base_block, overlap)
         local_matrix = A[local_indices][:, local_indices].toarray()
-        factor, shift = _shifted_dense_cholesky(local_matrix, args)
+        factor, shift = _shifted_dense_cholesky(local_matrix, options)
         local_models.append(
             {
                 "indices": local_indices,
@@ -914,18 +883,18 @@ def _build_additive_schwarz_preconditioner(KV, args=None):
     return factor, operator
 
 
-def _build_ic0_factor(KV, args=None):
+def _build_ic0_factor(KV, options=None):
     """Pure-Python IC(0) preconditioner.
 
     Correct but slow; intended only as a legacy/debugging path. Falls back to
     increasing diagonal shifts if a non-positive pivot is encountered.
     """
-    args = _normalize_args(args)
+    options = _options(options)
     A = _as_symmetric_csr(KV)
     n = A.shape[0]
-    base_shift = float(args.get("sparse_preconditioner_ic_shift", args.get("sparse_preconditioner_shift", 0.0)))
-    growth = float(args.get("sparse_preconditioner_ic_shift_growth", args.get("sparse_preconditioner_shift_growth", 10.0)))
-    attempts = int(args.get("sparse_preconditioner_ic_shift_attempts", args.get("sparse_preconditioner_shift_attempts", 5)))
+    base_shift = float(options.preconditioner.shift)
+    growth = float(options.preconditioner.shift_growth)
+    attempts = int(options.preconditioner.shift_attempts)
     last_exc = None
     shift = base_shift
 
@@ -1042,38 +1011,35 @@ def _build_dtype_adapted_operator(shape, solve, factor_dtype, operator_dtype=np.
     )
 
 
-def _build_ilu_preconditioner(KV, args=None):
-    args = _normalize_args(args)
+def _build_ilu_preconditioner(KV, options=None):
+    options = _options(options)
     A = KV.tocsc()
-    spilu_kwargs = {
-        "drop_tol": args.get("sparse_preconditioner_drop_tol", 1e-8),
-        "fill_factor": args.get("sparse_preconditioner_fill_factor", 10),
-    }
-    if "sparse_preconditioner_drop_rule" in args:
-        spilu_kwargs["drop_rule"] = args["sparse_preconditioner_drop_rule"]
-    if "sparse_preconditioner_permc_spec" in args:
-        spilu_kwargs["permc_spec"] = args["sparse_preconditioner_permc_spec"]
-    if "sparse_preconditioner_diag_pivot_thresh" in args:
-        spilu_kwargs["diag_pivot_thresh"] = args["sparse_preconditioner_diag_pivot_thresh"]
+    settings = options.preconditioner
+    spilu_kwargs = {"drop_tol": settings.ilu_drop_tol, "fill_factor": settings.ilu_fill_factor}
+    if settings.ilu_drop_rule is not None:
+        spilu_kwargs["drop_rule"] = settings.ilu_drop_rule
+    if settings.ilu_permc_spec is not None:
+        spilu_kwargs["permc_spec"] = settings.ilu_permc_spec
+    if settings.ilu_diag_pivot_thresh is not None:
+        spilu_kwargs["diag_pivot_thresh"] = settings.ilu_diag_pivot_thresh
 
     factor = sparse.linalg.spilu(A, **spilu_kwargs)
     operator = _build_dtype_adapted_operator(A.shape, factor.solve, factor_dtype=A.dtype)
     return factor, operator
 
 
-def _shift_retry_ilupp_factor(A, build_fn, label, args):
+def _shift_retry_ilupp_factor(A, build_fn, label, options):
     """Try ``build_fn(A)`` with progressively larger diagonal shifts.
 
     Mirrors the shift-retry policy of the native IC(0) path
-    (:func:`_build_ic0_factor`) using the shared ``sparse_preconditioner_shift``
-    / ``sparse_preconditioner_shift_growth`` / ``sparse_preconditioner_shift_attempts``
-    args (defaults: 0.0 / 10.0 / 5). Useful when an ``ilupp`` factorization
-    fails because of a non-PD or near-singular pivot in K+V.
+    (:func:`_build_ic0_factor`) using the shared ``options.preconditioner.shift`` /
+    ``shift_growth`` / ``shift_attempts`` (defaults: 0.0 / 10.0 / 5). Useful when an
+    ``ilupp`` factorization fails because of a non-PD or near-singular pivot in K+V.
     """
-    args = _normalize_args(args)
-    shift = float(args.get("sparse_preconditioner_shift", 0.0))
-    growth = float(args.get("sparse_preconditioner_shift_growth", 10.0))
-    attempts = int(args.get("sparse_preconditioner_shift_attempts", 5))
+    settings = _options(options).preconditioner
+    shift = float(settings.shift)
+    growth = float(settings.shift_growth)
+    attempts = int(settings.shift_attempts)
     n = A.shape[0]
     last_exc = None
     for _ in range(max(attempts, 1)):
@@ -1089,63 +1055,56 @@ def _shift_retry_ilupp_factor(A, build_fn, label, args):
     )
 
 
-def _build_ichol0_preconditioner(KV, args=None):
+def _build_ichol0_preconditioner(KV, options=None):
     try:
         import ilupp
     except ImportError as exc:
         _raise_missing_ilupp("ichol0", exc)
 
     A = _as_symmetric_csr(KV).astype(np.float64)
-    factor = _shift_retry_ilupp_factor(A, ilupp.IChol0Preconditioner, "IChol0", args)
+    factor = _shift_retry_ilupp_factor(A, ilupp.IChol0Preconditioner, "IChol0", options)
     operator = _build_dtype_adapted_operator(A.shape, factor.dot, factor_dtype=np.float64)
     return factor, operator
 
 
-def _build_ichol_preconditioner(KV, args=None):
-    args = _normalize_args(args)
+def _build_ichol_preconditioner(KV, options=None):
+    options = _options(options)
     try:
         import ilupp
     except ImportError as exc:
         _raise_missing_ilupp("ichol", exc)
 
     A = _as_symmetric_csr(KV).astype(np.float64)
-    add_fill_in = int(args.get("sparse_preconditioner_ichol_fill_in", 16))
-    threshold = float(args.get("sparse_preconditioner_ichol_threshold", 1e-4))
+    add_fill_in = int(options.preconditioner.ichol_fill_in)
+    threshold = float(options.preconditioner.ichol_threshold)
 
     def _build(A_try):
         return ilupp.ICholTPreconditioner(
             A_try, add_fill_in=add_fill_in, threshold=threshold
         )
 
-    factor = _shift_retry_ilupp_factor(A, _build, "ICholT", args)
+    factor = _shift_retry_ilupp_factor(A, _build, "ICholT", options)
     operator = _build_dtype_adapted_operator(A.shape, factor.dot, factor_dtype=np.float64)
     return factor, operator
 
 
-def _build_amg_preconditioner(KV, args=None):
-    args = _normalize_args(args)
+def _build_amg_preconditioner(KV, options=None):
+    options = _options(options)
     try:
         import pyamg
     except ImportError as exc:  # pragma: no cover - pyamg is a declared test dependency
-        raise ImportError("pyamg is required for sparse_preconditioner_type='amg'") from exc
+        raise ImportError("pyamg is required for options.preconditioner.type='amg'") from exc
 
     A = _as_symmetric_csr(KV)
-    solver_kwargs = {
-        "max_levels": int(args.get("sparse_preconditioner_amg_max_levels", 10)),
-        "max_coarse": int(args.get("sparse_preconditioner_amg_max_coarse", 500)),
-    }
-    if "sparse_preconditioner_amg_strength" in args:
-        solver_kwargs["strength"] = args["sparse_preconditioner_amg_strength"]
-    if "sparse_preconditioner_amg_symmetry" in args:
-        solver_kwargs["symmetry"] = args["sparse_preconditioner_amg_symmetry"]
-    if "sparse_preconditioner_amg_presmoother" in args:
-        solver_kwargs["presmoother"] = args["sparse_preconditioner_amg_presmoother"]
-    if "sparse_preconditioner_amg_postsmoother" in args:
-        solver_kwargs["postsmoother"] = args["sparse_preconditioner_amg_postsmoother"]
+    settings = options.preconditioner
+    solver_kwargs = {"max_levels": settings.amg_max_levels, "max_coarse": settings.amg_max_coarse}
+    for name in ("strength", "symmetry", "presmoother", "postsmoother"):
+        value = getattr(settings, "amg_" + name)
+        if value is not None:
+            solver_kwargs[name] = value
 
     factor = pyamg.smoothed_aggregation_solver(A, **solver_kwargs)
-    cycle = args.get("sparse_preconditioner_amg_cycle", "V")
-    operator = factor.aspreconditioner(cycle=cycle)
+    operator = factor.aspreconditioner(cycle=settings.amg_cycle)
     return factor, operator
 
 
@@ -1180,19 +1139,17 @@ def _preconditioner_is_finite(factor):
     return True
 
 
-def calculate_sparse_preconditioner(KV, args=None):
+def calculate_sparse_preconditioner(KV, options=None):
     """Return ``(factor, operator)`` for the requested sparse preconditioner.
 
     The ``operator`` is a ``scipy.sparse.linalg.LinearOperator`` ready to pass
     as the ``M=`` argument to ``cg`` / ``minres``.  The type is selected by
-    ``args["sparse_preconditioner_type"]`` (default ``"ilu"``); supported values
-    are listed in :func:`normalize_sparse_preconditioner_type`.
+    ``options.preconditioner.type`` (default ``"ilu"``); supported values are listed in
+    :py:class:`gpnova.options.PreconditionerOptions`.
     """
-    args = _normalize_args(args)
+    options = _options(options)
     assert sparse.issparse(KV)
-    preconditioner_type = normalize_sparse_preconditioner_type(
-        args.get("sparse_preconditioner_type", "ilu")
-    )
+    preconditioner_type = options.preconditioner.resolved_type
     st = time.time()
     logger.debug("{} preconditioner construction in progress ...", preconditioner_type)
 
@@ -1213,7 +1170,7 @@ def calculate_sparse_preconditioner(KV, args=None):
             f"{preconditioner_type!r}. Expected one of {sorted(builders)}."
         )
 
-    factor, operator = builders[preconditioner_type](KV, args=args)
+    factor, operator = builders[preconditioner_type](KV, options=options)
     if not _preconditioner_is_finite(factor):
         # a factorization that broke down silently; callers treat this as a failed build
         # and solve without a preconditioner, with MINRES
@@ -1233,35 +1190,6 @@ def calculate_sparse_preconditioner(KV, args=None):
 # --------------------------------------------------------------------------
 # Sparse iterative solvers
 # --------------------------------------------------------------------------
-
-def _resolve_krylov_mode(args=None):
-    args = _normalize_args(args)
-    if bool(args.get("sparse_block_krylov", False)):
-        return "block"
-    mode = str(args.get("sparse_krylov_mode", "single")).lower()
-    aliases = {
-        "single": "single",
-        "columnwise": "single",
-        "block": "block",
-        "block_cg": "block",
-    }
-    if mode not in aliases:
-        raise ValueError(
-            f"Unknown sparse Krylov mode {mode!r}. Expected one of {{'single', 'block'}}."
-        )
-    return aliases[mode]
-
-
-def _resolve_krylov_maxiter(args=None, solver_key=None):
-    args = _normalize_args(args)
-    if solver_key is not None and solver_key in args:
-        value = args[solver_key]
-        return None if value is None else int(value)
-    if "sparse_krylov_maxiter" in args:
-        value = args["sparse_krylov_maxiter"]
-        return None if value is None else int(value)
-    return None
-
 
 def _normalize_rhs(vec):
     vec = np.asarray(vec, dtype=np.float64)
@@ -1400,7 +1328,7 @@ def _import_imate_logdet():
     return imate_logdet
 
 
-def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
+def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
     """Estimate log|det KV| for a sparse matrix via stochastic Lanczos quadrature (imate).
 
     Parameters
@@ -1409,14 +1337,13 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
         The matrix whose log-determinant is estimated.
     compute_device : str
         ``"cpu"`` or ``"gpu"``.
-    args : dict, optional
-        Recognized keys include ``random_logdet_lanczos_degree``, the accuracy targets
-        ``random_logdet_error_rtol`` (relative to |log|KV||; default 0.01 when neither target
-        is given) and ``random_logdet_error_atol`` (absolute; the looser of the two applies),
-        and the probe-count bounds
-        ``random_logdet_min_num_samples`` / ``random_logdet_max_num_samples``. The probe
-        count is the fidelity dial of this estimator: its noise falls as 1/sqrt(t) while
-        its cost grows as t.
+    options : GPOptions or dict, optional
+        ``options.logdet`` (:py:class:`gpnova.options.LogdetOptions`): ``lanczos_degree``,
+        the accuracy targets ``error_rtol`` (relative to |log|KV||; 0.01 when neither target
+        is given) and ``error_atol`` (absolute; the looser of the two applies), and the
+        probe-count bounds ``min_num_samples`` / ``max_num_samples``. The probe count is the
+        fidelity dial of this estimator: its noise falls as 1/sqrt(t) while its cost grows
+        as t.
     info_out : dict, optional
         If given, populated with ``variance`` (the variance of the returned estimate),
         ``num_samples_used``, ``absolute_error`` and ``relative_error``. This is how the
@@ -1426,7 +1353,7 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     -------
     logdet : float
     """
-    args = _normalize_args(args)
+    options = _options(options)
     assert sparse.issparse(KV), "KV must be sparse for stochastic logdet"
     logger.debug("calculate_random_logdet")
     imate_logdet = _import_imate_logdet()
@@ -1438,18 +1365,14 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
             "no usable GPU device. Computing on the CPU.",
             stacklevel=2)
 
-    lanczos_degree = 20
-    verbose = False
-    print_info = False
-
-    if "random_logdet_lanczos_degree" in args: lanczos_degree = args["random_logdet_lanczos_degree"]
-    if "random_logdet_verbose" in args: verbose = args["random_logdet_verbose"]
-    if "random_logdet_print_info" in args: print_info = args["random_logdet_print_info"]
-
-    min_num_samples = args.get("random_logdet_min_num_samples", 10)
-    max_num_samples = args.get("random_logdet_max_num_samples", 5000)
-    error_atol = args.get("random_logdet_error_atol", None)
-    error_rtol = args.get("random_logdet_error_rtol", None)
+    settings = options.logdet
+    lanczos_degree = settings.lanczos_degree
+    verbose = settings.verbose
+    print_info = settings.print_info
+    min_num_samples = settings.min_num_samples
+    max_num_samples = settings.max_num_samples
+    error_atol = settings.error_atol
+    error_rtol = settings.error_rtol
     # The default target is relative, 1%: the magnitude of log|KV|, and with it of the
     # likelihood, varies too strongly across problems for one absolute target to fit them all.
     if error_atol is None and error_rtol is None: error_rtol = 0.01
@@ -1501,22 +1424,18 @@ def calculate_random_logdet(KV, compute_device, args=None, info_out=None):
     return logdet
 
 
-def calculate_sparse_minres(KV, vec, x0=None, M=None, args=None):
+def calculate_sparse_minres(KV, vec, x0=None, M=None, options=None):
     """Solve the sparse symmetric system ``KV x = vec`` with MINRES.
 
-    Honors ``args["sparse_minres_tol"]`` and ``args["sparse_minres_maxiter"]``
-    (or the generic ``args["sparse_krylov_maxiter"]``).  ``x0`` is reshaped /
+    Honors ``options.krylov.minres_tol`` and ``options.krylov.minres_maxiter``.  ``x0`` is reshaped /
     zero-padded to match ``vec`` before each per-column solve.
     """
-    args = _normalize_args(args)
+    options = _options(options)
     assert sparse.issparse(KV), "KV must be sparse for MINRES"
     st = time.time()
     logger.debug("MINRES solve in progress ({}) ...", "cold start" if x0 is None else "warm start")
-    minres_tol = 1e-5
-    if "sparse_minres_tol" in args:
-        minres_tol = args["sparse_minres_tol"]
-        logger.debug("sparse_minres_tol changed to ", minres_tol)
-    maxiter = _resolve_krylov_maxiter(args, solver_key="sparse_minres_maxiter")
+    minres_tol = options.krylov.minres_tol
+    maxiter = options.krylov.minres_maxiter
 
     vec = _normalize_rhs(vec)
     x0 = _normalize_initial_guess(x0, vec.shape)
@@ -1530,7 +1449,7 @@ def calculate_sparse_minres(KV, vec, x0=None, M=None, args=None):
     return res
 
 
-#: CG iteration caps unless ``sparse_cg_maxiter`` / ``sparse_krylov_maxiter`` is given (scipy's
+#: CG iteration caps for ``options.krylov.cg_maxiter="auto"``, the default (scipy's
 #: own default, 10 N, means a million iterations at N = 100 000). Plain CG on an
 #: ill-conditioned K+V legitimately needs hundreds to a few thousand; a working
 #: preconditioner gets there in tens (1-20 measured), so one that needs hundreds is not
@@ -1548,7 +1467,7 @@ def _raise_if_not_finite(xk):
         raise _NonFiniteIterate
 
 
-def _cg_with_minres_fallback(KV, rhs, M, cg_tol, x0, maxiter, args, label="CG"):
+def _cg_with_minres_fallback(KV, rhs, M, cg_tol, x0, maxiter, options, label="CG"):
     """One CG solve; on any failure, the same system with unpreconditioned MINRES.
 
     Failure is a non-zero exit code (not converged within ``maxiter``), or a non-finite
@@ -1567,47 +1486,35 @@ def _cg_with_minres_fallback(KV, rhs, M, cg_tol, x0, maxiter, args, label="CG"):
         return x
     warnings.warn(f"{label}{' (preconditioned)' if M is not None else ''} failed: {reason}. "
                   f"Falling back to unpreconditioned MINRES.")
-    return calculate_sparse_minres(KV, rhs, x0=x0, M=None, args=args)[:, 0]
+    return calculate_sparse_minres(KV, rhs, x0=x0, M=None, options=options)[:, 0]
 
 
-def calculate_sparse_conj_grad(KV, vec, x0=None, M=None, args=None):
+def calculate_sparse_conj_grad(KV, vec, x0=None, M=None, options=None):
     """Solve the sparse SPD system ``KV x = vec`` with conjugate gradients.
 
-    Honors ``args["sparse_cg_tol"]`` (or legacy ``cg_minres_tol`` /
-    ``sparse_minres_tol``), ``args["sparse_cg_maxiter"]``, and a block-CG mode
-    selected by ``args["sparse_block_krylov"]`` or
-    ``args["sparse_krylov_mode"]``.  ``x0`` is reshaped / zero-padded to match
-    ``vec`` before each per-column solve.
+    Honors ``options.krylov.cg_tol``, ``options.krylov.cg_maxiter``, and block CG for
+    several right-hand sides, ``options.krylov.block`` / ``block_size``.  ``x0`` is
+    reshaped / zero-padded to match ``vec`` before each per-column solve.
 
-    Capped at 5000 iterations, or 500 with a preconditioner, unless a maximum is given;
-    pass ``sparse_cg_maxiter=None`` for scipy's default. A CG solve that fails -- not
+    Capped at 5000 iterations, or 500 with a preconditioner, for ``cg_maxiter="auto"``
+    (the default); ``cg_maxiter=None`` is scipy's default. A CG solve that fails -- not
     converged, or a non-finite iterate, as a broken preconditioner produces -- is redone
     with unpreconditioned MINRES, with a warning.
     """
-    args = _normalize_args(args)
+    options = _options(options)
     assert sparse.issparse(KV), "KV must be sparse for CG"
     st = time.time()
     logger.debug("CG solve in progress ({}) ...", "cold start" if x0 is None else "warm start")
-    cg_tol = 1e-5
-    # Backward-compatible tolerance resolution:
-    # - sparse_cg_tol is the corrected, explicit CG key
-    # - cg_minres_tol appeared in published docs
-    # - sparse_minres_tol was accidentally read by the published CG path
-    if "sparse_cg_tol" in args:
-        cg_tol = args["sparse_cg_tol"]
-    elif "cg_minres_tol" in args:
-        cg_tol = args["cg_minres_tol"]
-    elif "sparse_minres_tol" in args:
-        cg_tol = args["sparse_minres_tol"]
-    krylov_mode = _resolve_krylov_mode(args)
-    maxiter = _resolve_krylov_maxiter(args, solver_key="sparse_cg_maxiter")
-    if "sparse_cg_maxiter" not in args and "sparse_krylov_maxiter" not in args:
+    settings = options.krylov
+    cg_tol = settings.cg_tol
+    maxiter = settings.cg_maxiter
+    if maxiter == "auto":
         maxiter = _DEFAULT_CG_MAXITER if M is None else _DEFAULT_PRECONDITIONED_CG_MAXITER
     vec = _normalize_rhs(vec)
     x0 = _normalize_initial_guess(x0, vec.shape)
 
-    if krylov_mode == "block" and vec.shape[1] > 1:
-        block_size = int(args.get("sparse_krylov_block_size", vec.shape[1]))
+    if settings.block and vec.shape[1] > 1:
+        block_size = vec.shape[1] if settings.block_size is None else settings.block_size
         block_size = max(1, min(block_size, vec.shape[1]))
         res = np.zeros(vec.shape)
         for start in range(0, vec.shape[1], block_size):
@@ -1631,7 +1538,7 @@ def calculate_sparse_conj_grad(KV, vec, x0=None, M=None, args=None):
                 warnings.warn(f"Block CG failed ({reason}); falling back to unpreconditioned "
                               f"MINRES for this RHS block.")
                 block_solution = calculate_sparse_minres(KV, vec[:, start:stop], x0=block_x0,
-                                                         M=None, args=args)
+                                                         M=None, options=options)
             res[:, start:stop] = block_solution
         logger.debug("CG compute time: {} seconds.", time.time() - st)
         assert np.ndim(res) == 2, "CG result must be 2-d"
@@ -1640,13 +1547,13 @@ def calculate_sparse_conj_grad(KV, vec, x0=None, M=None, args=None):
     res = np.zeros(vec.shape)
     for i in range(vec.shape[1]):
         initial_guess = _column_initial_guess(x0, i)
-        res[:, i] = _cg_with_minres_fallback(KV, vec[:, i], M, cg_tol, initial_guess, maxiter, args)
+        res[:, i] = _cg_with_minres_fallback(KV, vec[:, i], M, cg_tol, initial_guess, maxiter, options)
     logger.debug("CG compute time: {} seconds.", time.time() - st)
     assert np.ndim(res) == 2, "CG result must be 2-d"
     return res
 
 
-def calculate_sparse_solve(KV, vec, args=None):
+def calculate_sparse_solve(KV, vec, options=None):
     """Solve the sparse system ``KV x = vec`` with a direct sparse solver."""
     assert sparse.issparse(KV), "KV must be sparse for sparse direct solve"
     if np.ndim(vec) == 1: vec = vec.reshape(len(vec), 1)
@@ -1662,7 +1569,7 @@ def calculate_sparse_solve(KV, vec, args=None):
 # Cholesky rank-1 / rank-n updates
 # --------------------------------------------------------------------------
 
-def cholesky_update_rank_1(L, b, c, compute_device="cpu", args=None):
+def cholesky_update_rank_1(L, b, c, compute_device="cpu", options=None):
     """
     Extend a Cholesky factor by one row/column in O(n²).
 
@@ -1678,8 +1585,8 @@ def cholesky_update_rank_1(L, b, c, compute_device="cpu", args=None):
     c : float
         Variance of the new point.
     compute_device : {"cpu", "gpu"}, optional
-    args : dict, optional
-        Extra options; ``"GPU_engine"`` selects ``"torch"`` or ``"cupy"``.
+    options : GPOptions or dict, optional
+        ``options.gpu.engine`` selects ``"torch"`` or ``"cupy"``.
 
     Returns
     -------
@@ -1693,9 +1600,9 @@ def cholesky_update_rank_1(L, b, c, compute_device="cpu", args=None):
     """
     if compute_device == "cpu": L_prime = cholesky_update_rank_1_numpy(L, b, c)
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = get_gpu_engine(options)
         if engine == "torch":  # pragma: no cover
-            L_prime = cholesky_update_rank_1_torch(L, b, c, args=args)
+            L_prime = cholesky_update_rank_1_torch(L, b, c, options=options)
         elif engine == "cupy":  # pragma: no cover
             L_prime = cholesky_update_rank_1_cupy(L, b, c)
         else: L_prime = None
@@ -1703,7 +1610,7 @@ def cholesky_update_rank_1(L, b, c, compute_device="cpu", args=None):
     return L_prime
 
 
-def cholesky_update_rank_1_numpy(L, b, c, args=None):
+def cholesky_update_rank_1_numpy(L, b, c, options=None):
     """
     CPU (NumPy) implementation of :func:`cholesky_update_rank_1`.
 
@@ -1737,7 +1644,7 @@ def cholesky_update_rank_1_numpy(L, b, c, args=None):
     return L_prime
 
 
-def cholesky_update_rank_1_torch(L, b, c, args=None):   # pragma: no cover
+def cholesky_update_rank_1_torch(L, b, c, options=None):   # pragma: no cover
     """
     Rank-1 Cholesky update on GPU using PyTorch.
 
@@ -1752,7 +1659,7 @@ def cholesky_update_rank_1_torch(L, b, c, args=None):   # pragma: no cover
     L_prime : (n+1, n+1) updated lower-triangular Cholesky factor on GPU
     """
     import torch
-    device = _torch_gpu_device(args)
+    device = _torch_gpu_device(options)
     # Match b/c to L's dtype.
     target = L.dtype if hasattr(L, "dtype") else np.float64
     L_t = torch.as_tensor(L, device=device)
@@ -1818,7 +1725,7 @@ def cholesky_update_rank_1_cupy(L, b, c):   # pragma: no cover
     return cp.asnumpy(L_prime)
 
 
-def cholesky_update_rank_n(L, b, c, compute_device="cpu", args=None):
+def cholesky_update_rank_n(L, b, c, compute_device="cpu", options=None):
     """Extend ``L`` by ``b.shape[1]`` columns via sequential rank-1 Cholesky updates."""
     L_prime = L.copy()
     for i in range(b.shape[1]):
@@ -1827,7 +1734,7 @@ def cholesky_update_rank_n(L, b, c, compute_device="cpu", args=None):
             np.append(b[:, i], c[0:i, i]),
             c[i, i],
             compute_device=compute_device,
-            args=args,
+            options=options,
         )
     return L_prime
 
@@ -1836,7 +1743,7 @@ def cholesky_update_rank_n(L, b, c, compute_device="cpu", args=None):
 # Dense logdet / inverse / solve
 # --------------------------------------------------------------------------
 
-def calculate_logdet(A, compute_device='cpu', args=None):
+def calculate_logdet(A, compute_device='cpu', options=None):
     """Return log|det A|; GPU path tries torch then cupy, falls back to numpy."""
     logger.debug("calculate_logdet")
     if compute_device == "cpu":
@@ -1845,10 +1752,10 @@ def calculate_logdet(A, compute_device='cpu', args=None):
         return logdet
     elif compute_device == "gpu":
         try:
-            engine = get_gpu_engine(args)
+            engine = get_gpu_engine(options)
             if engine == "torch":  # pragma: no cover
                 import torch
-                device = _torch_gpu_device(args)
+                device = _torch_gpu_device(options)
                 A_dev = torch.as_tensor(A, device=device)
                 sign, logdet = torch.slogdet(A_dev)
                 logdet = np.nan_to_num(logdet.detach().cpu().numpy())
@@ -1874,19 +1781,19 @@ def calculate_logdet(A, compute_device='cpu', args=None):
         return logdet
 
 
-def update_logdet(old_logdet, old_inv, new_matrix, compute_device="cpu", args=None):
+def update_logdet(old_logdet, old_inv, new_matrix, compute_device="cpu", options=None):
     """Update log|det| after augmenting the matrix via the Schur complement identity."""
     logger.debug("update_logdet")
     size = len(old_inv)
     KV = new_matrix
     kk = KV[size:, size:]
     k = KV[size:, 0:size]
-    res = old_logdet + calculate_logdet(kk - k @ old_inv @ k.T, compute_device=compute_device, args=args)
+    res = old_logdet + calculate_logdet(kk - k @ old_inv @ k.T, compute_device=compute_device, options=options)
     assert np.isscalar(res), "updated logdet must be scalar"
     return res
 
 
-def calculate_inv(A, compute_device='cpu', args=None):
+def calculate_inv(A, compute_device='cpu', options=None):
     """Return the inverse of square matrix ``A``; GPU path supports torch and cupy."""
     assert isinstance(A, np.ndarray), "A must be np.ndarray for matrix inversion"
     assert np.ndim(A) == 2, "A must be 2-d for matrix inversion"
@@ -1894,10 +1801,10 @@ def calculate_inv(A, compute_device='cpu', args=None):
     if compute_device == "cpu":
         return np.linalg.inv(A)
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = get_gpu_engine(options)
         if engine == "torch":  # pragma: no cover
             import torch
-            device = _torch_gpu_device(args)
+            device = _torch_gpu_device(options)
             A_dev = torch.as_tensor(A, device=device)
             B = torch.inverse(A_dev)
             return B.detach().cpu().numpy()
@@ -1910,30 +1817,30 @@ def calculate_inv(A, compute_device='cpu', args=None):
         return np.linalg.inv(A)
 
 
-def calculate_inv_from_chol(L, compute_device="cpu", args=None):
+def calculate_inv_from_chol(L, compute_device="cpu", options=None):
     """Return A⁻¹ by solving A x = I using the pre-computed Cholesky factor ``L``."""
     logger.debug("calculate_inv_from_chol")
     if compute_device == "cpu": A_inv = cho_solve((L, True), np.eye(L.shape[0]))
-    elif compute_device == "gpu": A_inv = calculate_Chol_solve(L, np.eye(L.shape[0]), compute_device="gpu", args=args)
+    elif compute_device == "gpu": A_inv = calculate_Chol_solve(L, np.eye(L.shape[0]), compute_device="gpu", options=options)
     else: raise Exception("No valid compute device found.")
     return A_inv
 
 
-def update_inv(old_inv, new_matrix, compute_device="cpu", args=None):
+def update_inv(old_inv, new_matrix, compute_device="cpu", options=None):
     """Update A⁻¹ after augmenting the matrix via the block-matrix inversion lemma."""
     logger.debug("update_inv")
     size = len(old_inv)
     KV = new_matrix
     kk = KV[size:, size:]
     k = KV[size:, 0:size]
-    X = calculate_inv(kk - k @ old_inv @ k.T, compute_device=compute_device, args=args)
+    X = calculate_inv(kk - k @ old_inv @ k.T, compute_device=compute_device, options=options)
     F = -old_inv @ k.T @ X
     new_inv = np.block([[old_inv + old_inv @ k.T @ X @ k @ old_inv, F],
                         [F.T, X]])
     return new_inv
 
 
-def solve(A, b, compute_device='cpu', args=None):
+def solve(A, b, compute_device='cpu', options=None):
     """Solve ``A x = b``; falls back to least-squares if ``A`` is singular (cpu path)."""
     assert isinstance(A, np.ndarray), "A must be np.ndarray for solve"
     logger.debug("solve")
@@ -1949,10 +1856,10 @@ def solve(A, b, compute_device='cpu', args=None):
         assert np.ndim(x) == np.ndim(b), "solve result and rhs have mismatched dimensions"
         return x
     elif compute_device == "gpu":  # pragma: no cover
-        engine = get_gpu_engine(args)
+        engine = get_gpu_engine(options)
         if engine == "torch":  # pragma: no cover
             import torch
-            device = _torch_gpu_device(args)
+            device = _torch_gpu_device(options)
             At = torch.as_tensor(A, device=device)
             bt = torch.as_tensor(b, device=device)
             x = torch.linalg.solve(At, bt)
@@ -1981,18 +1888,18 @@ def solve(A, b, compute_device='cpu', args=None):
         raise Exception("No valid solve method specified")
 
 
-def matmul(A, B, compute_device="cpu", args=None):
+def matmul(A, B, compute_device="cpu", options=None):
     """Return ``A @ B``; sparse inputs are always computed on CPU."""
     if sparse.issparse(A) or sparse.issparse(B): compute_device = "cpu"
     logger.debug("matrix multiplication")
     if compute_device == "cpu":
         res = A @ B
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = get_gpu_engine(options)
         target = np.result_type(A, B)
         if engine == "torch":  # pragma: no cover
             import torch
-            device = _torch_gpu_device(args)
+            device = _torch_gpu_device(options)
             A = torch.as_tensor(A.astype(target, copy=False), device=device)
             B = torch.as_tensor(B.astype(target, copy=False), device=device)
             res = A @ B
@@ -2014,7 +1921,7 @@ def matmul(A, B, compute_device="cpu", args=None):
     return res
 
 
-def matmul3(A, B, C, compute_device="cpu", args=None):
+def matmul3(A, B, C, compute_device="cpu", options=None):
     """Return ``A @ B @ C``; sparse inputs are always computed on CPU."""
     if sparse.issparse(A) or sparse.issparse(B) or sparse.issparse(C): compute_device = "cpu"
     assert isinstance(A, np.ndarray), "A must be np.ndarray for matmul3"
@@ -2025,11 +1932,11 @@ def matmul3(A, B, C, compute_device="cpu", args=None):
     if compute_device == "cpu":
         res = A @ B @ C
     elif compute_device == "gpu":
-        engine = get_gpu_engine(args)
+        engine = get_gpu_engine(options)
         target = np.result_type(A, B, C)
         if engine == "torch":  # pragma: no cover
             import torch
-            device = _torch_gpu_device(args)
+            device = _torch_gpu_device(options)
             A = torch.as_tensor(A.astype(target, copy=False), device=device)
             B = torch.as_tensor(B.astype(target, copy=False), device=device)
             C = torch.as_tensor(C.astype(target, copy=False), device=device)

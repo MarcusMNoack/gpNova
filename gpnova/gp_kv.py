@@ -7,6 +7,7 @@ from loguru import logger
 from scipy.sparse import issparse
 
 from .gp_lin_alg import *
+from .options import GPOptions
 
 
 ##################################################################
@@ -15,11 +16,12 @@ from .gp_lin_alg import *
 # rather than with any one training method: the rule is that everything
 # deciding whether cached linalg state may be reused belongs in this module.
 ##################################################################
-#: linalg settings that carry state from one likelihood evaluation to the next, and the
-#: value each must take for the evaluations to be independent of the order they run in
+#: linalg settings, as (options group, field), that carry state from one likelihood
+#: evaluation to the next, and the value each must take for the evaluations to be
+#: independent of the order they run in
 _SEQUENTIAL_STATE_DEFAULTS = {
-    "sparse_krylov_warm_start": False,
-    "sparse_preconditioner_refresh_interval": 1,
+    ("krylov", "warm_start"): False,
+    ("preconditioner", "refresh_interval"): 1,
 }
 
 #: the only training method whose steps are small enough for that state to be sound
@@ -27,7 +29,7 @@ _SEQUENTIAL_STATE_METHODS = {"mcmc"}
 
 
 @contextlib.contextmanager
-def sequential_linalg_state(args, method):
+def sequential_linalg_state(holder, method):
     """Allow Krylov warm starts and preconditioner reuse only for ``method='mcmc'``.
 
     Both mechanisms carry state from one likelihood evaluation to the next, which is
@@ -58,12 +60,21 @@ def sequential_linalg_state(args, method):
     default to the safe value, so this only changes anything for a user who turned them
     on for MCMC -- which gpNova's own preconditioner-failure guidance suggests -- and then
     switched method. Overriding an explicit setting is warned about, not done silently.
+
+    ``holder`` is the object whose ``options`` (a frozen :py:class:`gpnova.options.GPOptions`)
+    the linear algebra reads -- the GP's ``GPdata``. It is swapped for a copy with the safe
+    values for the duration and restored afterwards.
     """
-    if not isinstance(args, dict) or method in _SEQUENTIAL_STATE_METHODS:
+    if method in _SEQUENTIAL_STATE_METHODS:
         yield
         return
-    overridden = {key: args[key] for key, safe in _SEQUENTIAL_STATE_DEFAULTS.items()
-                  if key in args and args[key] != safe}
+    options = holder.options
+    defaults = GPOptions()
+    overridden = {}
+    for (group, name), safe in _SEQUENTIAL_STATE_DEFAULTS.items():
+        value = getattr(getattr(options, group), name)
+        if value != safe and value != getattr(getattr(defaults, group), name):
+            overridden[f"options.{group}.{name}"] = value
     if overridden:
         warnings.warn(
             f"method={method!r} disables sequential linear-algebra state for the duration "
@@ -73,16 +84,14 @@ def sequential_linalg_state(args, method):
             f"order-dependent bias in the objective. The original settings are restored "
             f"afterwards."
         )
-    saved = {key: args[key] for key in _SEQUENTIAL_STATE_DEFAULTS if key in args}
+    changes = {}
+    for (group, name), safe in _SEQUENTIAL_STATE_DEFAULTS.items():
+        changes.setdefault(group, {})[name] = safe
     try:
-        args.update(_SEQUENTIAL_STATE_DEFAULTS)
+        holder.options = options.replace(**changes)
         yield
     finally:
-        for key in _SEQUENTIAL_STATE_DEFAULTS:
-            if key in saved:
-                args[key] = saved[key]
-            else:
-                args.pop(key, None)
+        holder.options = options
 
 
 class GPkv:
@@ -114,11 +123,10 @@ class GPkv:
         self.Settled_steps = 0
 
         # Resolve aliases like "sparseCGpre_amg" → mode "sparseCGpre" with
-        # args["sparse_preconditioner_type"]="amg".  Writes resolved args back
-        # to data.args so downstream calls see the canonical key.
+        # options.preconditioner.type="amg", and "low_rank_<r>" → options.low_rank.rank.
+        # Written back to data.options so downstream calls see the canonical setting.
         if isinstance(linalg_mode, str):
-            linalg_mode, resolved_args = resolve_gp2scale_linalg_mode(linalg_mode, self.args)
-            self.args = resolved_args
+            linalg_mode, self.options = resolve_gp2scale_linalg_mode(linalg_mode, self.options)
 
         self.linalg_mode = linalg_mode  ###there should only be one mode
         self.KVinv = None
@@ -158,12 +166,12 @@ class GPkv:
         self._refresh(rank_n_update=False)
 
     @property
-    def args(self):
-        return self.data.args
+    def options(self):
+        return self.data.options
 
-    @args.setter
-    def args(self, value):
-        self.data.args = value
+    @options.setter
+    def options(self, value):
+        self.data.options = value
     
     @property
     def x_data(self):
@@ -223,16 +231,11 @@ class GPkv:
         :py:meth:`_matrix_drift`, and this remains only as an optional belt-and-braces
         cap for callers who want one.
         """
-        value = self.args.get("sparse_preconditioner_refresh_interval", None)
-        if value is None:
-            return None
-        return max(1, int(value))
+        return self.options.preconditioner.refresh_interval
 
     def _preconditioner_signature(self):
-        """Args fingerprint: any key beginning with ``sparse_preconditioner_``."""
-        relevant = {key: value for key, value in self.args.items()
-                    if key.startswith("sparse_preconditioner_")}
-        return tuple(sorted(relevant.items()))
+        """The preconditioner settings the cached operator was built with (compared by equality)."""
+        return self.options.preconditioner
 
     @staticmethod
     def matrix_fingerprint(KV):
@@ -304,7 +307,7 @@ class GPkv:
         Shared with the warm-start check, whose benefit falls off over a comparable
         range.
         """
-        return float(self.args.get("sparse_preconditioner_max_matrix_drift", 0.1))
+        return float(self.options.preconditioner.max_matrix_drift)
 
     def _validated_warm_start(self, KV, x0, fingerprint=None):
         """Drop a warm start that was computed for a materially different K+V.
@@ -377,14 +380,14 @@ class GPkv:
     def _build_sparse_preconditioner_or_none(self, KV):
         """Construct a fresh preconditioner for ``KV``; ``None`` on failure (with warning)."""
         try:
-            factor, operator = calculate_sparse_preconditioner(KV, args=self.args)
+            factor, operator = calculate_sparse_preconditioner(KV, options=self.options)
         except Exception as exc:
             self.Last_preconditioner_error = f"{type(exc).__name__}: {exc}"
             warnings.warn(
                 f"Failed to build sparse preconditioner for mode {self.mode}; "
                 f"falling back to unpreconditioned MINRES. "
                 f"Reason: {self.Last_preconditioner_error}. "
-                f"{sparse_preconditioner_failure_guidance(self.args)}"
+                f"{sparse_preconditioner_failure_guidance(self.options)}"
             )
             logger.warning("Sparse preconditioner construction failed for {}: {}", self.mode, exc)
             return None, None
@@ -393,8 +396,8 @@ class GPkv:
     def _get_or_refresh_preconditioner(self, KV, force_refresh=False):
         """Return a cached or freshly-built ``LinearOperator`` for ``KV``.
 
-        Caching honors ``args["sparse_preconditioner_refresh_interval"]`` (default 1
-        = always refresh) and validates shape + relevant args fingerprint.
+        Caching honors the drift test and ``options.preconditioner.refresh_interval``
+        (default None, no cap), and validates the shape and the preconditioner settings.
         ``force_refresh=True`` bypasses reuse — used by ``set_KV`` after a state
         change so the new factorization isn't based on the old KV's preconditioner.
         Returns ``None`` if construction fails; the caller falls back to an
@@ -413,21 +416,21 @@ class GPkv:
         evaluation, even a good one leaves CG slower than unpreconditioned MINRES. So a
         cached one is reused while it is valid (the drift test in
         :py:meth:`_can_reuse_sparse_preconditioner`), and a new one is built only when it is
-        likely to be reused -- after ``args["sparse_preconditioner_settle_steps"]`` (default
+        likely to be reused -- after ``options.preconditioner.settle_steps`` (default
         3) consecutive evaluations each stayed within the drift threshold of the previous
         one. Until then, during an MCMC burn-in or the jumps of a non-local method, the
         evaluation is solved without one. Under ``refresh_interval=1``, which
         :py:func:`sequential_linalg_state` imposes on every method but MCMC, a build could
         never be reused and so never happens.
 
-        ``args["sparse_preconditioner_lazy"]=False`` restores building on every evaluation
+        ``options.preconditioner.lazy=False`` restores building on every evaluation
         the cache cannot serve.
         """
         if self._can_reuse_sparse_preconditioner(KV):
             return self._reuse_preconditioner()
-        if not self.args.get("sparse_preconditioner_lazy", True):
+        if not self.options.preconditioner.lazy:
             return self._build_preconditioner(KV)
-        settle_steps = max(1, int(self.args.get("sparse_preconditioner_settle_steps", 3)))
+        settle_steps = self.options.preconditioner.settle_steps
         if self._preconditioner_refresh_interval() == 1:
             reason = "refresh interval 1, it could not be reused"
         elif self.Settled_steps < settle_steps:
@@ -440,7 +443,7 @@ class GPkv:
         return None
 
     def _preconditioner_type_name(self):
-        return normalize_sparse_preconditioner_type(self.args.get("sparse_preconditioner_type", "ilu"))
+        return self.options.preconditioner.resolved_type
 
     def _reuse_preconditioner(self):
         self.Preconditioner_reuse_counter += 1
@@ -535,15 +538,15 @@ class GPkv:
     def set_KV(self, KV):
         if self.mode == "Chol":
             if issparse(KV): KV = KV.toarray()
-            self.Chol_factor = calculate_Chol_factor(KV, compute_device=self.compute_device, args=self.args)
+            self.Chol_factor = calculate_Chol_factor(KV, compute_device=self.compute_device, options=self.options)
         elif self.mode == "CholInv":
             if issparse(KV): KV = KV.toarray()
-            self.Chol_factor = calculate_Chol_factor(KV, compute_device=self.compute_device, args=self.args)
-            self.KVinv = calculate_inv_from_chol(self.Chol_factor, compute_device=self.compute_device, args=self.args)
+            self.Chol_factor = calculate_Chol_factor(KV, compute_device=self.compute_device, options=self.options)
+            self.KVinv = calculate_inv_from_chol(self.Chol_factor, compute_device=self.compute_device, options=self.options)
         elif self.mode == "Inv":
             if issparse(KV): KV = KV.toarray()
             self.KV = KV
-            self.KVinv = calculate_inv(KV, compute_device=self.compute_device, args=self.args)
+            self.KVinv = calculate_inv(KV, compute_device=self.compute_device, options=self.options)
         elif self.mode == "sparseMINRES":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             self.KV = KV
@@ -552,7 +555,7 @@ class GPkv:
             self.KV = KV
         elif self.mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            self.LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
+            self.LU_factor = calculate_sparse_LU_factor(KV, options=self.options)
         elif self.mode == "sparseMINRESpre":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             self.KV = KV
@@ -573,25 +576,25 @@ class GPkv:
         if self.mode == "Chol":
             if issparse(KV): KV = KV.toarray()
             if len(KV) <= len(self.Chol_factor):
-                res = calculate_Chol_factor(KV, compute_device=self.compute_device, args=self.args)
+                res = calculate_Chol_factor(KV, compute_device=self.compute_device, options=self.options)
             else:
-                res = update_Chol_factor(self.Chol_factor, KV, compute_device="cpu", args=self.args)
+                res = update_Chol_factor(self.Chol_factor, KV, compute_device="cpu", options=self.options)
             self.Chol_factor = res
         elif self.mode == "CholInv":
             if issparse(KV): KV = KV.toarray()
             if len(KV) <= len(self.Chol_factor):
-                res = calculate_Chol_factor(KV, compute_device=self.compute_device, args=self.args)
+                res = calculate_Chol_factor(KV, compute_device=self.compute_device, options=self.options)
             else:
-                res = update_Chol_factor(self.Chol_factor, KV, compute_device="cpu", args=self.args)
+                res = update_Chol_factor(self.Chol_factor, KV, compute_device="cpu", options=self.options)
             self.Chol_factor = res
-            self.KVinv = calculate_inv_from_chol(self.Chol_factor, compute_device=self.compute_device, args=self.args)
+            self.KVinv = calculate_inv_from_chol(self.Chol_factor, compute_device=self.compute_device, options=self.options)
         elif self.mode == "Inv":
             if issparse(KV): KV = KV.toarray()
             self.KV = KV
             if len(KV) <= len(self.KVinv):
-                self.KVinv = calculate_inv(KV, compute_device=self.compute_device, args=self.args)
+                self.KVinv = calculate_inv(KV, compute_device=self.compute_device, options=self.options)
             else:
-                self.KVinv = update_inv(self.KVinv, KV, self.compute_device, args=self.args)
+                self.KVinv = update_inv(self.KVinv, KV, self.compute_device, options=self.options)
         elif self.mode == "sparseMINRES":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             self.KV = KV
@@ -600,7 +603,7 @@ class GPkv:
             self.KV = KV
         elif self.mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            self.LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
+            self.LU_factor = calculate_sparse_LU_factor(KV, options=self.options)
         elif self.mode == "sparseMINRESpre":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             self.KV = KV
@@ -619,7 +622,7 @@ class GPkv:
 
     def low_rank_factorization(self, K, V):
         """The ``"low_rank"`` factorization of K + V; K and the noise vector V kept apart."""
-        return calculate_low_rank_factorization(K, V, self.args["low_rank_rank"], args=self.args)
+        return calculate_low_rank_factorization(K, V, self.options.low_rank.rank, options=self.options)
 
     def kronecker_factorization(self, K, V):
         """The ``"kronecker"`` factorization of K + V; K the list of factors, V the noise vector (one per input)."""
@@ -648,26 +651,26 @@ class GPkv:
             mode = self.mode
         if mode in ("Chol", "CholInv"):
             if issparse(KV): KV = KV.toarray()
-            Chol_factor = calculate_Chol_factor(KV, compute_device=self.compute_device, args=self.args)
-            KVinvY = calculate_Chol_solve(Chol_factor, y_mean, compute_device=self.compute_device, args=self.args)
+            Chol_factor = calculate_Chol_factor(KV, compute_device=self.compute_device, options=self.options)
+            KVinvY = calculate_Chol_solve(Chol_factor, y_mean, compute_device=self.compute_device, options=self.options)
         elif mode == "Inv":
             if issparse(KV): KV = KV.toarray()
-            KVinvY = calculate_inv(KV, compute_device=self.compute_device, args=self.args) @ y_mean
+            KVinvY = calculate_inv(KV, compute_device=self.compute_device, options=self.options) @ y_mean
         elif mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
-            KVinvY = calculate_LU_solve(LU_factor, y_mean, args=self.args)
+            LU_factor = calculate_sparse_LU_factor(KV, options=self.options)
+            KVinvY = calculate_LU_solve(LU_factor, y_mean, options=self.options)
         elif mode == "sparseCG":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, args=self.args)
+            KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, options=self.options)
         elif mode == "sparseMINRES":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, args=self.args)
+            KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, options=self.options)
         elif mode in self._PRECONDITIONED_MODES:
             KVinvY = self._preconditioned_training_solve(KV, y_mean, x0)
         elif mode == "sparseSolve":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_solve(KV, y_mean, args=self.args)
+            KVinvY = calculate_sparse_solve(KV, y_mean, options=self.options)
         elif callable(mode[0]) and callable(mode[1]):
             factor = mode[0](KV)
             KVinvY = mode[1](factor, y_mean)
@@ -685,8 +688,8 @@ class GPkv:
         if not issparse(KV): KV = sparse.csr_matrix(KV)
         M = self._training_preconditioner(KV)
         if self.mode == "sparseCGpre" and M is not None:
-            return calculate_sparse_conj_grad(KV, y_mean, M=M, x0=x0, args=self.args)
-        return calculate_sparse_minres(KV, y_mean, M=M, x0=x0, args=self.args)
+            return calculate_sparse_conj_grad(KV, y_mean, M=M, x0=x0, options=self.options)
+        return calculate_sparse_minres(KV, y_mean, M=M, x0=x0, options=self.options)
 
     def _random_logdet(self, KV):
         """Stochastic-Lanczos log-determinant, recording the estimator's own variance.
@@ -698,7 +701,7 @@ class GPkv:
         noise level by hand. ``None`` when the estimate is exact or unavailable.
         """
         info = {}
-        logdet = calculate_random_logdet(KV, self.compute_device, args=self.args, info_out=info)
+        logdet = calculate_random_logdet(KV, self.compute_device, options=self.options, info_out=info)
         self.last_logdet_variance = info.get("variance", None)
         self.last_logdet_info = info
         return logdet
@@ -726,25 +729,25 @@ class GPkv:
             mode = self.mode
         if mode in ("Chol", "CholInv"):
             if issparse(KV): KV = KV.toarray()
-            Chol_factor = calculate_Chol_factor(KV, compute_device=self.compute_device, args=self.args)
-            KVinvY = calculate_Chol_solve(Chol_factor, y_mean, compute_device=self.compute_device, args=self.args)
-            KVlogdet = calculate_Chol_logdet(Chol_factor, compute_device=self.compute_device, args=self.args)
+            Chol_factor = calculate_Chol_factor(KV, compute_device=self.compute_device, options=self.options)
+            KVinvY = calculate_Chol_solve(Chol_factor, y_mean, compute_device=self.compute_device, options=self.options)
+            KVlogdet = calculate_Chol_logdet(Chol_factor, compute_device=self.compute_device, options=self.options)
         elif mode == "Inv":
             if issparse(KV): KV = KV.toarray()
-            KVinvY = calculate_inv(KV, compute_device=self.compute_device, args=self.args) @ y_mean
-            KVlogdet = calculate_logdet(KV, compute_device=self.compute_device, args=self.args)
+            KVinvY = calculate_inv(KV, compute_device=self.compute_device, options=self.options) @ y_mean
+            KVlogdet = calculate_logdet(KV, compute_device=self.compute_device, options=self.options)
         elif mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            LU_factor = calculate_sparse_LU_factor(KV, args=self.args)
-            KVinvY = calculate_LU_solve(LU_factor, y_mean, args=self.args)
-            KVlogdet = calculate_LU_logdet(LU_factor, args=self.args)
+            LU_factor = calculate_sparse_LU_factor(KV, options=self.options)
+            KVinvY = calculate_LU_solve(LU_factor, y_mean, options=self.options)
+            KVlogdet = calculate_LU_logdet(LU_factor, options=self.options)
         elif mode == "sparseCG":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, args=self.args)
+            KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, options=self.options)
             KVlogdet = self._random_logdet(KV)
         elif mode == "sparseMINRES":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, args=self.args)
+            KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, options=self.options)
             KVlogdet = self._random_logdet(KV)
         elif mode in self._PRECONDITIONED_MODES:
             if not issparse(KV): KV = sparse.csr_matrix(KV)
@@ -752,7 +755,7 @@ class GPkv:
             KVlogdet = self._random_logdet(KV)
         elif mode == "sparseSolve":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_solve(KV, y_mean, args=self.args)
+            KVinvY = calculate_sparse_solve(KV, y_mean, options=self.options)
             KVlogdet = self._random_logdet(KV)
         elif callable(mode[0]) and callable(mode[1]) and callable(mode[2]):
             factor = mode[0](KV)
@@ -795,7 +798,7 @@ class GPkv:
         if self.mode == "low_rank":
             return self.low_rank_factor.solve(b)
         if self.mode == "Chol":
-            return calculate_Chol_solve(self.Chol_factor, b, compute_device=self.compute_device, args=self.args)
+            return calculate_Chol_solve(self.Chol_factor, b, compute_device=self.compute_device, options=self.options)
         elif self.mode == "CholInv":
             # CholInv mode pre-computes and caches the explicit inverse in set_KV/update_KV;
             # using it here turns every downstream solve (posterior mean, covariance, gradients,
@@ -804,21 +807,21 @@ class GPkv:
         elif self.mode == "Inv":
             return self.KVinv @ b
         elif self.mode == "sparseCG":
-            return calculate_sparse_conj_grad(self.KV, b, x0=x0, args=self.args)
+            return calculate_sparse_conj_grad(self.KV, b, x0=x0, options=self.options)
         elif self.mode == "sparseMINRES":
-            return calculate_sparse_minres(self.KV, b, x0=x0, args=self.args)
+            return calculate_sparse_minres(self.KV, b, x0=x0, options=self.options)
         elif self.mode == "sparseLU":
-            return calculate_LU_solve(self.LU_factor, b, args=self.args)
+            return calculate_LU_solve(self.LU_factor, b, options=self.options)
         elif self.mode == "sparseMINRESpre":
             M = self._get_or_refresh_preconditioner(self.KV)
-            return calculate_sparse_minres(self.KV, b, M=M, x0=x0, args=self.args)
+            return calculate_sparse_minres(self.KV, b, M=M, x0=x0, options=self.options)
         elif self.mode == "sparseCGpre":
             M = self._get_or_refresh_preconditioner(self.KV)
             if M is None:   # the build failed: unpreconditioned MINRES, as in training
-                return calculate_sparse_minres(self.KV, b, x0=x0, args=self.args)
-            return calculate_sparse_conj_grad(self.KV, b, M=M, x0=x0, args=self.args)
+                return calculate_sparse_minres(self.KV, b, x0=x0, options=self.options)
+            return calculate_sparse_conj_grad(self.KV, b, M=M, x0=x0, options=self.options)
         elif self.mode == "sparseSolve":
-            return calculate_sparse_solve(self.KV, b, args=self.args)
+            return calculate_sparse_solve(self.KV, b, options=self.options)
         elif callable(self.mode[1]):
             return self.mode[1](self.custom_obj, b)
         else:
@@ -830,10 +833,10 @@ class GPkv:
         """
         if self.mode == "kronecker": return self.kronecker_factor.logdet()
         if self.mode == "low_rank": return self.low_rank_factor.logdet()
-        if self.mode == "Chol": return calculate_Chol_logdet(self.Chol_factor, compute_device=self.compute_device, args=self.args)
-        elif self.mode == "CholInv": return calculate_Chol_logdet(self.Chol_factor, compute_device=self.compute_device, args=self.args)
-        elif self.mode == "sparseLU": return calculate_LU_logdet(self.LU_factor, args=self.args)
-        elif self.mode == "Inv": return calculate_logdet(self.KV, args=self.args)
+        if self.mode == "Chol": return calculate_Chol_logdet(self.Chol_factor, compute_device=self.compute_device, options=self.options)
+        elif self.mode == "CholInv": return calculate_Chol_logdet(self.Chol_factor, compute_device=self.compute_device, options=self.options)
+        elif self.mode == "sparseLU": return calculate_LU_logdet(self.LU_factor, options=self.options)
+        elif self.mode == "Inv": return calculate_logdet(self.KV, options=self.options)
         elif self.mode == "sparseCG": return self._random_logdet(self.KV)
         elif self.mode == "sparseMINRES": return self._random_logdet(self.KV)
         elif self.mode == "sparseMINRESpre": return self._random_logdet(self.KV)

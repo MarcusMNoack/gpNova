@@ -19,14 +19,14 @@ class GPMarginalLikelihood:
         self.kv = kv
         # Warm-start cache for iterative training solves; written by
         # compute_new_KVinvY / compute_new_KVlogdet_KVinvY when
-        # args["sparse_krylov_warm_start"] is True.
+        # options.krylov.warm_start is True.
         self._warm_start_KVinvY = None
 
 
     ##################################################################
     @property
-    def args(self):
-        return self.data.args
+    def options(self):
+        return self.data.options
 
     @property
     def x_data(self):
@@ -126,7 +126,7 @@ class GPMarginalLikelihood:
         return self.kv.kronecker_factorization(factors, V)
 
     def _warm_start_enabled(self):
-        return bool(self.args.get("sparse_krylov_warm_start", False))
+        return self.options.krylov.warm_start
 
     def _iterative_initial_guess(self, target_shape):
         """Return a warm-start ``x0`` from the cached training KVinvY if shapes match.

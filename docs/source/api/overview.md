@@ -5,6 +5,7 @@
 :maxdepth: 1
 
 GP.md
+options.md
 ggmp.md
 kernels.md
 gpMCMC.md

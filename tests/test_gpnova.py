@@ -125,53 +125,53 @@ def test_gpu_lin_algebra():
     # Per-engine GPU tests                                                #
     # ------------------------------------------------------------------ #
     for engine in engines:
-        args = {"GPU_engine": engine}
+        args = {'gpu': {'engine': engine}}
         print("testing GPU engine:", engine)
 
         # calculate_Chol_factor
-        c_gpu = calculate_Chol_factor(A, compute_device="gpu", args=args)
+        c_gpu = calculate_Chol_factor(A, compute_device="gpu", options=args)
         assert isinstance(c_gpu, np.ndarray), f"{engine}: Chol factor wrong type"
         assert c_gpu.shape == A.shape, f"{engine}: Chol factor wrong shape"
 
         # calculate_Chol_logdet
-        logdet_gpu = calculate_Chol_logdet(c_gpu, compute_device="gpu", args=args)
+        logdet_gpu = calculate_Chol_logdet(c_gpu, compute_device="gpu", options=args)
         assert np.isscalar(logdet_gpu), f"{engine}: Chol logdet is not scalar"
         assert np.isclose(logdet_gpu, logdet_chol_cpu, rtol=1e-5), \
             f"{engine}: Chol logdet mismatch  gpu={logdet_gpu:.6f}  cpu={logdet_chol_cpu:.6f}"
 
         # calculate_Chol_solve
-        solve_chol_gpu = calculate_Chol_solve(c_gpu, b.copy(), compute_device="gpu", args=args)
+        solve_chol_gpu = calculate_Chol_solve(c_gpu, b.copy(), compute_device="gpu", options=args)
         assert solve_chol_gpu.shape == solve_chol_cpu.shape, \
             f"{engine}: Chol solve shape mismatch"
         assert np.allclose(solve_chol_gpu, solve_chol_cpu, rtol=1e-5), \
             f"{engine}: Chol solve mismatch"
 
         # cholesky_update_rank_1
-        c9_gpu = calculate_Chol_factor(A9, compute_device="gpu", args=args)
+        c9_gpu = calculate_Chol_factor(A9, compute_device="gpu", options=args)
         rank1_gpu = cholesky_update_rank_1(
-            c9_gpu, k[:, 0], float(kk[0, 0]), compute_device="gpu", args=args)
+            c9_gpu, k[:, 0], float(kk[0, 0]), compute_device="gpu", options=args)
         assert rank1_gpu.shape == rank1_cpu.shape, \
             f"{engine}: rank-1 update shape mismatch"
         assert np.allclose(np.abs(np.diag(rank1_gpu)), np.abs(np.diag(rank1_cpu)), rtol=1e-5), \
             f"{engine}: rank-1 update diagonal mismatch"
 
         # cholesky_update_rank_n
-        rankn_gpu = cholesky_update_rank_n(c9_gpu, k, kk, compute_device="gpu", args=args)
+        rankn_gpu = cholesky_update_rank_n(c9_gpu, k, kk, compute_device="gpu", options=args)
         assert rankn_gpu.shape == rankn_cpu.shape, \
             f"{engine}: rank-n update shape mismatch"
         assert np.allclose(np.abs(np.diag(rankn_gpu)), np.abs(np.diag(rankn_cpu)), rtol=1e-5), \
             f"{engine}: rank-n update diagonal mismatch"
 
         # solve
-        solve_gpu = solve(A, b, compute_device="gpu", args=args)
+        solve_gpu = solve(A, b, compute_device="gpu", options=args)
         assert np.allclose(solve_gpu, solve_cpu, rtol=1e-5), f"{engine}: solve mismatch"
 
         # matmul
-        mm_gpu = matmul(A, C, compute_device="gpu", args=args)
+        mm_gpu = matmul(A, C, compute_device="gpu", options=args)
         assert np.allclose(mm_gpu, mm_cpu, rtol=1e-5), f"{engine}: matmul mismatch"
 
         # matmul3
-        mm3_gpu = matmul3(A, A, b.reshape(-1, 1), compute_device="gpu", args=args)
+        mm3_gpu = matmul3(A, A, b.reshape(-1, 1), compute_device="gpu", options=args)
         assert np.allclose(mm3_gpu, mm3_cpu, rtol=1e-5), f"{engine}: matmul3 mismatch"
 
     # ------------------------------------------------------------------ #
@@ -192,25 +192,25 @@ def test_lin_alg():
     B = np.random.rand(100,100)
     A = B @ B.T + np.identity(100)
     B = A[0:90,0:90]
-    c = calculate_Chol_factor(B, args = {"xz": 3.})
+    c = calculate_Chol_factor(B, options=None)
     k = A[0:90,90:]
     kk = A[90:,90:]
-    C = cholesky_update_rank_n(c,k,kk, args = {"xz": 3.})
-    LU = calculate_sparse_LU_factor(sparse.csr_matrix(A), args = {"xz": 3.})
-    s = calculate_LU_solve(LU, np.random.rand(len(A)), args = {"xz": 3.})
-    l = calculate_LU_logdet(LU, args = {"xz": 3.})
-    dd = update_Chol_factor(c, A, args = {"xz": 3.})
-    ss = calculate_Chol_solve(dd, np.random.rand(len(A)), args = {"xz": 3.})
-    ll = calculate_Chol_logdet(dd, args = {"xz": 3.})
-    ll = spai(sparse.csr_matrix(A),20, args = {"xz": 3.})
-    calculate_sparse_minres(sparse.csr_matrix(A),np.random.rand(len(A)), args = {"xz": 3.})
-    calculate_sparse_conj_grad(sparse.csr_matrix(A),np.random.rand(len(A)), args = {"xz": 3.})
-    logd = calculate_logdet(B, args = {"xz": 3.})
-    update_logdet(logd, np.linalg.inv(B), A, args = {"xz": 3.})
-    i = calculate_inv(B, args = {"xz": 3.})
-    update_inv(i, A, args = {"xz": 3.})
-    solve(A, np.random.rand(len(A)), args = {"xz": 3.})
-    calculate_sparse_solve(sparse.csr_matrix(A), np.random.rand(len(A)), args = {"ds":3.})
+    C = cholesky_update_rank_n(c,k,kk, options=None)
+    LU = calculate_sparse_LU_factor(sparse.csr_matrix(A), options=None)
+    s = calculate_LU_solve(LU, np.random.rand(len(A)), options=None)
+    l = calculate_LU_logdet(LU, options=None)
+    dd = update_Chol_factor(c, A, options=None)
+    ss = calculate_Chol_solve(dd, np.random.rand(len(A)), options=None)
+    ll = calculate_Chol_logdet(dd, options=None)
+    ll = spai(sparse.csr_matrix(A),20, options=None)
+    calculate_sparse_minres(sparse.csr_matrix(A),np.random.rand(len(A)), options=None)
+    calculate_sparse_conj_grad(sparse.csr_matrix(A),np.random.rand(len(A)), options=None)
+    logd = calculate_logdet(B, options=None)
+    update_logdet(logd, np.linalg.inv(B), A, options=None)
+    i = calculate_inv(B, options=None)
+    update_inv(i, A, options=None)
+    solve(A, np.random.rand(len(A)), options=None)
+    calculate_sparse_solve(sparse.csr_matrix(A), np.random.rand(len(A)), options=None)
     calculate_logdet(A, compute_device='cpu')
     calculate_inv(A, compute_device='cpu')
     b = np.random.rand(len(A))
@@ -266,20 +266,18 @@ def test_single_task_init_basic():
     assert my_gp1.args == my_gp1.args == {"dcf":4.}
     assert my_gp1.args == my_gp1.prior.args
     assert my_gp1.args == my_gp1.likelihood.args
-    assert my_gp1.args == my_gp1.marginal_likelihood.args
     assert my_gp1.args == my_gp1.trainer.args
     assert my_gp1.args == my_gp1.posterior.args
-    assert my_gp1.args == my_gp1.kv.args
+    assert my_gp1.options is my_gp1.kv.options is my_gp1.marginal_likelihood.options is my_gp1.prior.options
 
     my_gp1 = GP(x_data, y_data, noise_variances = np.zeros(y_data.shape) + 0.01,init_hyperparameters = np.array([1, 1, 1, 1, 1, 1]))
     my_gp1.set_args({"dcf":4.})
     assert my_gp1.args == my_gp1.args == {"dcf":4.}
     assert my_gp1.args == my_gp1.prior.args
     assert my_gp1.args == my_gp1.likelihood.args
-    assert my_gp1.args == my_gp1.marginal_likelihood.args
     assert my_gp1.args == my_gp1.trainer.args
     assert my_gp1.args == my_gp1.posterior.args
-    assert my_gp1.args == my_gp1.kv.args
+    assert my_gp1.options is my_gp1.kv.options is my_gp1.marginal_likelihood.options is my_gp1.prior.options
 
 
     res = my_gp1.posterior_mean(x_pred)
@@ -414,7 +412,7 @@ def test_linalg_modes():
             mode = f"{canonical}_{alias_type}"
             gp = GP(x_data, y_data, init_hyperparameters=hps, linalg_mode=mode)
             assert gp.kv.mode == canonical
-            assert gp.data.args.get("sparse_preconditioner_type") == canonical_to_type[alias_type]
+            assert gp.options.preconditioner.type == canonical_to_type[alias_type]
             gp.posterior_mean(x_pred)
             gp.posterior_covariance(x_pred, variance_only=True)
             gp.update_gp_data(x_data, y_data, append=True)
@@ -1466,55 +1464,55 @@ def test_normalize_sparse_preconditioner_type():
 
 def test_resolve_gp2scale_linalg_mode():
     # Pass-through for unknown / non-prefixed strings
-    mode, args = resolve_gp2scale_linalg_mode("Chol")
-    assert mode == "Chol" and "sparse_preconditioner_type" not in args
+    mode, opts = resolve_gp2scale_linalg_mode("Chol")
+    assert mode == "Chol" and opts.preconditioner.type is None
 
     # Alias resolution for CG / MINRES preconditioner suffixes
-    mode, args = resolve_gp2scale_linalg_mode("sparseCGpre_amg")
-    assert mode == "sparseCGpre" and args["sparse_preconditioner_type"] == "amg"
+    mode, opts = resolve_gp2scale_linalg_mode("sparseCGpre_amg")
+    assert mode == "sparseCGpre" and opts.preconditioner.type == "amg"
 
-    mode, args = resolve_gp2scale_linalg_mode("sparseMINRESpre_ichol")
-    assert mode == "sparseMINRESpre" and args["sparse_preconditioner_type"] == "ichol"
+    mode, opts = resolve_gp2scale_linalg_mode("sparseMINRESpre_ichol")
+    assert mode == "sparseMINRESpre" and opts.preconditioner.type == "ichol"
 
-    mode, args = resolve_gp2scale_linalg_mode("sparseMINRESpre_ic")
-    assert mode == "sparseMINRESpre" and args["sparse_preconditioner_type"] == "ichol"
+    mode, opts = resolve_gp2scale_linalg_mode("sparseMINRESpre_ic")
+    assert mode == "sparseMINRESpre" and opts.preconditioner.type == "ichol"
 
-    mode, args = resolve_gp2scale_linalg_mode("sparseMINRESpre_native_ic")
-    assert mode == "sparseMINRESpre" and args["sparse_preconditioner_type"] == "native_incomplete_cholesky"
+    mode, opts = resolve_gp2scale_linalg_mode("sparseMINRESpre_native_ic")
+    assert mode == "sparseMINRESpre" and opts.preconditioner.type == "native_incomplete_cholesky"
 
-    mode, args = resolve_gp2scale_linalg_mode("sparseCGpre_native_ichol")
-    assert mode == "sparseCGpre" and args["sparse_preconditioner_type"] == "native_incomplete_cholesky"
+    mode, opts = resolve_gp2scale_linalg_mode("sparseCGpre_native_ichol")
+    assert mode == "sparseCGpre" and opts.preconditioner.type == "native_incomplete_cholesky"
 
     # Consistent explicit type is allowed
-    mode, args = resolve_gp2scale_linalg_mode(
-        "sparseCGpre_ilu", args={"sparse_preconditioner_type": "ilu"}
+    mode, opts = resolve_gp2scale_linalg_mode(
+        "sparseCGpre_ilu", options={'preconditioner': {'type': "ilu"}}
     )
-    assert mode == "sparseCGpre" and args["sparse_preconditioner_type"] == "ilu"
+    assert mode == "sparseCGpre" and opts.preconditioner.type == "ilu"
 
     # Conflicting explicit type raises
     with pytest.raises(ValueError):
         resolve_gp2scale_linalg_mode(
-            "sparseCGpre_ilu", args={"sparse_preconditioner_type": "amg"}
+            "sparseCGpre_ilu", options={'preconditioner': {'type': "amg"}}
         )
 
 
 def test_calculate_sparse_preconditioner_ilu():
     A = _make_test_spd_sparse(n=30)
-    factor, op = calculate_sparse_preconditioner(A, args={"sparse_preconditioner_type": "ilu"})
+    factor, op = calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "ilu"}})
     # The ILU operator should approximately invert A; test by checking the
     # residual when using it as a preconditioner on a CG solve
     b = np.random.rand(A.shape[0])
-    x = calculate_sparse_conj_grad(A, b, M=op, args={"sparse_cg_tol": 1e-8})
+    x = calculate_sparse_conj_grad(A, b, M=op, options={'krylov': {'cg_tol': 1e-8}})
     res = np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b)
     assert res < 1e-6
 
 
 def test_calculate_sparse_preconditioner_native_ic0():
     A = _make_test_spd_sparse(n=30)
-    factor, op = calculate_sparse_preconditioner(A, args={"sparse_preconditioner_type": "native_ic"})
+    factor, op = calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "native_ic"}})
     assert factor["type"] == "native_incomplete_cholesky"
     b = np.random.rand(A.shape[0])
-    x = calculate_sparse_conj_grad(A, b, M=op, args={"sparse_cg_tol": 1e-8})
+    x = calculate_sparse_conj_grad(A, b, M=op, options={'krylov': {'cg_tol': 1e-8}})
     res = np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b)
     assert res < 1e-6
 
@@ -1533,20 +1531,20 @@ def test_missing_ilupp_message_for_ic_aliases(monkeypatch):
     A = _make_test_spd_sparse(n=10)
 
     with pytest.raises(ImportError, match="pip install ilupp"):
-        calculate_sparse_preconditioner(A, args={"sparse_preconditioner_type": "ic"})
+        calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "ic"}})
 
     with pytest.raises(ImportError, match="pip install ilupp"):
-        calculate_sparse_preconditioner(A, args={"sparse_preconditioner_type": "ichol0"})
+        calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "ichol0"}})
 
 
 def test_calculate_sparse_preconditioner_ichol0():
     pytest.importorskip("ilupp")
     A = _make_test_spd_sparse(n=30)
     factor, op = calculate_sparse_preconditioner(
-        A, args={"sparse_preconditioner_type": "ichol0"}
+        A, options={'preconditioner': {'type': "ichol0"}}
     )
     b = np.random.rand(A.shape[0])
-    x = calculate_sparse_conj_grad(A, b, M=op, args={"sparse_cg_tol": 1e-8})
+    x = calculate_sparse_conj_grad(A, b, M=op, options={'krylov': {'cg_tol': 1e-8}})
     res = np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b)
     assert res < 1e-6
 
@@ -1556,14 +1554,10 @@ def test_calculate_sparse_preconditioner_ichol():
     A = _make_test_spd_sparse(n=30)
     factor, op = calculate_sparse_preconditioner(
         A,
-        args={
-            "sparse_preconditioner_type": "ichol",
-            "sparse_preconditioner_ichol_fill_in": 8,
-            "sparse_preconditioner_ichol_threshold": 1e-3,
-        },
+        options={'preconditioner': {'type': "ichol", 'ichol_fill_in': 8, 'ichol_threshold': 1e-3}},
     )
     b = np.random.rand(A.shape[0])
-    x = calculate_sparse_conj_grad(A, b, M=op, args={"sparse_cg_tol": 1e-8})
+    x = calculate_sparse_conj_grad(A, b, M=op, options={'krylov': {'cg_tol': 1e-8}})
     res = np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b)
     assert res < 1e-6
 
@@ -1587,16 +1581,12 @@ def test_ichol0_shift_retry_on_factor_failure(monkeypatch):
     A = _make_test_spd_sparse(n=20)
     factor, op = calculate_sparse_preconditioner(
         A,
-        args={
-            "sparse_preconditioner_type": "ichol0",
-            "sparse_preconditioner_shift": 1e-6,
-            "sparse_preconditioner_shift_attempts": 4,
-        },
+        options={'preconditioner': {'type': "ichol0", 'shift': 1e-6, 'shift_attempts': 4}},
     )
     # First attempt failed, retry succeeded -> at least 2 calls.
     assert call_count["n"] >= 2
     b = np.random.rand(A.shape[0])
-    x = calculate_sparse_conj_grad(A, b, M=op, args={"sparse_cg_tol": 1e-8})
+    x = calculate_sparse_conj_grad(A, b, M=op, options={'krylov': {'cg_tol': 1e-8}})
     res = np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b)
     assert res < 1e-6
 
@@ -1604,14 +1594,14 @@ def test_ichol0_shift_retry_on_factor_failure(monkeypatch):
 def test_calculate_sparse_preconditioner_block_jacobi():
     A = _make_test_spd_sparse(n=30)
     factor, op = calculate_sparse_preconditioner(
-        A, args={"sparse_preconditioner_type": "block_jacobi", "sparse_preconditioner_block_size": 5}
+        A, options={'preconditioner': {'type': "block_jacobi", 'block_size': 5}}
     )
     assert factor["type"] == "block_jacobi"
     # Block partition covers all rows exactly once
     covered = np.concatenate(factor["blocks"])
     assert sorted(covered.tolist()) == list(range(A.shape[0]))
     b = np.random.rand(A.shape[0])
-    x = calculate_sparse_conj_grad(A, b, M=op, args={"sparse_cg_tol": 1e-8, "sparse_cg_maxiter": 500})
+    x = calculate_sparse_conj_grad(A, b, M=op, options={'krylov': {'cg_tol': 1e-8, 'cg_maxiter': 500}})
     res = np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b)
     assert res < 1e-6
 
@@ -1620,16 +1610,12 @@ def test_calculate_sparse_preconditioner_additive_schwarz():
     A = _make_test_spd_sparse(n=30)
     factor, op = calculate_sparse_preconditioner(
         A,
-        args={
-            "sparse_preconditioner_type": "additive_schwarz",
-            "sparse_preconditioner_block_size": 5,
-            "sparse_preconditioner_schwarz_overlap": 1,
-        },
+        options={'preconditioner': {'type': "additive_schwarz", 'block_size': 5, 'schwarz_overlap': 1}},
     )
     assert factor["type"] == "additive_schwarz"
     assert factor["overlap"] == 1
     b = np.random.rand(A.shape[0])
-    x = calculate_sparse_conj_grad(A, b, M=op, args={"sparse_cg_tol": 1e-8, "sparse_cg_maxiter": 500})
+    x = calculate_sparse_conj_grad(A, b, M=op, options={'krylov': {'cg_tol': 1e-8, 'cg_maxiter': 500}})
     res = np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b)
     assert res < 1e-6
 
@@ -1638,9 +1624,9 @@ def test_calculate_sparse_preconditioner_amg():
     if _importlib_for_tests.util.find_spec("pyamg") is None:
         pytest.skip("pyamg not installed")
     A = _make_test_spd_sparse(n=40)
-    factor, op = calculate_sparse_preconditioner(A, args={"sparse_preconditioner_type": "amg"})
+    factor, op = calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "amg"}})
     b = np.random.rand(A.shape[0])
-    x = calculate_sparse_conj_grad(A, b, M=op, args={"sparse_cg_tol": 1e-8})
+    x = calculate_sparse_conj_grad(A, b, M=op, options={'krylov': {'cg_tol': 1e-8}})
     res = np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b)
     assert res < 1e-6
 
@@ -1648,7 +1634,7 @@ def test_calculate_sparse_preconditioner_amg():
 def test_calculate_sparse_preconditioner_unknown_type():
     A = _make_test_spd_sparse(n=10)
     with pytest.raises(ValueError):
-        calculate_sparse_preconditioner(A, args={"sparse_preconditioner_type": "nope"})
+        calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "nope"}})
 
 
 def test_block_conjugate_gradient_multi_rhs():
@@ -1657,13 +1643,13 @@ def test_block_conjugate_gradient_multi_rhs():
     B = rng.randn(A.shape[0], 4)
     # Block-CG path
     X_block = calculate_sparse_conj_grad(
-        A, B, args={"sparse_block_krylov": True, "sparse_cg_tol": 1e-8}
+        A, B, options={'krylov': {'block': True, 'cg_tol': 1e-8}}
     )
     assert X_block.shape == B.shape
     res = np.linalg.norm(A @ X_block - B) / np.linalg.norm(B)
     assert res < 1e-6
     # Single-column path should give consistent result
-    X_single = calculate_sparse_conj_grad(A, B, args={"sparse_cg_tol": 1e-8})
+    X_single = calculate_sparse_conj_grad(A, B, options={'krylov': {'cg_tol': 1e-8}})
     assert np.allclose(X_block, X_single, atol=1e-4)
 
 
@@ -1674,12 +1660,12 @@ def test_sparse_solvers_multi_column_x0():
     B = rng.randn(A.shape[0], 3)
     # Short x0 (15 rows) should get zero-padded to 20 internally
     x0_short = rng.randn(15, 3)
-    X = calculate_sparse_conj_grad(A, B, x0=x0_short, args={"sparse_cg_tol": 1e-8})
+    X = calculate_sparse_conj_grad(A, B, x0=x0_short, options={'krylov': {'cg_tol': 1e-8}})
     assert X.shape == B.shape
     assert np.linalg.norm(A @ X - B) / np.linalg.norm(B) < 1e-6
     # Single-column x0 should broadcast to all RHS columns
     x0_one_col = rng.randn(A.shape[0], 1)
-    X2 = calculate_sparse_minres(A, B, x0=x0_one_col, args={"sparse_minres_tol": 1e-8})
+    X2 = calculate_sparse_minres(A, B, x0=x0_one_col, options={'krylov': {'minres_tol': 1e-8}})
     assert X2.shape == B.shape
 
 
@@ -1689,21 +1675,10 @@ def test_sparse_solvers_maxiter():
     b = np.random.rand(A.shape[0])
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        x = calculate_sparse_conj_grad(A, b, args={"sparse_cg_tol": 1e-15, "sparse_cg_maxiter": 1})
+        x = calculate_sparse_conj_grad(A, b, options={'krylov': {'cg_tol': 1e-15, 'cg_maxiter': 1}})
     assert any("not converged within 1 iterations" in str(w.message) and "MINRES" in str(w.message)
                for w in caught)
     assert np.linalg.norm(A @ x[:, 0] - b) / np.linalg.norm(b) < 1e-4
-
-
-def test_sparse_conj_grad_legacy_tolerance_keys():
-    """Backward-compat: cg_minres_tol and sparse_minres_tol still work for CG."""
-    A = _make_test_spd_sparse(n=15)
-    b = np.random.rand(A.shape[0])
-    # Each should produce a usable solution
-    x1 = calculate_sparse_conj_grad(A, b, args={"cg_minres_tol": 1e-8})
-    x2 = calculate_sparse_conj_grad(A, b, args={"sparse_minres_tol": 1e-8})
-    assert np.linalg.norm(A @ x1[:, 0] - b) / np.linalg.norm(b) < 1e-6
-    assert np.linalg.norm(A @ x2[:, 0] - b) / np.linalg.norm(b) < 1e-6
 
 
 def test_gpu_engine_detection_no_args():
@@ -1718,7 +1693,7 @@ def test_gpu_engine_detection_no_args():
 
 def test_gpu_engine_unknown_request():
     """Explicit unsupported engine returns None rather than raising."""
-    assert _gp_lin_alg.get_gpu_engine({"GPU_engine": "tensorflow"}) is None
+    assert _gp_lin_alg.get_gpu_engine({'gpu': {'engine': "tensorflow"}}) is None
 
 
 def test_gpu_cpu_fallback_warning():
@@ -1729,14 +1704,14 @@ def test_gpu_cpu_fallback_warning():
     A = np.eye(5) * 2.0 + np.ones((5, 5)) * 0.01
     b = np.random.rand(5)
     # Disable real backends explicitly by requesting an unknown engine
-    args = {"GPU_engine": "tensorflow"}
+    args = {'gpu': {'engine': "tensorflow"}}
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        L = calculate_Chol_factor(A, compute_device="gpu", args=args)
-        calculate_Chol_solve(L, b, compute_device="gpu", args=args)
-        calculate_Chol_logdet(L, compute_device="gpu", args=args)
-        matmul(A, A, compute_device="gpu", args=args)
-        matmul3(A, A, A, compute_device="gpu", args=args)
+        L = calculate_Chol_factor(A, compute_device="gpu", options=args)
+        calculate_Chol_solve(L, b, compute_device="gpu", options=args)
+        calculate_Chol_logdet(L, compute_device="gpu", options=args)
+        matmul(A, A, compute_device="gpu", options=args)
+        matmul3(A, A, A, compute_device="gpu", options=args)
     fallback_msgs = [w.message.args[0] for w in caught if isinstance(w.category, type) and issubclass(w.category, UserWarning)]
     # At least four fallback warnings should have fired (one per function above)
     assert sum("Falling back to CPU" in m for m in fallback_msgs) >= 4
@@ -1752,7 +1727,7 @@ def test_calculate_logdet_cupy():
     B = np.random.rand(15, 15)
     A = (B @ B.T + np.eye(15) * 5.0).astype(np.float64)
     cpu_ld = calculate_logdet(A, compute_device="cpu")
-    gpu_ld = calculate_logdet(A, compute_device="gpu", args={"GPU_engine": "cupy"})
+    gpu_ld = calculate_logdet(A, compute_device="gpu", options={'gpu': {'engine': "cupy"}})
     assert np.isclose(cpu_ld, gpu_ld, rtol=1e-5)
 
 
@@ -1763,7 +1738,7 @@ def test_calculate_inv_cupy():
     B = np.random.rand(15, 15)
     A = (B @ B.T + np.eye(15) * 5.0).astype(np.float64)
     cpu_inv = calculate_inv(A, compute_device="cpu")
-    gpu_inv = calculate_inv(A, compute_device="gpu", args={"GPU_engine": "cupy"})
+    gpu_inv = calculate_inv(A, compute_device="gpu", options={'gpu': {'engine': "cupy"}})
     assert np.allclose(cpu_inv, gpu_inv, rtol=1e-5)
 
 
@@ -1775,7 +1750,7 @@ def test_solve_cupy():
     A = (B @ B.T + np.eye(15) * 5.0).astype(np.float64)
     b = np.random.rand(15)
     cpu_x = solve(A, b, compute_device="cpu")
-    gpu_x = solve(A, b, compute_device="gpu", args={"GPU_engine": "cupy"})
+    gpu_x = solve(A, b, compute_device="gpu", options={'gpu': {'engine': "cupy"}})
     assert np.allclose(cpu_x, gpu_x, rtol=1e-5)
 
 
@@ -1909,14 +1884,13 @@ def test_wendland_support_aware_gpu_sparse_matches_cpu_sparse():
 # GPkv / GPMarginalLikelihood (the training-path acceleration wiring).
 # =========================================================================
 
-def _make_test_gp(linalg_mode, args=None, n=60, noise=0.05, seed=11):
+def _make_test_gp(linalg_mode, options=None, n=60, noise=0.05, seed=11):
     rng = np.random.RandomState(seed)
     x = rng.rand(n, 2)
     y = np.sin(np.linalg.norm(x, axis=1) * 4.0) + noise * rng.randn(n)
     hps = np.array([1.0, 0.4, 0.4])
-    extra = {} if args is None else dict(args)
     return GP(x, y, init_hyperparameters=hps, linalg_mode=linalg_mode,
-              args=extra, compute_device="cpu"), hps
+              options=options, compute_device="cpu"), hps
 
 
 def test_kv_preconditioner_cache_reuse_counter():
@@ -1928,7 +1902,7 @@ def test_kv_preconditioner_cache_reuse_counter():
     after construction, not 0.  With refresh_interval=4, three more reuses are
     available (counter 1→2→3) before the fourth call rebuilds.
     """
-    gp, hps = _make_test_gp("sparseCGpre", args={"sparse_preconditioner_refresh_interval": 4})
+    gp, hps = _make_test_gp("sparseCGpre", options={'preconditioner': {'refresh_interval': 4}})
     kv = gp.kv
     assert kv.Preconditioner_operator is not None
     op0 = kv.Preconditioner_operator
@@ -1951,14 +1925,14 @@ def test_kv_preconditioner_cache_reuse_counter():
 
 
 def test_kv_preconditioner_signature_invalidates_cache():
-    """Changing a sparse_preconditioner_* arg invalidates the cached operator."""
-    gp, hps = _make_test_gp("sparseCGpre", args={"sparse_preconditioner_refresh_interval": 5})
+    """Changing a preconditioner setting invalidates the cached operator."""
+    gp, hps = _make_test_gp("sparseCGpre", options={'preconditioner': {'refresh_interval': 5}})
     kv = gp.kv
     op0 = kv.Preconditioner_operator
     assert op0 is not None
 
-    # Mutate args to flip the preconditioner type
-    gp.data.args["sparse_preconditioner_type"] = "native_ic"
+    # Swap in options with another preconditioner type
+    gp.data.options = gp.options.replace(preconditioner={"type": "native_ic"})
     KV = kv.addKV(kv.K, kv.V)
     kv.update_KV(KV)
     assert kv.Preconditioner_operator is not None
@@ -1968,7 +1942,7 @@ def test_kv_preconditioner_signature_invalidates_cache():
 
 def test_kv_set_KV_force_refreshes_preconditioner():
     """set_KV models a real state change and must always rebuild the preconditioner."""
-    gp, hps = _make_test_gp("sparseCGpre", args={"sparse_preconditioner_refresh_interval": 99})
+    gp, hps = _make_test_gp("sparseCGpre", options={'preconditioner': {'refresh_interval': 99}})
     kv = gp.kv
     op0 = kv.Preconditioner_operator
     KV = kv.addKV(kv.K, kv.V)
@@ -1979,12 +1953,12 @@ def test_kv_set_KV_force_refreshes_preconditioner():
 
 
 def test_kv_mode_alias_resolution_at_init():
-    """`sparseCGpre_amg` at GP construction → mode `sparseCGpre` + args injected."""
+    """`sparseCGpre_amg` at GP construction → mode `sparseCGpre` + options.preconditioner.type."""
     if _importlib_for_tests.util.find_spec("pyamg") is None:
         pytest.skip("pyamg not installed")
     gp, _ = _make_test_gp("sparseCGpre_amg")
     assert gp.kv.mode == "sparseCGpre"
-    assert gp.data.args.get("sparse_preconditioner_type") == "amg"
+    assert gp.options.preconditioner.type == "amg"
 
 
 def test_training_builds_a_preconditioner_only_once_it_would_be_reused(monkeypatch):
@@ -2033,18 +2007,18 @@ def test_training_builds_a_preconditioner_only_once_it_would_be_reused(monkeypat
     assert gp.kv.Settled_steps == 0
 
     # refresh interval 1 (every training method but mcmc): a build could never be reused
-    gp, _ = _make_test_gp("sparseCGpre", args={"sparse_preconditioner_refresh_interval": 1})
+    gp, _ = _make_test_gp("sparseCGpre", options={'preconditioner': {'refresh_interval': 1}})
     for scale in (1.0, 1.001, 1.002, 1.003, 1.004):
         assert evaluate(gp, scale) == ["calculate_sparse_minres"]
     assert gp.kv.Settled_steps == 4
 
     # lazy=False restores building on every evaluation the cache cannot serve
-    gp, _ = _make_test_gp("sparseCGpre", args={"sparse_preconditioner_lazy": False})
+    gp, _ = _make_test_gp("sparseCGpre", options={'preconditioner': {'lazy': False}})
     for scale in (2.0, 4.0):
         assert evaluate(gp, scale) == built
 
     # sparseMINRESpre: the settle count is configurable, and it uses MINRES either way
-    gp, _ = _make_test_gp("sparseMINRESpre", args={"sparse_preconditioner_settle_steps": 1})
+    gp, _ = _make_test_gp("sparseMINRESpre", options={'preconditioner': {'settle_steps': 1}})
     assert evaluate(gp, 2.0) == ["calculate_sparse_minres"]
     assert evaluate(gp, 2.001) == ["calculate_sparse_preconditioner", "calculate_sparse_minres"]
 
@@ -2061,8 +2035,8 @@ def test_training_preconditioner_logs_a_skipped_build():
         hps = hps * 3.0
         K = gp.prior.compute_prior_covariance_matrix(gp.x_data, hps)
         KV = gp.kv.addKV(K, gp.likelihood.calculate_V(gp.x_data, hps))
-        for args in ({}, {"sparse_preconditioner_refresh_interval": 1}):
-            gp.args.update(args)
+        for changes in ({}, {'preconditioner': {'refresh_interval': 1}}):
+            gp.data.options = gp.options.replace(**changes)
             gp.kv.compute_new_KVinvY(KV, gp.prior.compute_mean(gp.x_data, hps))
     finally:
         logger.remove(sink)
@@ -2076,11 +2050,10 @@ def test_compute_new_KVlogdet_matches_baseline():
     """Cached + warm-started compute_new_KVlogdet_KVinvY must equal the
     uncached, cold-start baseline numerically."""
     # Baseline run — build a preconditioner on every call, no warm-start
-    gp_base, hps = _make_test_gp("sparseCGpre", args={"sparse_preconditioner_lazy": False})
+    gp_base, hps = _make_test_gp("sparseCGpre", options={'preconditioner': {'lazy': False}})
     # Configured run — interval=4, warm-start on
     gp_opt, _ = _make_test_gp("sparseCGpre",
-                              args={"sparse_preconditioner_refresh_interval": 4,
-                                    "sparse_krylov_warm_start": True})
+                              options={'preconditioner': {'refresh_interval': 4}, 'krylov': {'warm_start': True}})
 
     # Step through a sequence of nearby hyperparameter values
     test_hps_list = [hps * (1.0 + 0.02 * i) for i in range(6)]
@@ -2106,7 +2079,7 @@ def test_warm_start_updates_cached_KVinvY():
     """When sparse_krylov_warm_start=True, the marginal likelihood caches the
     most recent KVinvY for use as x0 on the next call."""
     gp, hps = _make_test_gp("sparseCG",
-                            args={"sparse_krylov_warm_start": True})
+                            options={'krylov': {'warm_start': True}})
     ml = gp.marginal_likelihood
     assert ml._warm_start_KVinvY is None  # not seeded by init
     # Call compute_new_KVlogdet_KVinvY with the committed hps
@@ -2137,8 +2110,7 @@ def test_preconditioner_build_failure_falls_back():
     if _importlib_for_tests.util.find_spec("pyamg") is not None:
         pytest.skip("pyamg installed; failure path not exercised")
     # not lazy: the first training evaluation must attempt the build
-    gp, hps = _make_test_gp("sparseCGpre", args={"sparse_preconditioner_type": "amg",
-                                                 "sparse_preconditioner_lazy": False})
+    gp, hps = _make_test_gp("sparseCGpre", options={'preconditioner': {'type': "amg", 'lazy': False}})
     K, V, m = gp.K, gp.V, gp.prior.m
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -2475,9 +2447,8 @@ def test_random_logdet_reports_its_own_variance():
     # ~1e-7; at 10 vs 80 (ratio sqrt(8)) it failed ~1% of runs, with every imate version.
     for t in (10, 640):
         info = {}
-        args = {"random_logdet_min_num_samples": t, "random_logdet_max_num_samples": t,
-                "random_logdet_error_rtol": 1e-12}
-        ld = calculate_random_logdet(A, "cpu", args=args, info_out=info)
+        args = {'logdet': {'min_num_samples': t, 'max_num_samples': t, 'error_rtol': 1e-12}}
+        ld = calculate_random_logdet(A, "cpu", options=args, info_out=info)
         assert np.isscalar(ld) and np.isfinite(ld)
         assert info["num_samples_used"] == t
         assert info["variance"] is not None and info["variance"] > 0.0
@@ -2485,7 +2456,7 @@ def test_random_logdet_reports_its_own_variance():
     # more probes must mean a tighter estimate
     assert sigmas[640] < sigmas[10]
     # the return type is unchanged when no sink is passed (existing callers keep working)
-    assert np.isscalar(calculate_random_logdet(A, "cpu", args={}))
+    assert np.isscalar(calculate_random_logdet(A, "cpu", options=None))
 
 
 def test_random_logdet_stops_at_its_target_for_a_negative_logdet():
@@ -2503,13 +2474,13 @@ def test_random_logdet_stops_at_its_target_for_a_negative_logdet():
 
     # the default 1% relative target is met well before the cap, via the pilot run
     info = {}
-    estimate = calculate_random_logdet(KV, "cpu", args={}, info_out=info)
+    estimate = calculate_random_logdet(KV, "cpu", options=None, info_out=info)
     assert info["num_samples_used"] < 5000, info
     assert abs(estimate - exact) < 0.03 * abs(exact), (estimate, exact)
 
     # an absolute target alone is passed straight through
     info = {}
-    estimate = calculate_random_logdet(KV, "cpu", args={"random_logdet_error_atol": 2.0}, info_out=info)
+    estimate = calculate_random_logdet(KV, "cpu", options={'logdet': {'error_atol': 2.0}}, info_out=info)
     assert info["num_samples_used"] < 5000, info
     assert abs(estimate - exact) < 6.0, (estimate, exact)
 
@@ -2649,45 +2620,46 @@ def test_sequential_linalg_state_overrides_and_restores():
     depends on which hyperparameters ran before it, making the objective
     order-dependent -- a bias, which BO's noise model cannot absorb.
     """
+    from types import SimpleNamespace
+    from gpnova import GPOptions
     from gpnova.gp_kv import sequential_linalg_state, _SEQUENTIAL_STATE_DEFAULTS
 
     # settings a user might reasonably have tuned for MCMC
-    args = {"sparse_krylov_warm_start": True,
-            "sparse_preconditioner_refresh_interval": 25,
-            "sparse_cg_tol": 1e-6}
+    tuned = GPOptions.coerce({'krylov': {'warm_start': True, 'cg_tol': 1e-6},
+                              'preconditioner': {'refresh_interval': 25}})
+    holder = SimpleNamespace(options=tuned)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        with sequential_linalg_state(args, "bo"):
-            assert args["sparse_krylov_warm_start"] is False
-            assert args["sparse_preconditioner_refresh_interval"] == 1
-            assert args["sparse_cg_tol"] == 1e-6          # unrelated keys untouched
-    # the override is announced rather than silent
-    assert any("disables sequential linear-algebra state" in str(w.message) for w in caught)
-    # and everything is restored afterwards
-    assert args["sparse_krylov_warm_start"] is True
-    assert args["sparse_preconditioner_refresh_interval"] == 25
-    assert args["sparse_cg_tol"] == 1e-6
+        with sequential_linalg_state(holder, "bo"):
+            assert holder.options.krylov.warm_start is False
+            assert holder.options.preconditioner.refresh_interval == 1
+            assert holder.options.krylov.cg_tol == 1e-6          # unrelated settings untouched
+    # the override is announced rather than silent, and names the settings
+    assert any("disables sequential linear-algebra state" in str(w.message)
+               and "options.krylov.warm_start" in str(w.message) for w in caught)
+    # and the very same options are restored afterwards
+    assert holder.options is tuned
 
-    # a user who never set them gets no warning and no leftover keys
-    clean = {"sparse_cg_tol": 1e-6}
+    # a user who never set them gets no warning
+    clean = SimpleNamespace(options=GPOptions.coerce({'krylov': {'cg_tol': 1e-6}}))
     with warnings.catch_warnings(record=True) as caught2:
         warnings.simplefilter("always")
         with sequential_linalg_state(clean, "bo"):
-            assert clean["sparse_krylov_warm_start"] is False
+            assert clean.options.krylov.warm_start is False
+            assert clean.options.preconditioner.refresh_interval == 1
     assert not any("disables sequential" in str(w.message) for w in caught2)
-    assert "sparse_krylov_warm_start" not in clean
-    assert "sparse_preconditioner_refresh_interval" not in clean
+    assert clean.options.preconditioner.refresh_interval is None
 
     # restored even if the body raises
-    args2 = {"sparse_krylov_warm_start": True}
+    raising = SimpleNamespace(options=GPOptions.coerce({'krylov': {'warm_start': True}}))
     with pytest.raises(ValueError):
-        with sequential_linalg_state(args2, "bo"):
+        with sequential_linalg_state(raising, "bo"):
             raise ValueError("boom")
-    assert args2["sparse_krylov_warm_start"] is True
+    assert raising.options.krylov.warm_start is True
 
-    # the safe values are the library defaults, so a default setup is already correct
-    assert _SEQUENTIAL_STATE_DEFAULTS["sparse_krylov_warm_start"] is False
-    assert _SEQUENTIAL_STATE_DEFAULTS["sparse_preconditioner_refresh_interval"] == 1
+    # the safe value of warm_start is the library default, so a default setup is already correct
+    assert _SEQUENTIAL_STATE_DEFAULTS[("krylov", "warm_start")] is GPOptions().krylov.warm_start is False
+    assert _SEQUENTIAL_STATE_DEFAULTS[("preconditioner", "refresh_interval")] == 1
 
 
 def test_bo_training_leaves_user_linalg_args_restored(client):
@@ -2699,36 +2671,36 @@ def test_bo_training_leaves_user_linalg_args_restored(client):
     init = np.array([1., 0.01])
     gp = GP(xd, yd, init, gp2Scale=True, gp2Scale_batch_size=75,
             dask_client=client, linalg_mode="sparseCG",
-            args={"sparse_krylov_warm_start": True,
-                  "sparse_preconditioner_refresh_interval": 10})
+            options={'krylov': {'warm_start': True}, 'preconditioner': {'refresh_interval': 10}})
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         gp.train(hyperparameter_bounds=bounds, method="bo", max_iter=8, bo_args={"seed": 0})
     assert any("disables sequential linear-algebra state" in str(w.message) for w in caught)
     # the run is over; the user's configuration is theirs again
-    assert gp.args["sparse_krylov_warm_start"] is True
-    assert gp.args["sparse_preconditioner_refresh_interval"] == 10
+    assert gp.options.krylov.warm_start is True
+    assert gp.options.preconditioner.refresh_interval == 10
 
 
 def test_sequential_linalg_state_only_for_mcmc():
     """Warm starts and preconditioner reuse are permitted for mcmc and nothing else."""
+    from types import SimpleNamespace
+    from gpnova import GPOptions
     from gpnova.gp_kv import sequential_linalg_state
 
+    tuned = GPOptions.coerce({'krylov': {'warm_start': True}, 'preconditioner': {'refresh_interval': 25}})
     for method in ("mcmc",):
-        args = {"sparse_krylov_warm_start": True,
-                "sparse_preconditioner_refresh_interval": 25}
-        with sequential_linalg_state(args, method):
-            assert args["sparse_krylov_warm_start"] is True
-            assert args["sparse_preconditioner_refresh_interval"] == 25
+        holder = SimpleNamespace(options=tuned)
+        with sequential_linalg_state(holder, method):
+            assert holder.options is tuned
 
     for method in ("bo", "global", "local", "hgdl", "adam"):
-        args = {"sparse_krylov_warm_start": True,
-                "sparse_preconditioner_refresh_interval": 25}
-        with sequential_linalg_state(args, method):
-            assert args["sparse_krylov_warm_start"] is False, method
-            assert args["sparse_preconditioner_refresh_interval"] == 1, method
-        assert args["sparse_krylov_warm_start"] is True, method
-        assert args["sparse_preconditioner_refresh_interval"] == 25, method
+        holder = SimpleNamespace(options=tuned)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with sequential_linalg_state(holder, method):
+                assert holder.options.krylov.warm_start is False, method
+                assert holder.options.preconditioner.refresh_interval == 1, method
+        assert holder.options is tuned, method
 
 
 def test_preconditioner_and_warm_start_reuse_follow_matrix_drift():
@@ -2788,10 +2760,11 @@ def test_preconditioner_and_warm_start_reuse_follow_matrix_drift():
     kv.Preconditioner_reuse_counter = 10_000
     assert kv._can_reuse_sparse_preconditioner(near) is True
     # unless the user explicitly asks for a cap
-    kv.args["sparse_preconditioner_refresh_interval"] = 5
+    uncapped = kv.options
+    kv.options = uncapped.replace(preconditioner={"refresh_interval": 5})
     kv.Preconditioner_signature = kv._preconditioner_signature()
     assert kv._can_reuse_sparse_preconditioner(near) is False
-    del kv.args["sparse_preconditioner_refresh_interval"]
+    kv.options = uncapped
 
 
 def test_bo_surrogate_uses_stored_inverse_for_cheap_variance():
@@ -4038,7 +4011,7 @@ def test_warm_start_candidate_shape_reconciliation():
     """The warm-start cache is reused across shapes: a 1-d guess is promoted to a
     column, a single column is broadcast across tasks, and a stale row count is
     rejected outright."""
-    gp = _tiny_gp(args={"sparse_krylov_warm_start": True})
+    gp = _tiny_gp(options={'krylov': {'warm_start': True}})
     ml = gp.marginal_likelihood
     n = len(gp.x_data)
 
@@ -5622,7 +5595,7 @@ def test_low_rank_mode_matches_cholesky_for_an_exact_rank_kernel():
     for gradient_per_direction in (False, True):
         chol = _rank_gp("Chol", gradient_per_direction=gradient_per_direction)
         low = _rank_gp("low_rank_5", gradient_per_direction=gradient_per_direction)
-        assert low.kv.mode == "low_rank" and low.args["low_rank_rank"] == 5 and low.kv.low_rank_factor.rank == 5
+        assert low.kv.mode == "low_rank" and low.options.low_rank.rank == 5 and low.kv.low_rank_factor.rank == 5
         pairs = [
             (chol.log_likelihood(), low.log_likelihood()),
             (chol.kv.KVinvY, low.kv.KVinvY),
@@ -5692,11 +5665,12 @@ def test_low_rank_factorization_of_sparse_and_misjudged_ranks():
 
 
 def test_low_rank_mode_parsing_and_requirements():
+    from gpnova import GPOptions, LowRankOptions
     from gpnova.gp_lin_alg import resolve_gp2scale_linalg_mode as resolve
-    assert resolve("low_rank_7") == ("low_rank", {"low_rank_rank": 7})
-    assert resolve("low_rank", {"low_rank_rank": 4}) == ("low_rank", {"low_rank_rank": 4})
-    assert resolve("LOW_RANK_3", {"low_rank_rank": 3})[1]["low_rank_rank"] == 3
-    for mode, args, message in (("low_rank_7", {"low_rank_rank": 5}, "Conflicting"),
+    assert resolve("low_rank_7") == ("low_rank", GPOptions(low_rank=LowRankOptions(rank=7)))
+    assert resolve("low_rank", {'low_rank': {'rank': 4}}) == ("low_rank", GPOptions(low_rank=LowRankOptions(rank=4)))
+    assert resolve("LOW_RANK_3", {'low_rank': {'rank': 3}})[1].low_rank.rank == 3
+    for mode, args, message in (("low_rank_7", {'low_rank': {'rank': 5}}, "Conflicting"),
                                 ("low_rank", {}, "needs the rank"),
                                 ("low_rank_x", {}, "positive integer"),
                                 ("low_rank_0", {}, "positive integer")):
@@ -5949,11 +5923,11 @@ def test_kronecker_mode_flat_default_kernel_training_data_and_pickling():
     import pickle
     from gpnova.gp_prior import GPprior
     x, y, noise = _kron_data()
-    flat = {"kronecker_coregionalization_max_outputs": 1}
+    flat = {'kronecker': {'coregionalization_max_outputs': 1}}
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        gp = GP(x, y, multi_task_mode="kronecker", args=flat)
-    assert any("flattened output" in str(w.message) and "more than args['kronecker_coregionalization_max_outputs']"
+        gp = GP(x, y, multi_task_mode="kronecker", options=flat)
+    assert any("flattened output" in str(w.message) and "more than options.kronecker.coregionalization_max_outputs"
                in str(w.message) for w in caught)
     hps = gp.hyperparameters
     assert len(hps) == 4    # D + 2, the Cartesian GP default's layout
@@ -5979,12 +5953,12 @@ def test_kronecker_mode_flat_default_kernel_training_data_and_pickling():
     rng = np.random.default_rng(3)
     x_new = rng.random((4, 2))
     noise_new = 0.01 * (rng.random(4) + 0.5)
-    measured = GP(x, y, gp.hyperparameters, noise_variances=noise, multi_task_mode="kronecker", args=flat)
+    measured = GP(x, y, gp.hyperparameters, noise_variances=noise, multi_task_mode="kronecker", options=flat)
     for append in (True, False):
         y_new = rng.random((4, 12))
         measured.update_gp_data(x_new, y_new, noise_variances_new=noise_new, append=append)
         fresh = GP(measured.x_data, measured.y_data, measured.hyperparameters,
-                   noise_variances=measured.noise_variances, multi_task_mode="kronecker", args=flat)
+                   noise_variances=measured.noise_variances, multi_task_mode="kronecker", options=flat)
         assert np.isclose(measured.log_likelihood(), fresh.log_likelihood(), rtol=1e-12)
         assert measured.y_data.shape == ((34 if append else 4), 12)
     # measured noise at new inputs: the mean, for every output
@@ -6032,10 +6006,10 @@ def test_kronecker_mode_default_coregionalization_kernel():
     # also next to a noise hyperparameter beyond the kernel's range
     rng = np.random.default_rng(5)
     for rank in (1, 2):
-        args = {"kronecker_coregionalization_rank": rank}
-        start = GP(x, y, multi_task_mode="kronecker", noise_variances=noise, args=args).hyperparameters
+        options = {'kronecker': {'coregionalization_rank': rank}}
+        start = GP(x, y, multi_task_mode="kronecker", noise_variances=noise, options=options).hyperparameters
         h = np.append(start * rng.uniform(0.7, 1.3, len(start)), 0.015)
-        icm = GP(x, y, h, noise_function=_icm_noise, multi_task_mode="kronecker", args=args)
+        icm = GP(x, y, h, noise_function=_icm_noise, multi_task_mode="kronecker", options=options)
         assert icm.prior.kernel.rank == rank
         analytic = -icm.neg_log_likelihood_gradient(h)
         steps = np.eye(len(h)) * 1e-5 * np.maximum(abs(h), 1e-2)
@@ -6427,7 +6401,7 @@ def test_gpu_requests_fall_back_to_the_cpu_without_a_backend():
     assert _cupy_gpu_available() in (True, False)
     assert _imate_gpu_enabled() in (True, False)
     for request in ("torch", "cupy", None):
-        assert get_gpu_engine({"GPU_engine": request} if request else {}) in (None, "torch", "cupy")
+        assert get_gpu_engine({'gpu': {'engine': request}} if request else {}) in (None, "torch", "cupy")
 
 
 def test_solve_handles_dtypes_singular_systems_and_bad_methods():
@@ -6455,18 +6429,14 @@ def test_solve_handles_dtypes_singular_systems_and_bad_methods():
 def test_sparse_preconditioner_guidance_covers_every_type():
     from gpnova.gp_lin_alg import sparse_preconditioner_failure_guidance
 
-    for kind in ("ilu", "ic", "block_jacobi", "additive_schwarz", "amg", object()):
-        text = sparse_preconditioner_failure_guidance({"sparse_preconditioner_type": kind})
+    for kind in ("ilu", "ic", "block_jacobi", "additive_schwarz", "amg", None):
+        text = sparse_preconditioner_failure_guidance({'preconditioner': {'type': kind}})
         assert isinstance(text, str) and text
 
 
 def test_krylov_helpers_normalize_their_inputs():
-    from gpnova.gp_lin_alg import (_resolve_krylov_maxiter, _normalize_initial_guess,
-                                 _column_initial_guess, _apply_linear_operator,
-                                 _resolve_krylov_mode, is_sparse)
-
-    assert _resolve_krylov_maxiter({"sparse_krylov_maxiter": None}) is None
-    assert _resolve_krylov_maxiter({"sparse_krylov_maxiter": 7}) == 7
+    from gpnova.gp_lin_alg import (_normalize_initial_guess, _column_initial_guess,
+                                 _apply_linear_operator, is_sparse)
 
     # a 1-d guess becomes a column, and an over-long one is truncated
     assert _normalize_initial_guess(np.ones(4), (4, 1)).shape == (4, 1)
@@ -6484,11 +6454,12 @@ def test_krylov_helpers_normalize_their_inputs():
     assert _apply_linear_operator(None, np.empty((0, 2))).shape == (0, 2)
 
     try:
-        _resolve_krylov_mode({"sparse_krylov_mode": "nonsense"})
+        la_options = {'krylov': {'block': "nonsense"}}
+        calculate_sparse_conj_grad(_make_test_spd_sparse(n=5), np.ones((5, 2)), options=la_options)
     except ValueError as e:
-        assert "nonsense" in str(e)
+        assert "KrylovOptions.block" in str(e)
     else:
-        raise AssertionError("an unknown Krylov mode must be rejected")
+        raise AssertionError("a non-boolean block setting must be rejected")
 
     # is_sparse is a density test (<1% nonzero), not a type test
     mostly_zero = np.zeros((40, 40))
@@ -6530,7 +6501,7 @@ def test_sparse_conj_grad_falls_back_when_block_cg_fails(monkeypatch):
     monkeypatch.setattr(la, "_block_conjugate_gradient", exploding_block_cg)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        x = la.calculate_sparse_conj_grad(A, b, args={"sparse_krylov_mode": "block"})
+        x = la.calculate_sparse_conj_grad(A, b, options={'krylov': {'block': True}})
     assert x.shape == (10, 2)
     assert np.allclose(A.toarray() @ x, b, atol=1e-5)
     assert any("Block CG failed (RuntimeError: block CG broke down)" in str(w.message) and
@@ -6568,11 +6539,11 @@ def test_a_broken_preconditioner_is_never_used(monkeypatch):
     assert not finite(_Ilupp(nan_sparse)) and not finite(_SuperLU(nan_sparse)) and not finite(_AMG(nan_sparse))
 
     # a builder that "succeeds" with a NaN factor
-    def broken_builder(KV, args=None):
+    def broken_builder(KV, options=None):
         return _Ilupp(nan_sparse), sparse.linalg.LinearOperator(KV.shape, matvec=lambda v: np.full(len(v), np.nan))
     monkeypatch.setattr(la, "_build_ilu_preconditioner", broken_builder)
     try:
-        la.calculate_sparse_preconditioner(_make_test_spd_sparse(n=20), args={"sparse_preconditioner_type": "ilu"})
+        la.calculate_sparse_preconditioner(_make_test_spd_sparse(n=20), options={'preconditioner': {'type': "ilu"}})
     except np.linalg.LinAlgError as e:
         assert "non-finite" in str(e)
     else:
@@ -6585,7 +6556,7 @@ def test_a_broken_preconditioner_is_never_used(monkeypatch):
                         lambda *a, **k: calls.append("minres") or real_minres(*a, **k))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        gp, _ = _make_test_gp("sparseCGpre", args={"sparse_preconditioner_type": "ilu"})
+        gp, _ = _make_test_gp("sparseCGpre", options={'preconditioner': {'type': "ilu"}})
         y = gp.kv.solve(gp.y_data - gp.prior.m[:, None])
     assert "minres" in calls and np.all(np.isfinite(y))
     assert any("unpreconditioned MINRES" in str(w.message) and "non-finite" in str(w.message) for w in caught)
@@ -6604,11 +6575,11 @@ def test_a_failed_preconditioner_build_is_not_retried_for_the_same_matrix(monkey
     real_build = kv_module.calculate_sparse_preconditioner
     fail = {"on": True}
 
-    def flaky_build(KV, args=None):
+    def flaky_build(KV, options=None):
         attempts.append(1)
         if fail["on"]:
             raise np.linalg.LinAlgError("ichol0 preconditioner contains non-finite values")
-        return real_build(KV, args=args)
+        return real_build(KV, options=options)
     monkeypatch.setattr(kv_module, "calculate_sparse_preconditioner", flaky_build)
 
     with warnings.catch_warnings():
@@ -6627,7 +6598,7 @@ def test_a_failed_preconditioner_build_is_not_retried_for_the_same_matrix(monkey
         assert len(attempts) == 2
         # so do changed settings; a successful build clears the memory
         fail["on"] = False
-        gp.args["sparse_preconditioner_drop_tol"] = 1e-6
+        gp.data.options = gp.options.replace(preconditioner={"ilu_drop_tol": 1e-6})
         gp.set_hyperparameters(hps * 3.0)
         assert len(attempts) == 3 and gp.kv.Preconditioner_failure is None
         assert gp.kv.Preconditioner_operator is not None
@@ -6672,11 +6643,11 @@ def test_cg_falls_back_to_minres_and_is_capped(monkeypatch):
     seen = []
     monkeypatch.setattr(la, "cg", lambda *a, **k: seen.append(k["maxiter"]) or real_cg(*a, **k))
     jacobi = sparse.linalg.LinearOperator(A.shape, matvec=lambda v: v / A.diagonal())
-    for M, args, expected in ((None, {}, 5000), (jacobi, {}, 500), (None, {"sparse_cg_maxiter": 77}, 77),
-                              (jacobi, {"sparse_cg_maxiter": 77}, 77), (None, {"sparse_krylov_maxiter": 33}, 33),
-                              (None, {"sparse_cg_maxiter": None}, None)):
+    for M, args, expected in ((None, {}, 5000), (jacobi, {}, 500), (None, {'krylov': {'cg_maxiter': 77}}, 77),
+                              (jacobi, {'krylov': {'cg_maxiter': 77}}, 77),
+                              (None, {'krylov': {'cg_maxiter': None}}, None)):
         seen.clear()
-        la.calculate_sparse_conj_grad(A, b, M=M, args=args)
+        la.calculate_sparse_conj_grad(A, b, M=M, options=args)
         assert seen == [expected], (args, seen)
 
 
@@ -6711,7 +6682,7 @@ def test_block_cg_failures_fall_back_to_minres(monkeypatch):
         monkeypatch.setattr(la, "_block_conjugate_gradient", failing)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            x = la.calculate_sparse_conj_grad(A, b, args={"sparse_krylov_mode": "block"})
+            x = la.calculate_sparse_conj_grad(A, b, options={'krylov': {'block': True}})
         assert np.allclose(A.toarray() @ x, b, atol=1e-4)
         assert any(message in str(w.message) and "MINRES" in str(w.message) for w in caught)
 
@@ -6721,7 +6692,7 @@ def test_shifted_dense_cholesky_gives_up_with_a_clear_error():
 
     hopeless = np.full((3, 3), -1e30)
     try:
-        _shifted_dense_cholesky(hopeless, args={"sparse_preconditioner_shift_attempts": 2})
+        _shifted_dense_cholesky(hopeless, options={'preconditioner': {'shift_attempts': 2}})
     except np.linalg.LinAlgError as e:
         assert "shifted retries" in str(e)
     else:
@@ -6734,7 +6705,7 @@ def test_ic0_factor_error_paths():
     # a missing diagonal entry
     missing_diagonal = sparse.csr_matrix(np.array([[0.0, 1.0], [1.0, 2.0]]))
     try:
-        _build_ic0_factor(missing_diagonal, args={"sparse_preconditioner_shift_attempts": 1})
+        _build_ic0_factor(missing_diagonal, options={'preconditioner': {'shift_attempts': 1}})
     except np.linalg.LinAlgError as e:
         assert "IC(0)" in str(e)
     else:
@@ -6756,12 +6727,7 @@ def test_ilu_preconditioner_honors_its_tuning_arguments():
     from gpnova.gp_lin_alg import calculate_sparse_preconditioner
 
     A = sparse.csr_matrix(_spd(12, seed=8))
-    _, operator = calculate_sparse_preconditioner(A, args={
-        "sparse_preconditioner_type": "ilu",
-        "sparse_preconditioner_drop_rule": "basic",
-        "sparse_preconditioner_permc_spec": "NATURAL",
-        "sparse_preconditioner_diag_pivot_thresh": 0.1,
-    })
+    _, operator = calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "ilu", 'ilu_drop_rule': "basic", 'ilu_permc_spec': "NATURAL", 'ilu_diag_pivot_thresh': 0.1}})
     assert operator.shape == (12, 12)
     assert np.all(np.isfinite(operator.matvec(np.ones(12))))
 
@@ -6771,7 +6737,7 @@ def test_unknown_preconditioner_type_is_rejected():
 
     A = sparse.csr_matrix(_spd(6, seed=9))
     try:
-        calculate_sparse_preconditioner(A, args={"sparse_preconditioner_type": "telekinesis"})
+        calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "telekinesis"}})
     except ValueError as e:
         assert "telekinesis" in str(e)
     else:
@@ -6785,10 +6751,10 @@ def test_torch_device_resolution_without_a_gpu():
     """Every GPU_device request must resolve to a device or to None, never raise."""
     from gpnova.gp_lin_alg import _torch_gpu_device
 
-    assert _torch_gpu_device({"GPU_device": "cuda"}) is None      # no CUDA here
-    assert _torch_gpu_device({"GPU_device": "mps"}) is None       # no MPS here
-    assert _torch_gpu_device({"GPU_device": "not-a-device"}) is None
-    cpu_device = _torch_gpu_device({"GPU_device": "cpu"})
+    assert _torch_gpu_device({'gpu': {'device': "cuda"}}) is None      # no CUDA here
+    assert _torch_gpu_device({'gpu': {'device': "mps"}}) is None       # no MPS here
+    assert _torch_gpu_device({'gpu': {'device': "not-a-device"}}) is None
+    cpu_device = _torch_gpu_device({'gpu': {'device': "cpu"}})
     assert cpu_device is None or str(cpu_device) == "cpu"
 
 
@@ -6854,14 +6820,7 @@ def test_amg_preconditioner_honors_its_tuning_arguments():
     from gpnova.gp_lin_alg import calculate_sparse_preconditioner
 
     A = sparse.csr_matrix(_spd(20, seed=11))
-    _, operator = calculate_sparse_preconditioner(A, args={
-        "sparse_preconditioner_type": "amg",
-        "sparse_preconditioner_amg_strength": "symmetric",
-        "sparse_preconditioner_amg_symmetry": "hermitian",
-        "sparse_preconditioner_amg_presmoother": ("gauss_seidel", {"sweep": "symmetric"}),
-        "sparse_preconditioner_amg_postsmoother": ("gauss_seidel", {"sweep": "symmetric"}),
-        "sparse_preconditioner_amg_cycle": "W",
-    })
+    _, operator = calculate_sparse_preconditioner(A, options={'preconditioner': {'type': "amg", 'amg_strength': "symmetric", 'amg_symmetry': "hermitian", 'amg_presmoother': ("gauss_seidel", {"sweep": "symmetric"}), 'amg_postsmoother': ("gauss_seidel", {"sweep": "symmetric"}), 'amg_cycle': "W"}})
     assert np.all(np.isfinite(operator.matvec(np.ones(20))))
 
 
@@ -6875,7 +6834,7 @@ def test_ilupp_shift_retry_gives_up_with_a_labelled_error():
     A = sparse.csr_matrix(_spd(5, seed=12))
     try:
         _shift_retry_ilupp_factor(A, always_fails, "ICholT",
-                                  {"sparse_preconditioner_shift_attempts": 2})
+                                  {'preconditioner': {'shift_attempts': 2}})
     except np.linalg.LinAlgError as e:
         assert "ICholT" in str(e) and "shifted retries" in str(e)
     else:
@@ -6888,7 +6847,7 @@ def test_ic0_rejects_a_non_positive_pivot():
     # symmetric, has a full diagonal, but is indefinite: the pivot goes non-positive
     indefinite = sparse.csr_matrix(np.array([[1.0, 4.0], [4.0, 1.0]]))
     try:
-        _build_ic0_factor(indefinite, args={"sparse_preconditioner_shift_attempts": 1})
+        _build_ic0_factor(indefinite, options={'preconditioner': {'shift_attempts': 1}})
     except np.linalg.LinAlgError as e:
         assert "IC(0)" in str(e)
     else:
@@ -6975,7 +6934,7 @@ def test_preconditioner_build_failure_resets_the_cache(monkeypatch):
     K, V, m = gp.kv._get_KVm()
     KV = sparse.csr_matrix(gp.kv.addKV(K, V))
 
-    def exploding_builder(KV, args=None):
+    def exploding_builder(KV, options=None):
         raise RuntimeError("preconditioner unavailable")
 
     monkeypatch.setattr(kv_module, "calculate_sparse_preconditioner", exploding_builder)
@@ -7059,7 +7018,8 @@ def test_prior_selects_the_gpu_wendland_kernel(client):
         warnings.simplefilter("ignore")
         gp = GP(xx, yy, np.array([1.0, 0.5]), gp2Scale=True, gp2Scale_batch_size=15,
                 compute_device="gpu", dask_client=client, linalg_mode="Chol")
-    assert gp.prior.kernel is wendland_anisotropic_gp2Scale_gpu
+    assert gp.prior.kernel.kernel is wendland_anisotropic_gp2Scale_gpu
+    assert gp.prior.kernel.options is gp.options
     del gp
     gc.collect()
     client.run(lambda: None)
@@ -7266,11 +7226,9 @@ def test_block_jacobi_and_schwarz_preconditioners_on_a_disconnected_graph():
     A = sparse.csr_matrix(np.block([[block, np.zeros((6, 6))],
                                     [np.zeros((6, 6)), block]]))
     for kind, extra in (("block_jacobi", {}),
-                        ("additive_schwarz", {"sparse_preconditioner_overlap": 3})):
-        args = {"sparse_preconditioner_type": kind,
-                "sparse_preconditioner_block_size": 4}
-        args.update(extra)
-        _, operator = calculate_sparse_preconditioner(A, args=args)
+                        ("additive_schwarz", {"schwarz_overlap": 3})):
+        options = {'preconditioner': {'type': kind, 'block_size': 4, **extra}}
+        _, operator = calculate_sparse_preconditioner(A, options=options)
         assert np.all(np.isfinite(operator.matvec(np.ones(12))))
 
 
@@ -7711,7 +7669,7 @@ def test_requested_gpu_engine_warns_when_it_cannot_be_honored():
     for requested in ("cupy", "torch", "pytorch", "tensorflow"):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            engine = get_gpu_engine({"GPU_engine": requested})
+            engine = get_gpu_engine({'gpu': {'engine': requested}})
         if engine is None:
             messages = [str(w.message) for w in caught]
             assert any(f"`{requested}` GPU engine" in m for m in messages), requested
@@ -7739,9 +7697,9 @@ def test_gpu_engine_aliases_resolve_to_the_same_backend():
     assert _GPU_ENGINE_ALIASES["cupy"] == "cupy"
 
 
-def test_gpu_kernels_take_args_so_the_engine_request_reaches_them():
+def test_gpu_kernels_take_options_so_the_engine_request_reaches_them():
     """The GPU Wendland kernels resolve their backend through the same helper, which
-    means they honor args['GPU_engine'] -- and warn when they cannot."""
+    means they honor options.gpu.engine -- and warn when they cannot."""
     import inspect
     from gpnova.kernels import (wendland_anisotropic_gp2Scale_gpu,
                               wendland_anisotropic_gp2Scale_gpu_sparse,
@@ -7749,21 +7707,22 @@ def test_gpu_kernels_take_args_so_the_engine_request_reaches_them():
 
     for kernel in (wendland_anisotropic_gp2Scale_gpu, wendland_anisotropic_gp2Scale_gpu_sparse):
         params = list(inspect.signature(kernel).parameters)
-        assert params == ["x1", "x2", "hps", "args"], kernel.__name__
+        assert params == ["x1", "x2", "hps", "options"], kernel.__name__
 
     x = np.random.rand(6, 2)
     hps = np.array([1.0, 0.5, 0.5])
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        out = wendland_anisotropic_gp2Scale_gpu(x, x, hps, {"GPU_engine": "cupy"})
+        out = wendland_anisotropic_gp2Scale_gpu(x, x, hps, {'gpu': {'engine': "cupy"}})
     if not _gpu_engines_available():
         assert any("`cupy` GPU engine" in str(w.message) for w in caught)
         assert np.allclose(out, wendland_anisotropic_gp2Scale_cpu(x, x, hps))
 
 
 def test_gpu_wendland_kernel_arity_is_seen_by_the_prior(client):
-    """A four-argument kernel means GPprior passes `args` through, so the engine
-    request survives all the way to the distributed workers."""
+    """GPprior binds the GP's options to gpNova's GPU kernels (WithGPOptions, three
+    arguments), so the engine request survives all the way to the distributed workers,
+    and the user's args never reach them."""
     import gc
     rng = np.random.default_rng(0)
     x = rng.random((30, 1))
@@ -7772,12 +7731,15 @@ def test_gpu_wendland_kernel_arity_is_seen_by_the_prior(client):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         gp = GP(x, y, hps, gp2Scale=True, gp2Scale_batch_size=15, compute_device="gpu",
-                dask_client=client, linalg_mode="Chol", args={"GPU_engine": "cupy"})
-        assert gp.prior.k_n_params == 4, "args must reach the kernel"
-        assert gp.prior.kernel is wendland_anisotropic_gp2Scale_gpu
+                dask_client=client, linalg_mode="Chol", options={'gpu': {'engine': "cupy"}})
+        assert gp.prior.k_n_params == 3, "the options are bound, not passed per call"
+        assert gp.prior.kernel.kernel is wendland_anisotropic_gp2Scale_gpu
+        assert gp.prior.kernel.options.gpu.engine == "cupy"
         # no GPU here, so the kernel fell back to the CPU implementation -- correctly
         assert np.allclose(gp.prior.K.toarray(),
                            wendland_anisotropic_gp2Scale_cpu(x, x, hps))
+        # the bound kernel, in-process (on the workers it is not measured)
+        assert np.allclose(gp.prior.kernel(x, x, hps), wendland_anisotropic_gp2Scale_cpu(x, x, hps))
     del gp
     gc.collect()
     client.run(lambda: None)
@@ -7814,143 +7776,7 @@ def test_missing_pytorch_is_reported_as_such(monkeypatch):
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert la.get_gpu_engine({"GPU_engine": "pytorch"}) is None
-    assert any("pytorch is not installed" in str(w.message) for w in caught)
-
-
-def test_gpu_engine_unavailable_reason_distinguishes_the_failure_modes():
-    """A user needs to tell 'the package is missing' from 'the package is there but
-    there is no device' -- the fix is different."""
-    from gpnova.gp_lin_alg import gpu_engine_unavailable_reason
-    import importlib
-
-    for engine in ("torch", "pytorch"):
-        reason = gpu_engine_unavailable_reason(engine)
-        if importlib.util.find_spec("torch") is None:
-            assert reason is not None and "not installed" in reason
-        else:
-            # installed here, so either it works or it has no device -- never "not installed"
-            assert reason is None or "no usable CUDA or MPS device" in reason
-
-    reason = gpu_engine_unavailable_reason("cupy")
-    if importlib.util.find_spec("cupy") is None:
-        assert reason == "cupy is not installed"
-
-    unknown = gpu_engine_unavailable_reason("tensorflow")
-    assert "not a supported GPU engine" in unknown and "tensorflow" in unknown
-
-
-def test_requested_gpu_engine_warns_when_it_cannot_be_honored():
-    """Silently computing on the CPU after the user asked for a GPU helps nobody."""
-    from gpnova.gp_lin_alg import get_gpu_engine
-
-    for requested in ("cupy", "torch", "pytorch", "tensorflow"):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            engine = get_gpu_engine({"GPU_engine": requested})
-        if engine is None:
-            messages = [str(w.message) for w in caught]
-            assert any(f"`{requested}` GPU engine" in m for m in messages), requested
-            assert any("Falling back to the CPU" in m for m in messages), requested
-        else:
-            assert engine in ("torch", "cupy")
-
-
-def test_gpu_request_without_an_engine_warns_when_nothing_is_usable():
-    from gpnova.gp_lin_alg import get_gpu_engine
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        engine = get_gpu_engine({})
-    if engine is None:
-        assert any("no usable GPU backend was found" in str(w.message) for w in caught)
-
-
-def test_gpu_engine_aliases_resolve_to_the_same_backend():
-    """'pytorch' is what the docs call it; 'torch' is what the arg took."""
-    from gpnova.gp_lin_alg import _GPU_ENGINE_ALIASES
-
-    assert _GPU_ENGINE_ALIASES["pytorch"] == "torch"
-    assert _GPU_ENGINE_ALIASES["torch"] == "torch"
-    assert _GPU_ENGINE_ALIASES["cupy"] == "cupy"
-
-
-def test_gpu_kernels_take_args_so_the_engine_request_reaches_them():
-    """The GPU Wendland kernels resolve their backend through the same helper, which
-    means they honor args['GPU_engine'] -- and warn when they cannot."""
-    import inspect
-    from gpnova.kernels import (wendland_anisotropic_gp2Scale_gpu,
-                              wendland_anisotropic_gp2Scale_gpu_sparse,
-                              wendland_anisotropic_gp2Scale_cpu)
-
-    for kernel in (wendland_anisotropic_gp2Scale_gpu, wendland_anisotropic_gp2Scale_gpu_sparse):
-        params = list(inspect.signature(kernel).parameters)
-        assert params == ["x1", "x2", "hps", "args"], kernel.__name__
-
-    x = np.random.rand(6, 2)
-    hps = np.array([1.0, 0.5, 0.5])
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        out = wendland_anisotropic_gp2Scale_gpu(x, x, hps, {"GPU_engine": "cupy"})
-    if not _gpu_engines_available():
-        assert any("`cupy` GPU engine" in str(w.message) for w in caught)
-        assert np.allclose(out, wendland_anisotropic_gp2Scale_cpu(x, x, hps))
-
-
-def test_gpu_wendland_kernel_arity_is_seen_by_the_prior(client):
-    """A four-argument kernel means GPprior passes `args` through, so the engine
-    request survives all the way to the distributed workers."""
-    import gc
-    rng = np.random.default_rng(0)
-    x = rng.random((30, 1))
-    y = np.sin(np.linalg.norm(x, axis=1) * 5.0)
-    hps = np.array([1.0, 0.5])
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        gp = GP(x, y, hps, gp2Scale=True, gp2Scale_batch_size=15, compute_device="gpu",
-                dask_client=client, linalg_mode="Chol", args={"GPU_engine": "cupy"})
-        assert gp.prior.k_n_params == 4, "args must reach the kernel"
-        assert gp.prior.kernel is wendland_anisotropic_gp2Scale_gpu
-        # no GPU here, so the kernel fell back to the CPU implementation -- correctly
-        assert np.allclose(gp.prior.K.toarray(),
-                           wendland_anisotropic_gp2Scale_cpu(x, x, hps))
-    del gp
-    gc.collect()
-    client.run(lambda: None)
-
-
-def test_imate_gpu_gate_does_not_consult_torch_or_cupy():
-    """imate ships its own CUDA backend. Gating it on pytorch/cupy would switch off a
-    perfectly usable GPU on a machine where neither package can see one."""
-    import inspect
-    from gpnova.gp_lin_alg import _imate_gpu_enabled
-
-    assert list(inspect.signature(_imate_gpu_enabled).parameters) == []
-    source = inspect.getsource(_imate_gpu_enabled)
-    assert "torch" not in source.split('"""')[2], "must not consult torch"
-    assert "_cupy_gpu_available" not in source, "must not consult cupy"
-
-    enabled = _imate_gpu_enabled()
-    try:
-        from imate.device import get_num_gpu_devices
-        assert enabled == (int(get_num_gpu_devices()) > 0)
-    except ImportError:                                   # pragma: no cover
-        assert enabled is False
-
-
-def test_missing_pytorch_is_reported_as_such(monkeypatch):
-    """The 'not installed' branch, which a machine with pytorch cannot otherwise reach."""
-    import importlib
-    import gpnova.gp_lin_alg as la
-
-    real_find_spec = importlib.util.find_spec
-    monkeypatch.setattr(importlib.util, "find_spec",
-                        lambda name, *a, **k: None if name == "torch" else real_find_spec(name, *a, **k))
-    assert la.gpu_engine_unavailable_reason("torch") == "pytorch is not installed"
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        assert la.get_gpu_engine({"GPU_engine": "pytorch"}) is None
+        assert la.get_gpu_engine({'gpu': {'engine': "pytorch"}}) is None
     assert any("pytorch is not installed" in str(w.message) for w in caught)
 
 
@@ -8030,7 +7856,7 @@ def test_every_preconditioner_logs_its_construction_time():
     logger, handle, sink = _capture_gpnova_debug_log()
     try:
         for kind in types:
-            calculate_sparse_preconditioner(KV, args={"sparse_preconditioner_type": kind})
+            calculate_sparse_preconditioner(KV, options={'preconditioner': {'type': kind}})
     finally:
         logger.remove(handle)
         logger.disable("gpnova")
@@ -8047,7 +7873,7 @@ def test_a_reused_preconditioner_says_so_instead_of_going_quiet():
     """A cached preconditioner produces no construction time. Without a line saying it
     was reused, that gap reads as a preconditioner that never ran."""
     gp = _tiny_gp(linalg_mode="sparseCGpre",
-                  args={"sparse_preconditioner_refresh_interval": 5})
+                  options={'preconditioner': {'refresh_interval': 5}})
     K, V, m = gp.kv._get_KVm()
     KV = sparse.csr_matrix(gp.kv.addKV(K, V))
 
@@ -8792,3 +8618,139 @@ def test_x_out_is_an_output_index_in_every_mode():
         assert gp.posterior_mean(xt, x_out=[1.])["x_out"].dtype.kind == "i"
         assert np.allclose(gp.posterior_mean(xt, x_out=[1, 0])["m(x)"], gp.posterior_mean(xt)["m(x)"][:, [1, 0]])
         assert gp.posterior_mean(xt)["x_out"].tolist() == [0, 1]
+
+
+# =========================================================================
+# Typed options (gpnova.options)
+# =========================================================================
+
+def test_options_defaults_coercion_and_replace():
+    from gpnova import (GPOptions, LogdetOptions, KrylovOptions, PreconditionerOptions,
+                        LowRankOptions, KroneckerOptions, GPUOptions)
+    defaults = GPOptions()
+    assert defaults == GPOptions.coerce(None) == GPOptions.coerce({})
+    assert GPOptions.coerce(defaults) is defaults
+    assert defaults.krylov.cg_maxiter == "auto" and defaults.preconditioner.resolved_type == "ilu"
+    # the dict form and the dataclass form are the same thing; a group may itself be either
+    as_dict = GPOptions.coerce({"preconditioner": {"type": "schwarz", "lazy": False},
+                                "logdet": LogdetOptions(error_rtol=0.02)})
+    as_classes = GPOptions(preconditioner=PreconditionerOptions(type="additive_schwarz", lazy=False),
+                           logdet={"error_rtol": 0.02})
+    assert as_dict == as_classes
+    assert as_dict.preconditioner.type == as_dict.preconditioner.resolved_type == "additive_schwarz"
+    # frozen: variants are derived, the original is untouched
+    try:
+        defaults.krylov.cg_tol = 1.0
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("options must be frozen")
+    variant = defaults.replace(krylov={"warm_start": True}, gpu=GPUOptions(engine="cupy"))
+    assert variant.krylov.warm_start and variant.gpu.engine == "cupy" and not defaults.krylov.warm_start
+    assert variant.logdet is defaults.logdet
+    # the Kronecker default threshold has one source
+    from gpnova.kernels import COREGIONALIZATION_MAX_OUTPUTS
+    assert COREGIONALIZATION_MAX_OUTPUTS == KroneckerOptions().coregionalization_max_outputs
+    assert LowRankOptions(rank=3).rank == 3
+
+
+def test_options_reject_unknown_names_and_bad_values():
+    from gpnova import GPOptions, KrylovOptions
+
+    def raises(exc, build, *fragments):
+        try:
+            build()
+        except exc as e:
+            for fragment in fragments:
+                assert fragment in str(e), (fragment, str(e))
+        else:
+            raise AssertionError(f"{fragments} must raise {exc.__name__}")
+
+    raises(ValueError, lambda: GPOptions.coerce({"krylv": {}}), "Unknown option 'krylv'", "'krylov'")
+    raises(ValueError, lambda: GPOptions.coerce({"preconditioner": {"tyep": "amg"}}),
+           "'tyep'", "Did you mean 'type'?")
+    raises(ValueError, lambda: GPOptions.coerce({"krylov": {"zzz": 1}}), "Unknown option 'zzz'", "Known:")
+    raises(TypeError, lambda: GPOptions.coerce([("krylov", {})]), "options must be a GPOptions or a dict")
+    raises(TypeError, lambda: GPOptions.coerce({"krylov": 5}), "options['krylov'] must be a KrylovOptions")
+    raises(TypeError, lambda: KrylovOptions(cg_tl=1e-3), "cg_tl")
+    raises(ValueError, lambda: GPOptions().replace(krylv={}), "Unknown option group 'krylv'")
+    bad_values = [
+        ({"logdet": {"lanczos_degree": 0}}, "LogdetOptions.lanczos_degree"),
+        ({"logdet": {"lanczos_degree": True}}, "LogdetOptions.lanczos_degree"),
+        ({"logdet": {"error_rtol": -0.1}}, "LogdetOptions.error_rtol"),
+        ({"logdet": {"error_atol": "1"}}, "LogdetOptions.error_atol"),
+        ({"logdet": {"min_num_samples": 20, "max_num_samples": 10}}, "at least min_num_samples"),
+        ({"logdet": {"verbose": 1}}, "LogdetOptions.verbose"),
+        ({"krylov": {"cg_tol": 0}}, "KrylovOptions.cg_tol"),
+        ({"krylov": {"cg_maxiter": "never"}}, "KrylovOptions.cg_maxiter"),
+        ({"krylov": {"minres_maxiter": 0}}, "KrylovOptions.minres_maxiter"),
+        ({"krylov": {"block_size": 2.5}}, "KrylovOptions.block_size"),
+        ({"preconditioner": {"type": "telekinesis"}}, "Unknown sparse preconditioner type"),
+        ({"preconditioner": {"refresh_interval": 0}}, "PreconditionerOptions.refresh_interval"),
+        ({"preconditioner": {"shift": -1.0}}, "PreconditionerOptions.shift"),
+        ({"preconditioner": {"schwarz_overlap": -1}}, "PreconditionerOptions.schwarz_overlap"),
+        ({"preconditioner": {"amg_cycle": "Z"}}, "PreconditionerOptions.amg_cycle"),
+        ({"low_rank": {"rank": 0}}, "LowRankOptions.rank"),
+        ({"low_rank": {"tol": -1.0}}, "LowRankOptions.tol"),
+        ({"kronecker": {"coregionalization_rank": 0}}, "KroneckerOptions.coregionalization_rank"),
+        ({"gpu": {"engine": 3}}, "GPUOptions.engine"),
+        ({"gpu": {"device": 0}}, "GPUOptions.device"),
+        ({"gpu": {"device_index": -1}}, "GPUOptions.device_index"),
+        ({"gpu": {"chol_solve_device": "tpu"}}, "GPUOptions.chol_solve_device"),
+    ]
+    for value, fragment in bad_values:
+        raises(ValueError, lambda value=value: GPOptions.coerce(value), fragment)
+    # valid edge values pass
+    GPOptions.coerce({"krylov": {"cg_maxiter": None, "minres_maxiter": 7, "block_size": 2},
+                      "gpu": {"device_index": 0, "chol_factor_device": "gpu"},
+                      "logdet": {"error_atol": 2.0}})
+
+
+def test_args_is_user_data_and_rejects_former_settings():
+    from gpnova.options import check_user_args
+    xx = np.random.rand(12, 2)
+    yy = np.sin(xx[:, 0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(xx, yy, np.ones(3), args={"my_scale": 2.0, 3: "non-string keys are user data too"})
+    assert gp.args["my_scale"] == 2.0
+
+    def rejected(args, *fragments):
+        for attempt in (lambda: GP(xx, yy, np.ones(3), args=args), lambda: gp.set_args(args),
+                        lambda: setattr(gp, "args", args)):
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    attempt()
+            except ValueError as e:
+                for fragment in fragments:
+                    assert fragment in str(e), (fragment, str(e))
+            else:
+                raise AssertionError(f"args={args} must be rejected")
+
+    rejected({"sparse_cg_tol": 1e-3}, "options.krylov.cg_tol", "{'krylov': {'cg_tol': ...}}")
+    rejected({"GPU_engine": "cupy"}, "options.gpu.engine")
+    rejected({"sparse_krylov_maxiter": 9}, "options.krylov.cg_maxiter and krylov.minres_maxiter",
+             "{'krylov': {'cg_maxiter': ...}}")
+    rejected({"update_Chol_factor_compute_device": "gpu"}, "has been removed")
+    # a misspelled setting, like the 'sparse_preconditioner_overlap' a test once passed unnoticed
+    rejected({"sparse_preconditioner_overlap": 3}, "looks like a gpNova setting")
+    assert gp.args["my_scale"] == 2.0      # a rejected update leaves the old args in place
+    check_user_args(None)
+    check_user_args("anything but a dict is opaque user data")
+
+
+def test_gp_options_reach_every_component_and_survive_pickling():
+    import pickle
+    from gpnova import GPOptions
+    xx = np.random.rand(40, 2)
+    yy = np.sin(xx[:, 0] * 3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(xx, yy, np.array([1.0, 0.5, 0.5]), noise_variances=np.full(40, 0.01),
+                linalg_mode="low_rank_7", options={"low_rank": {"residual_tol": 1.0}})
+    assert isinstance(gp.options, GPOptions)
+    assert gp.options.low_rank.rank == 7 and gp.options.low_rank.residual_tol == 1.0
+    assert gp.options is gp.data.options is gp.kv.options
+    restored = pickle.loads(pickle.dumps(gp))
+    assert restored.options == gp.options

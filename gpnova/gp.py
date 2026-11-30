@@ -12,7 +12,8 @@ from .gp_training import GPtraining
 from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
 from .gp_mcmc import resolve_mcmc_args
-from .kernels import CoregionalizationKernel, COREGIONALIZATION_MAX_OUTPUTS
+from .kernels import CoregionalizationKernel
+from .options import GPOptions, check_user_args
 import importlib
 warnings.simplefilter("once", UserWarning)
 
@@ -110,7 +111,7 @@ class GP:
         stays (V): one variance per input point, the same for every output.
     compute_device : str, optional
         One of ``cpu`` or ``gpu``, determines how linear algebra computations are executed. The default is ``cpu``.
-        For ``gpu``, pytorch or cupy has to be installed manually. For advanced options see ``args``.
+        For ``gpu``, pytorch or cupy has to be installed manually. GPU engine and device: ``options.gpu``.
         If ``gp2Scale`` is enabled but no kernel is provided, the choice of the ``compute_device``
         will be particularly important. In that case, the default Wendland kernel will be computed on
         the cpu or the gpu which will significantly change the compute time depending on the compute
@@ -300,35 +301,35 @@ class GP:
           Requires vector (diagonal), strictly positive noise. If K has a lower rank, the factor
           stops there and stays exact; if a higher one, a warning reports the trace left out,
           and the mode approximates K by its rank-r factor. Equivalent to ``"low_rank"`` with
-          ``args["low_rank_rank"] = r``.
+          ``options.low_rank.rank = r``.
         * ``"sparseCGpre"`` — preconditioned conjugate-gradient. The preconditioner type
-          is selected by ``args["sparse_preconditioner_type"]`` (default ``"ilu"``;
+          is selected by ``options.preconditioner.type`` (default ``"ilu"``;
           also compiled incomplete Cholesky ``"ichol"``/``"ic"``/``"incomplete_cholesky"``,
           zero-fill ``"ichol0"``, legacy Python IC(0) ``"native_ic"``/``"native_ichol"``,
           ``"block_jacobi"``, ``"schwarz"``/``"additive_schwarz"``, or ``"amg"``
           (requires pyamg). The compiled IC options require the optional ``ilupp`` package.
         * ``"sparseMINRESpre"`` — preconditioned MINRES; same preconditioner choices.
           In both preconditioned modes, training builds a preconditioner only once it is
-          likely to be reused (see ``args["sparse_preconditioner_lazy"]``): until the
+          likely to be reused (see ``options.preconditioner.lazy``): until the
           hyperparameters settle, and whenever building fails, a training evaluation is
           solved with unpreconditioned MINRES instead. A preconditioner containing NaN or
           inf -- an incomplete factorization can break down without raising -- counts as
           failed, and any CG solve that fails is redone with unpreconditioned MINRES. A
           failed build is not retried while K+V stays within
-          ``sparse_preconditioner_max_matrix_drift`` of the matrix it failed for.
+          ``options.preconditioner.max_matrix_drift`` of the matrix it failed for.
         * ``"sparseCGpre_<type>"`` / ``"sparseMINRESpre_<type>"`` — shortcut that sets
-          ``args["sparse_preconditioner_type"]`` to ``<type>`` (e.g. ``"sparseCGpre_amg"``).
+          ``options.preconditioner.type`` to ``<type>`` (e.g. ``"sparseCGpre_amg"``).
 
         **Preconditioner aliases (incomplete Cholesky):**
 
         The IC family has a compiled fast path and a pure-Python legacy path. The
-        names in this list are the canonical backends that ``sparse_preconditioner_type``
+        names in this list are the canonical backends that ``options.preconditioner.type``
         resolves to internally; the items after "aliases:" all map to the same backend.
 
         * ``"ichol"`` — thresholded incomplete Cholesky via the optional
           ``ilupp`` package (fast). **Aliases:** ``"ic"``, ``"incomplete_cholesky"``.
-          Tunable through ``sparse_preconditioner_ichol_fill_in`` and
-          ``sparse_preconditioner_ichol_threshold``.
+          Tunable through ``options.preconditioner.ichol_fill_in`` and
+          ``ichol_threshold``.
         * ``"ichol0"`` — zero-fill incomplete Cholesky via ``ilupp`` (cheap to build,
           weaker as a preconditioner). No aliases.
         * ``"native_incomplete_cholesky"`` — pure-Python IC(0); slower, intended as
@@ -342,8 +343,8 @@ class GP:
         The two ``ilupp`` backends (``"ichol"``/``"ichol0"``) raise a clear
         ``ImportError`` with install instructions if ``ilupp`` is missing
         (``pip install ilupp``). All three IC backends honor the shared
-        ``sparse_preconditioner_shift`` / ``_shift_growth`` / ``_shift_attempts``
-        diagonal-shift-retry knobs (see the ``args`` section below).
+        ``options.preconditioner.shift`` / ``shift_growth`` / ``shift_attempts``
+        diagonal-shift retries (see ``options`` below).
 
         **Custom solver (any GP):**
 
@@ -366,148 +367,12 @@ class GP:
         and return a numpy array of shape
         H x len(x1) x len(x2), where H is the number of hyperparameters.
         CAUTION: This array will be stored and is very large.
-    args: dict, optional
-        Advanced options. Recognized keys are:
-
-        Stochastic-Lanczos logdet (sparse modes):
-
-        - "random_logdet_lanczos_degree" : int; default = 20
-        - "random_logdet_error_rtol" : float; default = 0.01 — target error relative to
-          ``|log|K+V||``. Sampling stops once it is reached or at
-          "random_logdet_max_num_samples", whichever comes first. The log marginal
-          likelihood contains -1/2 log|K+V|, so 1% means a likelihood error of about
-          0.005 * ``|log|K+V||``.
-        - "random_logdet_error_atol" : float; default = None — target absolute error of
-          log|K+V|. If given alone it replaces the relative default; with both given, the
-          looser of the two applies.
-        - "random_logdet_verbose" : True/False; default = False
-        - "random_logdet_print_info" : True/False; default = False
-        - "random_logdet_lanczos_compute_device" : str; default = "cpu"/"gpu"
-        - "random_logdet_min_num_samples" : int; default = 10 — fewest Hutchinson
-          probes to draw
-        - "random_logdet_max_num_samples" : int; default = 5000 — most to draw.
-          The probe count is the fidelity dial of this estimator: its variance falls
-          as 1/t while its cost grows as t, so it trades accuracy against compute.
-          The variance actually achieved is reported by
-          :py:meth:`gpnova.gp_marginal_likelihood.GPmarginalLikelihood.log_likelihood_variance`.
-
-        Sparse iterative solver tolerances and iteration limits:
-
-        - "sparse_cg_tol" : float; default = 1e-5
-        - "sparse_minres_tol" : float; default = 1e-5
-        - "low_rank_rank" : int — the rank r for ``linalg_mode="low_rank"`` (set by
-          ``"low_rank_<r>"``)
-        - "low_rank_residual_tol" : float; default = 1e-8 — warn when the rank-r factor
-          leaves out more than this fraction of trace(K)
-        - "low_rank_tol" : float; default = 1e-12 — the factorization stops early, exact,
-          once the remaining diagonal is below this fraction of max(diag(K))
-        - "sparse_cg_maxiter" : int; default = 5000 for plain CG, 500 with a
-          preconditioner (a working one converges in tens of iterations); None for
-          scipy's default (10 N). A CG solve that does not converge within it, or produces
-          a non-finite iterate (a broken preconditioner), is redone with unpreconditioned
-          MINRES, with a warning.
-        - "sparse_minres_maxiter" : int; default = None (use scipy default)
-        - "sparse_krylov_maxiter" : int; default = None (applies to both if the
-          solver-specific key is not set)
-        - "sparse_block_krylov" : True/False; default = False — use a block CG
-          variant when there are multiple RHS columns
-        - "sparse_krylov_mode" : "single"/"block"; equivalent toggle
-        - "sparse_krylov_block_size" : int — RHS block size for block CG
-
-        Iterative-solver acceleration (``sparseCG``/``sparseMINRES`` and the
-        ``*pre`` variants):
-
-        - "sparse_krylov_warm_start" : True/False; default = False — feed the
-          previous training iteration's ``KVinvY`` as ``x0`` to the next solve.
-          Honored only for ``train(method='mcmc')``, whose steps are small enough for
-          the previous solution to be a good guess, and only while K+V has not drifted
-          (see ``sparse_preconditioner_max_matrix_drift``): a warm start from distant
-          hyperparameters is worse than a cold one, and on a truncated solve it leaves
-          an error that depends on which hyperparameters ran before it.
-        - "sparse_preconditioner_type" : str; default = "ilu". One of "ilu",
-          "ichol"/"ic"/"incomplete_cholesky", "ichol0", "native_ic"/"native_ichol",
-          "block_jacobi", "schwarz"/"additive_schwarz", "amg" (requires pyamg)
-        - "sparse_preconditioner_max_matrix_drift" : float; default = 0.1 — relative
-          change in K+V, measured by trace and Frobenius norm, beyond which the cached
-          preconditioner and any warm start are stale and rebuilt. This, rather than a
-          count of reuses, is what decides reuse: a fixed count cannot tell many tiny
-          MCMC steps from one jump across the domain.
-        - "sparse_preconditioner_refresh_interval" : int; default = None (no cap) —
-          optional hard cap on consecutive reuses, applied on top of the drift test
-          above. ``set_KV`` always force-refreshes.
-        - "sparse_preconditioner_lazy" : True/False; default = True — during training,
-          build a new preconditioner only when it is likely to be reused (see
-          "sparse_preconditioner_settle_steps"), and otherwise solve that evaluation with
-          plain MINRES. Rebuilt for every evaluation, even a good preconditioner is slower
-          than MINRES without one. False builds whenever the cached one is stale.
-        - "sparse_preconditioner_settle_steps" : int; default = 3 — consecutive training
-          evaluations, each within "sparse_preconditioner_max_matrix_drift" of the previous
-          one, required before a new preconditioner is built. Separate from the drift test
-          above, which compares K+V with the matrix the cached preconditioner was built for.
-        - "sparse_preconditioner_block_size" : int — block size for block_jacobi
-          and additive_schwarz partitions
-        - "sparse_preconditioner_schwarz_overlap" : int — overlap layers for
-          additive Schwarz
-        - "sparse_preconditioner_drop_tol" / "sparse_preconditioner_fill_factor"
-          — forwarded to scipy ``spilu`` for "ilu"
-        - "sparse_preconditioner_ichol_fill_in" / "sparse_preconditioner_ichol_threshold"
-          — forwarded to ``ilupp`` thresholded IC for "ichol"
-        - "sparse_preconditioner_amg_*" — forwarded to pyamg
-          (``max_levels``, ``max_coarse``, ``strength``, ``cycle``, etc.)
-        - "sparse_preconditioner_shift" / "sparse_preconditioner_shift_growth" /
-          "sparse_preconditioner_shift_attempts" — diagonal shift retry knobs
-          (defaults: 0.0 / 10.0 / 5). Applies to "ichol" and "ichol0" (compiled),
-          "native_ic"/"native_ichol" (legacy), "block_jacobi", and
-          "additive_schwarz" when a local factorization encounters a non-PD pivot
-
-        Practical sparse-solver guidance:
-
-        - Keep compact-support covariance matrices genuinely sparse before using global
-          factor-based preconditioners. If the kernel support is too broad, ILU/IC
-          failures are usually memory/fill failures, not proof that Krylov solvers are bad.
-        - Prefer ``sparseCGpre_*`` as the primary path for covariance systems, which are
-          symmetric positive definite in the usual case. ``MINRES`` can be useful as a
-          comparison, but it may need a stricter ``sparse_minres_tol`` to satisfy a raw
-          relative residual check.
-        - Sweep preconditioner parameters at the target scale. For ILU, ``drop_tol`` and
-          ``fill_factor`` control a memory/solve-time tradeoff; a slightly more expressive
-          factor can cost only marginally more to build but reduce solve time substantially.
-        - Preconditioner reuse across nearby K+V updates is automatic and needs no tuning:
-          the cached factor is kept until K+V has actually drifted past
-          ``sparse_preconditioner_max_matrix_drift``. Reach for
-          ``sparse_preconditioner_refresh_interval`` only to impose an extra hard cap.
-        - During training a preconditioner is built lazily: while the hyperparameters
-          still jump (an MCMC burn-in, or any method other than ``mcmc``, which cannot
-          reuse one), evaluations are solved with unpreconditioned MINRES and nothing is
-          built. Once ``sparse_preconditioner_settle_steps`` evaluations in a row stay
-          close, one is built and reused for as long as the drift test allows.
-          ``sparse_krylov_warm_start`` is a separate opt-in and is honored only for
-          ``train(method='mcmc')``, whose steps are small enough for the previous solution
-          to be a good starting guess; the other methods sample non-locally, where a warm
-          start is worse than a cold one.
-
-        Cholesky compute-device routing:
-
-        - "Chol_factor_compute_device" : str; default = "cpu"/"gpu"
-        - "update_Chol_factor_compute_device": str; default = "cpu"/"gpu"
-        - "Chol_solve_compute_device" : str; default = "cpu"/"gpu"
-        - "Chol_logdet_compute_device" : str; default = "cpu"/"gpu"
-
-        GPU backend:
-
-        - "GPU_engine" : "torch"/"cupy"; default = first available
-        - "GPU_device" : str; e.g. "cuda:1" or "mps"
-        - "GPU_device_index" : int — explicit CUDA device index
-
-        Kronecker mode (``multi_task_mode='kronecker'``):
-
-        - "kronecker_coregionalization_rank" : int; default = 1 — the rank of the default
-          coregionalization kernel
-        - "kronecker_coregionalization_max_outputs" : int; default = 500 — up to this many
-          outputs the default kernel is the coregionalization kernel, above it the flat Matern
-
-        All other keys will be stored and are available as part of the object instance and
-        in kernel, mean, and noise functions.
+    args : dict, optional
+        User data, handed unchanged to kernel, mean and noise functions that take a fourth
+        (kernel) or third (mean, noise) argument, and available as :py:attr:`GP.args`.
+        gpNova reads none of it: its own settings are ``options``. A key that used to be a
+        gpNova setting (e.g. ``"sparse_cg_tol"``) raises a ``ValueError`` naming its new
+        place in ``options``, so that it is never silently ignored.
     multi_task_mode : str, optional
         How the outputs of a multi-task GP, a ``y_data`` of shape (V, No) with No > 1, are
         modeled; a single-task GP ignores it. One of:
@@ -555,10 +420,10 @@ class GP:
           outputs, through ``rank`` latent processes shared by all outputs (W, No x rank) and
           one independent process per output (kappa). Its D + No * (rank + 1) hyperparameters
           are ``[length scales, W (row-major), kappa]``; their defaults and bounds come from the
-          data, and its likelihood gradient is exact. ``args["kronecker_coregionalization_rank"]``
+          data, and its likelihood gradient is exact. ``options.kronecker.coregionalization_rank``
           sets the rank (default 1). Measured with 500 inputs, a likelihood evaluation plus
           its gradient takes 0.1 s at No = 100 and 1.2 s at No = 1000.
-        * Above ``args["kronecker_coregionalization_max_outputs"]`` outputs (default 500),
+        * Above ``options.kronecker.coregionalization_max_outputs`` outputs (default 500),
           where B and the No * (rank + 1) hyperparameters cost more than they are worth, the
           default is instead a Matern kernel on the inputs times a Matern kernel on the flat
           output index 0 ... No-1, D + 2 hyperparameters, with a warning: it respects no
@@ -575,7 +440,54 @@ class GP:
         * ``linalg_mode`` is ignored, and ``gp2Scale`` cannot be combined with it.
         * Not supported: ``posterior_mean_grad``, ``posterior_covariance_grad``, the joint
           priors, and the entropy, mutual information and total correlation methods.
+    options : gpnova.options.GPOptions or dict, optional
+        gpNova's own settings, grouped by subsystem; the default, None, is all defaults.
+        A :py:class:`gpnova.options.GPOptions` or the same structure as a nested dict, e.g.
+        ``GPOptions(preconditioner=PreconditionerOptions(type="amg"))`` or
+        ``{"preconditioner": {"type": "amg"}}``. An unknown group or field raises, as does
+        an invalid value, when the GP is created. Each group documents its fields:
 
+        * ``logdet`` (:py:class:`gpnova.options.LogdetOptions`) -- the stochastic
+          log-determinant of the sparse modes: Lanczos degree, accuracy targets, probe counts.
+        * ``krylov`` (:py:class:`gpnova.options.KrylovOptions`) -- CG and MINRES: tolerances,
+          iteration caps, block CG, and ``warm_start`` (honored only for ``method='mcmc'``).
+        * ``preconditioner`` (:py:class:`gpnova.options.PreconditionerOptions`) -- the type
+          of ``sparseCGpre``/``sparseMINRESpre`` and its tuning; reuse across nearby K+V
+          (``max_matrix_drift``, ``refresh_interval``) and lazy building in training
+          (``lazy``, ``settle_steps``).
+        * ``low_rank`` (:py:class:`gpnova.options.LowRankOptions`) -- the rank and
+          tolerances of ``linalg_mode="low_rank_<r>"``.
+        * ``kronecker`` (:py:class:`gpnova.options.KroneckerOptions`) -- the rank and the
+          output threshold of the default coregionalization kernel.
+        * ``gpu`` (:py:class:`gpnova.options.GPUOptions`) -- the GPU engine and device, and
+          per-operation devices for the dense Cholesky path.
+
+        Practical sparse-solver guidance:
+
+        - Keep compact-support covariance matrices genuinely sparse before using global
+          factor-based preconditioners. If the kernel support is too broad, ILU/IC
+          failures are usually memory/fill failures, not proof that Krylov solvers are bad.
+        - Prefer ``sparseCGpre_*`` as the primary path for covariance systems, which are
+          symmetric positive definite in the usual case. ``MINRES`` can be useful as a
+          comparison, but it may need a stricter ``options.krylov.minres_tol`` to satisfy
+          a raw relative residual check.
+        - Sweep preconditioner parameters at the target scale. For ILU,
+          ``options.preconditioner.ilu_drop_tol`` and ``ilu_fill_factor`` control a
+          memory/solve-time tradeoff; a slightly more expressive factor can cost only
+          marginally more to build but reduce solve time substantially.
+        - Preconditioner reuse across nearby K+V updates is automatic and needs no tuning:
+          the cached factor is kept until K+V has actually drifted past
+          ``options.preconditioner.max_matrix_drift``. Reach for ``refresh_interval`` only
+          to impose an extra hard cap.
+        - During training a preconditioner is built lazily: while the hyperparameters
+          still jump (an MCMC burn-in, or any method other than ``mcmc``, which cannot
+          reuse one), evaluations are solved with unpreconditioned MINRES and nothing is
+          built. Once ``options.preconditioner.settle_steps`` evaluations in a row stay
+          close, one is built and reused for as long as the drift test allows.
+          ``options.krylov.warm_start`` is a separate opt-in and is honored only for
+          ``train(method='mcmc')``, whose steps are small enough for the previous solution
+          to be a good starting guess; the other methods sample non-locally, where a warm
+          start is worse than a cold one.
 
     Attributes
     ----------
@@ -589,6 +501,10 @@ class GP:
         The number of outputs, No; 1 for a single-task GP.
     multi_task_mode : str or None
         The multi-task mode in use; None for a single-task GP.
+    options : gpnova.options.GPOptions
+        gpNova's settings, frozen.
+    args : dict
+        The user data handed to the kernel, mean and noise functions.
     hyperparameters : np.ndarray
         Current hyperparameters in use.
     K : np.ndarray
@@ -644,7 +560,8 @@ class GP:
         linalg_mode=None,
         gradient_per_direction=False,
         args=None,
-        multi_task_mode="independent"
+        multi_task_mode="independent",
+        options=None,
     ):
 
         assert isinstance(noise_variances, np.ndarray) or noise_variances is None, "wrong format in noise_variances"
@@ -661,6 +578,8 @@ class GP:
         assert len(x_data) == len(y_data), "x_data and y_data do not have the same lengths."
 
         if args is None: args = {}
+        check_user_args(args)
+        options = GPOptions.coerce(options)
         # one output is a single-task GP, whatever the mode (GPdata resolves it the same way)
         if multi_task_mode == "kronecker" and np.ndim(y_data) == 2 and y_data.shape[1] > 1:
             if gp2Scale:
@@ -699,6 +618,7 @@ class GP:
         ########################################
         self.data = GPdata(x_data, y_data,
                            args=args,
+                           options=options,
                            noise_variances=noise_variances,
                            gradient_per_direction=gradient_per_direction,
                            gp2Scale=gp2Scale,
@@ -706,7 +626,7 @@ class GP:
                            dask_client=dask_client,
                            multi_task_mode=multi_task_mode)
         if self._kronecker and kernel_function is None and self._Euclidean:
-            kernel_function = self._default_coregionalization_kernel(args)
+            kernel_function = self._default_coregionalization_kernel(options)
             if kernel_function is not None and init_hyperparameters is None and \
                     prior_mean_function is None and noise_function is None:
                 init_hyperparameters = kernel_function.default_hyperparameters(x_data, y_data)
@@ -859,7 +779,13 @@ class GP:
 
     @args.setter
     def args(self, args):
+        check_user_args(args)
         self.data.args = args
+
+    @property
+    def options(self):
+        """gpNova's settings, a frozen :py:class:`gpnova.options.GPOptions` (see ``GP(options=...)``)."""
+        return self.data.options
 
     @property
     def K(self):
@@ -911,7 +837,7 @@ class GP:
     ###############################################################
     def set_args(self, new_args):
         """
-        Use this function to change the arguments for the GP.
+        Use this function to change the user data handed to the kernel, mean and noise functions.
 
         Note
         ----
@@ -926,7 +852,8 @@ class GP:
         Parameters
         ----------
         new_args : dict
-            The new advanced settings.
+            The new user data. gpNova's own settings are ``options``, not ``args``; a former
+            settings key raises a ``ValueError``.
         """
         self.args = new_args
 
@@ -1014,11 +941,11 @@ class GP:
         self.kv.update_state_data(rank_n_update)
         ##########################################
 
-    def _default_coregionalization_kernel(self, args):
+    def _default_coregionalization_kernel(self, options):
         """The Kronecker default kernel up to the output threshold; None above it (the flat Matern)."""
-        if self.output_num > args.get("kronecker_coregionalization_max_outputs", COREGIONALIZATION_MAX_OUTPUTS):
+        if self.output_num > options.kronecker.coregionalization_max_outputs:
             return None
-        return CoregionalizationKernel(self.output_num, rank=args.get("kronecker_coregionalization_rank", 1))
+        return CoregionalizationKernel(self.output_num, rank=options.kronecker.coregionalization_rank)
 
     def _get_default_hyperparameter_bounds(self):
         """
@@ -1437,7 +1364,7 @@ class GP:
         ll_incumbent = self.log_likelihood() if guarded else None
 
         if not asynchronous:
-          with sequential_linalg_state(self.args, method):
+          with sequential_linalg_state(self.data, method):
             hyperparameters = self.trainer.train(
                 objective_function=objective_function,
                 objective_function_gradient=objective_function_gradient,
@@ -1466,7 +1393,7 @@ class GP:
         else:
           # in force while the objective is serialized, since that freezes the
           # settings the worker will use
-          with sequential_linalg_state(self.args, method):
+          with sequential_linalg_state(self.data, method):
             opt_obj = self.trainer.train_async(
                 dask_client,
                 objective_function=objective_function,

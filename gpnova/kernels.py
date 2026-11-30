@@ -7,10 +7,11 @@ from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
 # One source of truth for which GPU backend is active: gp_lin_alg honors
-# args["GPU_engine"]/args["GPU_device"] and warns when a request cannot be met.
+# options.gpu.engine / options.gpu.device and warns when a request cannot be met.
 # Private aliases keep these out of `from .kernels import *`.
 from .gp_lin_alg import (get_gpu_engine as _get_gpu_engine,
                          _torch_gpu_device as _get_torch_gpu_device)
+from .options import KroneckerOptions as _KroneckerOptions
 
 
 def squared_exponential_kernel(distance, length):
@@ -536,7 +537,7 @@ def _get_distance_matrix_gpu(x1, x2, device, hps):  # pragma: no cover
     return torch.sqrt(d)
 
 
-def wendland_anisotropic_gp2Scale_gpu(x1, x2, hps, args=None):  # pragma: no cover
+def wendland_anisotropic_gp2Scale_gpu(x1, x2, hps, options=None):  # pragma: no cover
     """
     Function for the anisotropic Wendland kernel computed on the GPU.
     Picks the first usable GPU backend (torch CUDA or MPS, else cupy); falls back
@@ -551,18 +552,19 @@ def wendland_anisotropic_gp2Scale_gpu(x1, x2, hps, args=None):  # pragma: no cov
         Numpy array of shape (V x D).
     hps : np.ndarray
         Array of hyperparameters. For this kernel we need D + 1 hyperparameters.
-    args : dict, optional
-        The GP's ``args``; ``args["GPU_engine"]`` ("torch"/"pytorch" or "cupy") and
-        ``args["GPU_device"]`` select the backend. An unsatisfiable request warns.
+    options : gpnova.options.GPOptions or dict, optional
+        ``options.gpu.engine`` ("torch"/"pytorch" or "cupy") and ``options.gpu.device``
+        select the backend; an unsatisfiable request warns. A GP passes its own
+        ``options`` (see :py:class:`WithGPOptions`).
 
     Return
     ------
     Covariance matrix : np.ndarray
     """
-    engine = _get_gpu_engine(args)
+    engine = _get_gpu_engine(options)
     if engine == "torch":
         import torch
-        device = _get_torch_gpu_device(args)
+        device = _get_torch_gpu_device(options)
         x1_dev = torch.as_tensor(x1, device=device, dtype=torch.float32)
         x2_dev = torch.as_tensor(x2, device=device, dtype=torch.float32)
         hps_dev = torch.as_tensor(hps, device=device, dtype=torch.float32)
@@ -738,7 +740,7 @@ def wendland_anisotropic_gp2Scale_cpu_sparse(x1, x2, hps):
     return sparse.coo_matrix((values, (rows, cols)), shape=(len(x1), len(x2)))
 
 
-def _wendland_support_aware_gpu_triplets(x1, x2, hps, args=None):  # pragma: no cover
+def _wendland_support_aware_gpu_triplets(x1, x2, hps, options=None):  # pragma: no cover
     """
     Output-sensitive COO triplets for the anisotropic Wendland gp2Scale kernel
     with GPU-backed distance/polynomial evaluation when a usable GPU backend is
@@ -771,10 +773,10 @@ def _wendland_support_aware_gpu_triplets(x1, x2, hps, args=None):  # pragma: no 
         )
 
     diff = z2[cols] - z1[rows]
-    engine = _get_gpu_engine(args)
+    engine = _get_gpu_engine(options)
     if engine == "torch":
         import torch
-        device = _get_torch_gpu_device(args)
+        device = _get_torch_gpu_device(options)
         diff_dev = torch.as_tensor(diff, device=device, dtype=torch.float32)
         dist_sq_dev = torch.sum(diff_dev * diff_dev, dim=1)
         inside_mask = (dist_sq_dev <= 1.0).detach().cpu().numpy()
@@ -824,7 +826,7 @@ def _wendland_support_aware_gpu_triplets(x1, x2, hps, args=None):  # pragma: no 
     return values, rows, cols
 
 
-def wendland_anisotropic_gp2Scale_gpu_sparse(x1, x2, hps, args=None):  # pragma: no cover
+def wendland_anisotropic_gp2Scale_gpu_sparse(x1, x2, hps, options=None):  # pragma: no cover
     """
     GPU-backed support-aware anisotropic Wendland kernel for gp2Scale.
 
@@ -834,10 +836,30 @@ def wendland_anisotropic_gp2Scale_gpu_sparse(x1, x2, hps, args=None):  # pragma:
     sparse variant with a UserWarning otherwise.
     """
     _warn_gp2scale_sparse_kernel_sorting()
-    values, rows, cols = _wendland_support_aware_gpu_triplets(x1, x2, hps, args)
+    values, rows, cols = _wendland_support_aware_gpu_triplets(x1, x2, hps, options)
     if values.size == 0:
         return _empty_gp2scale_sparse_block(x1, x2)
     return sparse.coo_matrix((values, (rows, cols)), shape=(len(x1), len(x2)))
+
+
+#: gpNova's GPU kernels; their fourth argument is the GP's options, not the user's args
+GPU_KERNELS = (wendland_anisotropic_gp2Scale_gpu, wendland_anisotropic_gp2Scale_gpu_sparse)
+
+
+class WithGPOptions:
+    """A GPU kernel with the GP's options bound: ``k(x1, x2, hps)`` calls ``kernel(x1, x2, hps, options)``.
+
+    :py:class:`gpnova.GP` wraps the kernels in :py:data:`GPU_KERNELS` in it, so they see
+    ``options.gpu`` rather than the user's ``args``, which every other four-argument kernel
+    receives. A class rather than a closure, so that it pickles to dask workers.
+    """
+
+    def __init__(self, kernel, options):
+        self.kernel = kernel
+        self.options = options
+
+    def __call__(self, x1, x2, hps):
+        return self.kernel(x1, x2, hps, self.options)
 
 
 def wasserstein_1d(a, b):
@@ -959,8 +981,8 @@ def sle_kernel(x1, x2, hps, args):
 #: The largest number of outputs for which GP(multi_task_mode='kronecker') defaults to the
 #: coregionalization kernel; above it B (n_out x n_out) and its n_out * (rank + 1)
 #: hyperparameters cost more than they are worth. Override with
-#: args["kronecker_coregionalization_max_outputs"].
-COREGIONALIZATION_MAX_OUTPUTS = 500
+#: options.kronecker.coregionalization_max_outputs.
+COREGIONALIZATION_MAX_OUTPUTS = _KroneckerOptions().coregionalization_max_outputs
 
 
 class CoregionalizationKernel:

@@ -8,6 +8,7 @@ MULTI_TASK_MODES = ("independent", "cartesian", "kronecker")
 class GPdata:
     def __init__(self, x_data, y_data,
                  args=None,
+                 options=None,
                  noise_variances=None,
                  gradient_per_direction=False,
                  gp2Scale=False,
@@ -64,6 +65,8 @@ class GPdata:
         self.point_number = len(self.x_data)
         self._check_for_nan()
         self.args = args
+        # gpNova's settings, a frozen GPOptions; swapped, never mutated (see sequential_linalg_state)
+        self.options = options
         self.gradient_per_direction = gradient_per_direction
         self.gp2Scale = gp2Scale
         self.compute_device = compute_device
@@ -200,6 +203,7 @@ class GPdata:
             x_out=self.x_out,
             input_set_dim=self.input_set_dim,
             args=self.args,
+            options=self.options,
             gradient_per_direction=self.gradient_per_direction,
             gp2Scale=self.gp2Scale,
             compute_device=self.compute_device,

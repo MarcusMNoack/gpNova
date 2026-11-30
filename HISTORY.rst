@@ -57,6 +57,22 @@ the method, as does an invalid ``burn_in``, ``break_condition`` or ``prior`` (we
 the guess from the bounds, ``True`` for all, ``False`` or ``None`` for none (``None`` used to mean the
 guess), or a boolean mask.
 
+gpNova's settings moved from ``args`` to typed options: ``GP(..., options=...)`` takes a
+:py:class:`gpnova.GPOptions` -- groups :py:class:`gpnova.LogdetOptions`, :py:class:`gpnova.KrylovOptions`,
+:py:class:`gpnova.PreconditionerOptions`, :py:class:`gpnova.LowRankOptions`, :py:class:`gpnova.KroneckerOptions`
+and :py:class:`gpnova.GPUOptions` -- or the same structure as a nested dict, e.g.
+``options={"preconditioner": {"type": "amg"}}`` for the former ``args={"sparse_preconditioner_type": "amg"}``.
+An unknown group or field, and an invalid value, raise when the GP is created; a misspelled ``args`` key used to
+be ignored without a word. ``args`` is now only user data for the kernel, mean and noise functions: a former
+settings key in it raises a ``ValueError`` naming its new place. Renamed on the way: the preconditioner's
+``drop_tol``, ``fill_factor``, ``drop_rule``, ``permc_spec`` and ``diag_pivot_thresh`` are ``ilu_*``,
+``sparse_krylov_mode`` is the boolean ``krylov.block``, and the ``Chol_*_compute_device`` keys are
+``gpu.chol_*_device``. Removed: ``cg_minres_tol`` and CG reading ``sparse_minres_tol`` (use ``krylov.cg_tol``),
+``sparse_krylov_maxiter`` (use ``cg_maxiter`` and ``minres_maxiter``), the ``sparse_preconditioner_ic_shift*``
+aliases (use ``preconditioner.shift*``), and the never-read ``random_logdet_lanczos_compute_device`` and
+``update_Chol_factor_compute_device``. The ``gp_lin_alg`` functions take ``options=`` instead of ``args=``, and
+the GPU Wendland kernels take ``options`` as their fourth argument.
+
 ``method='adam'`` does not enforce ``hyperparameter_bounds``, by design. Trained hyperparameters outside the
 bounds -- from ``adam``, a callable method, or a ``local_optimizer`` that ignores bounds -- are now named in a
 ``UserWarning``, from :py:meth:`gpnova.GP.train` and, for asynchronous training, from

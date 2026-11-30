@@ -56,14 +56,18 @@ class GPprior:
         if self.kronecker and not callable(kernel):
             # GP passes the coregionalization kernel up to the output threshold, so this is above it
             warnings.warn(f"GP(multi_task_mode='kronecker') without a kernel_function and with {self.y_data.shape[1]} "
-                          f"outputs, more than args['kronecker_coregionalization_max_outputs'] "
-                          f"({self.args.get('kronecker_coregionalization_max_outputs', COREGIONALIZATION_MAX_OUTPUTS)}), "
+                          f"outputs, more than options.kronecker.coregionalization_max_outputs "
+                          f"({self.options.kronecker.coregionalization_max_outputs}), "
                           "for which the coregionalization default would need an n_out x n_out factor and "
                           "n_out * (rank + 1) hyperparameters. The default kernel is instead a Matern kernel "
                           "on the inputs times a Matern kernel on the flattened output index 0 ... n_out-1. "
                           "It treats the outputs as a 1-d sequence and respects no other output geometry "
                           "(e.g. image rows x columns); for that, pass a kernel_function returning "
                           "[K_x, F_1, ..., F_m].", stacklevel=2)
+
+        # gpNova's GPU kernels read the GP's options (the GPU engine and device), not args
+        if any(kernel is gpu_kernel for gpu_kernel in GPU_KERNELS):
+            kernel = WithGPOptions(kernel, self.options)
 
         # kernel
         self.k_n_params = 3
@@ -116,6 +120,10 @@ class GPprior:
     @property
     def args(self):
         return self.data.args
+
+    @property
+    def options(self):
+        return self.data.options
 
     @property
     def hyperparameters(self):

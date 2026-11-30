@@ -13,9 +13,13 @@ from loguru import logger
 import sys
 from .gp import GP
 from .gp_mcmc import gpMCMC, ProposalDistribution
+from .options import (GPOptions, LogdetOptions, KrylovOptions, PreconditionerOptions,
+                      LowRankOptions, KroneckerOptions, GPUOptions)
 from . import ggmp
 
 
-__all__ = ['GP', 'gpMCMC', 'ProposalDistribution', 'ggmp']
+__all__ = ['GP', 'gpMCMC', 'ProposalDistribution', 'ggmp',
+           'GPOptions', 'LogdetOptions', 'KrylovOptions', 'PreconditionerOptions',
+           'LowRankOptions', 'KroneckerOptions', 'GPUOptions']
 
 logger.disable('gpnova')
