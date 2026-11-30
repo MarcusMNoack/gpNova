@@ -35,24 +35,31 @@ Mixing is rejected, not resolved: a kernel that returns a dense array for some c
 
 ### 4.1 Protocol
 
-A compactly supported kernel keeps the usual signature, `k(x1, x2, hps[, args])`, and adds one method:
+A compactly supported kernel always returns a matrix, k(x1, x2) of shape (len(x1), len(x2)); on the fixed-pattern path it is told which entries to compute (decided 2026-11-30):
 
 ```python
 class CompactKernel:
     def support(self, x1, x2, hps):
         """(rows, cols): every pair that can be nonzero at hps. No kernel values."""
-    def __call__(self, x1, x2, hps):
-        """On the fixed-pattern path: x1[i] and x2[i] form one pair, and the result is the
-        1-d array k(x1[i], x2[i]). Elsewhere: the usual (len(x1), len(x2)) matrix."""
+    def __call__(self, x1, x2, hps, pattern=None):
+        """pattern=None: the full matrix, as today (dense or sparse).
+        pattern: a CSR structure (indptr, indices, shape) for x1's rows and x2's columns.
+        Return csr_matrix((values, pattern.indices, pattern.indptr), pattern.shape):
+        the same structure, with the values in the order of pattern.indices."""
 ```
 
-The kernel never sees the pattern (decided 2026-11-30): gpNova gathers the two points of every stored pair, `x[rows]` and `x[cols]`, and passes them as `x1` and `x2`. How the kernel tells a pairwise call from a matrix call is open (§7).
+In COO terms the pattern is a list of index pairs, `rows = np.repeat(np.arange(n1), np.diff(indptr))` and `cols = indices`. The kernel computes those entries and returns them as a sparse matrix; returning them in CSR with the structure it was given is what lets gpNova use the result without converting it:
+
+- gpNova checks that the returned structure is the one it passed (the same `indptr` and `indices`) and takes `.data` straight into the stored pattern.
+- The kernel must keep explicit zeros: no `eliminate_zeros()`, and no `.nonzero()` to recover the pairs, since both drop them. A helper, `pattern_pairs(pattern) -> (rows, cols)`, gives the pairs safely.
+- `pattern` is detected by name in the kernel's signature, not by counting parameters, so today's three- and four-argument (`args`) kernels are unaffected.
+- On a GPU, the kernel transfers only the rows of `x1` and `x2` that the pattern touches, plus the index arrays (4 bytes per entry), computes there, and returns the values (8 bytes per entry). Gathering the two points of every pair instead would move 2·D·8 bytes per entry.
 
 Per training run:
 
 1. The user gives the worst-case hyperparameters `h_max` as `options.sparsity.support_hyperparameters`; without them, the fixed pattern raises an error saying so.
 2. It calls `support(x, x, h_max)` once and stores the pattern as CSR (`indptr`, `indices`), with an empty `data` array of the same length.
-3. Every evaluation calls the kernel on the gathered pairs and writes the result into `data`. Nothing is converted, sorted or reassembled.
+3. Every evaluation calls the kernel with `pattern=` and writes the returned `.data` into the stored pattern. Nothing is converted, sorted or reassembled.
 
 A kernel that is a plain function keeps today's path, so nothing existing breaks.
 
@@ -87,7 +94,7 @@ Nothing about the pattern requires evaluating the kernel on the full matrix: `su
 
 ### 4.4 Distribution
 
-A dask worker gets a range of rows: the slice `indices[indptr[a]:indptr[b]]` and the matching `x` rows. It returns that slice of `data`. The host concatenates the slices in order. There is no assembly, no COO and no mirroring step, so the block-wise/row-wise distinction of `gp2Scale_covariance` disappears on this path. Without Dask (§3.3.2), the same loop runs locally.
+A dask worker gets a range of rows: the slice `indices[indptr[a]:indptr[b]]` and the matching `x` rows. It calls the kernel with that slice as `pattern` and returns the `.data` slice. The host concatenates the slices in order. Since the pattern is fixed, each worker keeps its slice across evaluations; per evaluation only the hyperparameters go out and only values come back. There is no assembly, no COO and no mirroring step, so the block-wise/row-wise distinction of `gp2Scale_covariance` disappears on this path. Without Dask (§3.3.2), the same loop runs locally.
 
 ### 4.5 Safety: leaving the worst case
 
@@ -141,12 +148,11 @@ An operator-like interface does fit the other half of §3.2.1: kernels that are 
 
 ## 7. Open questions
 
-1. **Pairwise call or matrix call?** With one signature, a kernel called with `len(x1) == len(x2)` cannot know whether a matrix or pairwise values are wanted. Options: a keyword (`pairwise=True`), a separate method, or a kernel class that only ever works pairwise and leaves matrices to gpNova.
-2. **Kernel values on the GPU** (decided in outline 2026-11-30): only the input points that are needed go to the GPU, the values are computed there and come back to the host, where they are written into the pattern for the linear algebra. Two things to settle in the implementation:
-   - *Where the gather happens.* Gathered on the host, the pairs are two arrays of nnz × D numbers, 2·D times the size of the values that come back (12 GB each at nnz = 5·10⁸, D = 3), so the inputs, not the results, dominate the traffic, and they must go in chunks. Gathered on the GPU from x (N × D, small) and the pattern indices kept there across evaluations, only the values cross the bus. gpNova can do this without the kernel knowing.
-   - *The round trip.* imate copies K to its GPUs again for the log-determinant, so K crosses the bus twice per evaluation. With gpNova's own SLQ on the GPU (roadmap §6.1) it would stay there. To measure on Perlmutter against the CPU path.
+None at present.
 
-Settled: who supplies the worst case, and what happens for kernels whose support is not largest at a single corner (§4.1, the contract); storing the upper triangle only (decision 5).
+Tabled (2026-11-30): **the round trip through the host.** The kernel's values come back from the GPU to the host, and imate copies K to its GPUs again for the log-determinant. This is fine in practice: imate's GPUs are not the ones that assemble K, so the matrix has to move between them anyway. gpNova's own SLQ (roadmap §6.1) would change this only if assembly and log-determinant shared GPUs.
+
+Settled: who supplies the worst case, and what happens for kernels whose support is not largest at a single corner (§4.1, the contract); storing the upper triangle only (decision 5); how the kernel is told which entries to compute (`pattern=`, §4.1), which also settles what goes to the GPU.
 
 ## 8. Order of work
 
