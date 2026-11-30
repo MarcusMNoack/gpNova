@@ -1,6 +1,6 @@
 # Test-Point Bumps for Posterior Covariances in the SLE Kernel
 
-*Design note and implementation guide. Status: validated in 1D (November 1, 2026); not yet implemented in gpCAM.*
+*Design note and implementation guide. Status: validated in 1D (November 1, 2026); not yet implemented in gpNova (roadmap §3.3.4).*
 
 ---
 
@@ -250,10 +250,10 @@ The validated experiment scripts are `normalized_query.py` and `nq_baseline.py`,
 - $D_{ZZ}$ is dense in general because $\kappa$ has global support. For large $m$, compute $\Sigma$ only on requested blocks (e.g., a batch of candidate points), or draw joint samples through a low-rank plus sparse representation of $K_{ZZ}$ mirroring the training decomposition $K = S + F$.
 - The cost beyond native SLE is the sparse product $V V^\top$ on the set $U$ of unsupported test points, plus one extra term in the squared distances. The training solve is unchanged.
 
-### 7.4 Integration into gpCAM / gpNova
+### 7.4 Integration into gpNova
 
-- Store $q_{\mathrm{ref}}$ (and the chosen rule: `"min"` or a quantile) with the trained SLE kernel object.
-- Expose the correction through the existing posterior-covariance call, e.g. `posterior_covariance(x_pred, test_point_bumps=True)`. Posterior mean and marginal variance calls need only $A(z)$.
+- Store $q_{\mathrm{ref}}$ (and the chosen rule: `"min"` or a quantile) with the SLE setup class (roadmap §3.3.4), which owns the SLE structure on top of `GP`.
+- Expose the correction there, e.g. `posterior_covariance(x_pred, test_point_bumps=True)` on the setup class, not as a flag of `GP.posterior_covariance`: $K_{ZZ}$ depends on the whole query set, which a kernel evaluated on $(Z, Z)$ cannot know beyond its arguments, and the correction is SLE-specific. The setup class builds $K_{ZX}$ and $K_{ZZ}$ itself and reuses the GP's training factorization. Posterior mean and marginal variance calls need only $A(z)$.
 - Keep $q_{\mathrm{ref}}$ fixed after training; recompute it only when the training data or bump parameters change.
 
 ### 7.5 Unit tests

@@ -1132,6 +1132,10 @@ class GP:
             hyperparameters do not agree. Unlike the other methods it treats ``max_iter`` as a
             budget in *likelihood evaluations*, and it sets :py:attr:`gpnova.GP.bo_info`.
             Configure it through ``bo_args``.
+            ``adam`` is unconstrained: it starts inside ``hyperparameter_bounds`` but does not
+            enforce them. Trained hyperparameters outside the bounds, from ``adam``, a
+            callable, or a ``local_optimizer`` that ignores bounds, are kept and a
+            ``UserWarning`` names them, here and in :py:meth:`update_hyperparameters`.
         pop_size : int, optional
             A number of individuals used for any optimizer with a global component. Default = 20.
         n_restarts : int, optional
@@ -1453,6 +1457,7 @@ class GP:
                 constraints=constraints,
                 dask_client=dask_client,
                 info=info)
+            self._warn_if_out_of_bounds(hyperparameters, hyperparameter_bounds, method)
             self.set_hyperparameters(hyperparameters)
             if guarded:
                 hyperparameters = self._reject_if_not_improved(
@@ -1482,6 +1487,35 @@ class GP:
                 info=info,
             )
             return opt_obj
+
+    ##################################################################################
+    @staticmethod
+    def _warn_if_out_of_bounds(hyperparameters, hyperparameter_bounds, method):
+        """Warn when trained hyperparameters lie outside ``hyperparameter_bounds``.
+
+        ``adam`` is unconstrained by design, and a callable method or a ``local_optimizer``
+        that ignores bounds (``"BFGS"``, ``"CG"``) can leave the box too. The result is
+        kept -- the bounds are a search region, not a constraint of the model -- but the
+        user should know, since the bounds usually encode where the model makes sense.
+        """
+        if hyperparameter_bounds is None:
+            return
+        hps = np.asarray(hyperparameters, dtype=float)
+        bounds = np.asarray(hyperparameter_bounds, dtype=float)
+        outside = np.flatnonzero((hps < bounds[:, 0]) | (hps > bounds[:, 1]))
+        if outside.size == 0:
+            return
+        details = ", ".join(f"[{i}] = {hps[i]:.6g} not in [{bounds[i, 0]:.6g}, {bounds[i, 1]:.6g}]"
+                            for i in outside)
+        name = "a callable" if callable(method) else f"`{method}`"
+        warnings.warn(
+            f"Training with method={name} returned hyperparameters outside the "
+            f"hyperparameter_bounds: {details}. They are used as returned. "
+            + ("`adam` does not enforce bounds; " if method == "adam" else "")
+            + "check that these values are sensible for your kernel, mean and noise "
+            "functions, or use a method that respects bounds ('local' with L-BFGS-B, "
+            "'global', 'hgdl', 'mcmc', 'bo').",
+            UserWarning, stacklevel=3)
 
     ##################################################################################
     def _reject_if_not_improved(self, method, hyperparameters, incumbent, ll_incumbent):
@@ -1617,6 +1651,8 @@ class GP:
         """
 
         hps = self.trainer.update_hyperparameters(opt_obj)
+        self._warn_if_out_of_bounds(hps, getattr(opt_obj, "hyperparameter_bounds", None),
+                                    getattr(opt_obj, "method", "asynchronous training"))
         self.set_hyperparameters(hps)
         return hps
 

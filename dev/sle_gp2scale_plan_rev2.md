@@ -1,6 +1,6 @@
 # Exact Sparse-Plus-Low-Rank Linear Algebra for SLE Kernels in gp2Scale
 
-*Revised draft, October 29, 2026. Supersedes the draft of October 27, 2026.*
+*Revised draft, October 29, 2026. Supersedes the draft of October 27, 2026. Retargeted from gpCAM to gpNova on November 30, 2026: Section 5.9, WP1 and WP4 now describe integration into gpNova, where the work is tracked as roadmap §3.3 (`dev/gpnova_roadmap.md`).*
 
 ## 0. Changes from the October 27 Draft
 
@@ -353,13 +353,21 @@ Sequence per evaluation:
 3. **Mean.** $\mathbf{s}_*^\top\boldsymbol{\alpha} + \mathbf{h}_*^\top\hat{\mathbf{w}}$, at cost $O(\operatorname{nnz}(\mathbf{s}_*) + Q)$ per point after training.
 4. **Variance.** $\kappa(0) - [\mathbf{s}_*^\top A^{-1}\mathbf{s}_* + \mathbf{u}_*^\top\mathbf{u}_* - \mathbf{h}_*^\top M^{-1}\mathbf{h}_*]$, with one solve per test point. Batch test points as block right-hand sides that reuse the training factorization.
 
-### 5.9 Step 8: Integration with gp2Scale and gpCAM
+### 5.9 Step 8: Integration into gpNova
 
-- **Inputs as indices.** As in the NeurIPS experiments, pass integer indices as GP inputs. The kernel callable looks up embedding rows, $q$, and distances by index.
-- **Block kernel.** gp2Scale distributes covariance blocks over workers. The block callable returns $S$ restricted to the block pair, computed from the worker's triplets, embedding values, and $q$. The far-field factor never passes through the block kernel.
-- **Block scheduling.** Block pair $(I,J)$ is nonzero exactly when some landmark has members in both blocks. Form the boolean block–landmark incidence matrix $B$ (blocks by landmarks) and the boolean product $BB^\top$. Schedule only its nonzero block pairs. This is the block-level analogue of Corollary 3.
-- **Woodbury wrapper.** In gpCAM, wrap the gp2Scale linear-algebra path: the wrapper calls the three hooks of Section 5.7 and adds the $Q$-dimensional terms. $U$ is formed on the driver at cost $O(nQ)$ and enters the solver as a block right-hand side.
-- **Hyperparameter vector.** $(\sigma^2, \ell, a, r, \beta, \sigma_n^2)$, extended by the parameters of $a(\cdot)$, $r(\cdot)$, and $\beta(\cdot)$ in the non-stationary case. The bound for $r$ is $r_{\max}$, and the far-field fit depends on the bounds of $a$ and $\ell$.
+The work is tracked as roadmap §3.3, items 1–4. The SLE-specific parts live in a setup class on top of `GP` (item 4); the sparse-plus-low-rank linear algebra is general and lives in gpNova's components (item 3).
+
+- **Inputs.** gpNova accepts non-Euclidean inputs, a list of arbitrary objects with a user kernel, so the SLE inputs can be the objects themselves. Alternatively, as in the NeurIPS experiments, pass integer indices into a precomputed distance matrix. The kernel then looks up embedding rows, $q$, and distances by index.
+- **Structure phase in the setup class.** Neighbor search at $r_{\max}$, the pattern $\mathcal{P}$, the triplets, the far-field fit, and $q_{\mathrm{ref}}$ for the test-point correction (`dev/sle_test_point_bumps.md`). `GP.__init__` computes $K$ from the initial hyperparameters before `train` receives any bounds. The setup class therefore takes the bounds of $a$, $\ell$, and $r$ at construction, and the bound for $r$ passed to `train` must equal $r_{\max}$.
+- **Sparse part on a fixed pattern (roadmap §3.3.1).** $S$ is evaluated only on $\mathcal{P}$. Under gp2Scale, `distributed_covariance` (`gp2Scale_covariance.py`) distributes the work. Block pair $(I,J)$ is nonzero exactly when some landmark has members in both blocks. Form the boolean block–landmark incidence matrix $B$ (blocks by landmarks) and the boolean product $BB^\top$, and schedule only its nonzero block pairs. This is the block-level analogue of Corollary 3. Without Dask (roadmap §3.3.2), the triplet assembly of Section 5.4 runs on one node.
+- **Sparse-plus-low-rank mode in `GPkv` (roadmap §3.3.3).** The kernel returns the pair $(S, U)$. A new `GPkv` mode, set by the kernel rather than by `linalg_mode` (like the `kronecker` mode), factors $A = S + V$ and adds the $Q$-dimensional Woodbury and determinant-lemma terms. `gp_lin_alg.LowRankPlusDiagonal` implements the same algebra with a diagonal $A$ and is the template. The three hooks of Section 5.7 map onto gpNova as follows:
+  - `solve`: the sparse solvers in `gp_lin_alg`, as block CG/MINRES on $Q+1$ right-hand sides or a sparse direct factorization;
+  - `logdet`: imate's stochastic Lanczos quadrature, as in gp2Scale, or the diagonal of a sparse Cholesky factor;
+  - `trace_inv`: new; selected inversion on the direct path, Hutchinson on the iterative path.
+
+  `GPMarginalLikelihood` and `GPposterior` hold no state and reach the factorization through `GPkv`, so the likelihood (Section 3.4), gradients (Section 3.5), and posterior (Section 5.8) attach there. $U$ is formed on the client at cost $O(nQ)$ and never passes through the distributed kernel.
+- **Noise.** gpNova's noise is a vector, one variance per point, so $A = S + \operatorname{diag}(V)$. The scalar $\sigma_n^2$ of this note is the homoscedastic case. The noise-variance gradient of Section 3.5 carries over entrywise, with $\operatorname{diag}(\partial V)$ in place of $I$.
+- **Hyperparameter vector.** $(\sigma^2, \ell, a, r, \beta)$, plus the noise parameters when a noise function is used, extended by the parameters of $a(\cdot)$, $r(\cdot)$, and $\beta(\cdot)$ in the non-stationary case. The bound for $r$ is $r_{\max}$, and the far-field fit depends on the bounds of $a$ and $\ell$.
 
 ### 5.10 Step 9: Validation protocol
 
@@ -377,9 +385,9 @@ Appendix B contains the script that produced Section 4.2 and covers tests 3–6.
 
 ## 6. Work Packages
 
-### WP1. Interface audit of gp2Scale
+### WP1. Interface audit of gpNova's sparse path
 
-Confirm that the gp2Scale code path exposes the three hooks of Section 5.7 (block solve, log-determinant, trace of $A^{-1}$ against a sparse matrix) and accepts user-supplied sparse kernel blocks with a prescribed block schedule. Add thin hooks where it does not. For iterative paths, determine whether a block solver handles $Q+1$ right-hand sides at the cost of roughly one solve.
+Confirm that gpNova's sparse path (`GPkv`, `gp_lin_alg`, `gp2Scale_covariance.distributed_covariance`) exposes the three hooks of Section 5.7 (block solve, log-determinant, trace of $A^{-1}$ against a sparse matrix) and accepts user-supplied sparse kernel blocks with a prescribed block schedule. Add thin hooks where it does not. For iterative paths, determine whether a block solver handles $Q+1$ right-hand sides at the cost of roughly one solve.
 
 **Deliverable:** a short interface note.
 
@@ -406,9 +414,9 @@ Tasks:
 
 **Acceptance:** $\varepsilon_{\mathrm{fit}}$ meets the criterion for $n$ up to $10^6$. Compressed and uncompressed likelihoods agree to $10^{-8}$ relative error.
 
-### WP4. Woodbury wrapper in gpCAM
+### WP4. Sparse-plus-low-rank mode in gpNova
 
-Implement Sections 3.4 and 3.5 around the gp2Scale solver, following the reference functions `fit` and `predict`.
+Implement Sections 3.4 and 3.5 as a `GPkv` mode around gpNova's sparse solvers (Section 5.9), following the reference functions `fit` and `predict`.
 
 **Acceptance:** log marginal likelihood, posterior mean, posterior variance, and gradients match dense computations to $10^{-8}$ relative error up to $n \approx 10^4$. The reference implementation reached $10^{-9}$–$10^{-14}$ at $n = 450$ (Section 4.2).
 
@@ -457,7 +465,7 @@ Planned contents:
 
 ## Appendix A: Reference Implementation (`sle_split_ref.py`)
 
-Validated against dense computations in Section 4.2. `SparseSolver` is the hook to replace with the gp2Scale solver. Its `trace_inv` uses dense solves and is meant for tests only.
+Validated against dense computations in Section 4.2. `SparseSolver` is the hook to replace with gpNova's sparse solvers (`GPkv`). Its `trace_inv` uses dense solves and is meant for tests only.
 
 ```python
 """Reference implementation: exact sparse-plus-low-rank SLE GP.
@@ -647,7 +655,7 @@ def assemble(st, hp, nu, omega, tau, grad=False):
 
 
 # ---------------------------------------------------------------------------
-# 6. Sparse solver hook (replace with the gp2Scale solver)
+# 6. Sparse solver hook (replace with gpNova's sparse solvers)
 # ---------------------------------------------------------------------------
 class SparseSolver:
     def __init__(self, A):

@@ -290,10 +290,17 @@ class AsyncOptimizer:
     ----------
     actor : Dask Actor
         Actor instance returned by ``dask_client.submit(..., actor=True).result()``.
+    hyperparameter_bounds : np.ndarray, optional
+        The bounds of the run, so :py:meth:`gpnova.GP.update_hyperparameters` can warn when
+        a polled result lies outside them (``adam`` does not enforce bounds).
+    method : str, optional
+        The training method, named in that warning.
     """
 
-    def __init__(self, actor):
+    def __init__(self, actor, hyperparameter_bounds=None, method=None):
         self._actor = actor
+        self.hyperparameter_bounds = hyperparameter_bounds
+        self.method = method
 
     def get_latest(self):
         """

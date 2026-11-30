@@ -353,7 +353,7 @@ Each new instance of the construction should pass the following checks.
 
 ## 9. Implementation notes
 
-- **Kernel signature.** gpCAM expects `kernel(x1, x2, hps)` and a float64 NumPy array of shape `(len(x1), len(x2))`. Fixed settings (bump order, frames, basis centers) can be defined inside the kernel.
+- **Kernel signature.** gpNova expects `kernel(x1, x2, hps)` and a float64 NumPy array of shape `(len(x1), len(x2))`. Fixed settings (bump order, frames, basis centers) can be defined inside the kernel.
 - **Hyperparameter fields.** A practical parameterization writes each field as a nonnegative combination of fixed basis functions, $f(x) = \sum_k h_k\, \psi_k(x)$, with weights $h_k$ as hyperparameters. Positive lower bounds on the half-width weights guarantee $\ell(x) > 0$. A small floor on $\ell$ prevents division by zero where the basis functions underflow.
 - **Sparse evaluation.** Determine the candidate pairs first (exact box test for axis-aligned bumps, bounding-ball test for rotated ones) and evaluate the closed form only for those pairs.
 - **Sparsity bound (1D, uniform inputs on $[0,1]$).** With $N$ points and all half-widths at most $\ell_{\max}$, the number of nonzeros per row is approximately $1 + 4N\bar\ell$, where $\bar\ell$ is the typical half-width, and at most about $1 + 4N\ell_{\max}$. In $p$ dimensions with box supports the bound scales like $N\,(4\ell_{\max})^p$.

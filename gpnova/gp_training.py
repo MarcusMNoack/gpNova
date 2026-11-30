@@ -271,6 +271,10 @@ class GPtraining:
                 info=info,
                 dask_client=dask_client,
             )
+        if isinstance(opt_obj, AsyncOptimizer):
+            # read by GP.update_hyperparameters to warn about results outside the bounds
+            opt_obj.hyperparameter_bounds = hyperparameter_bounds
+            opt_obj.method = method
         return opt_obj
 
     ##################################################################################

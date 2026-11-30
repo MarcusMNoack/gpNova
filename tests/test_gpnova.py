@@ -1334,10 +1334,79 @@ def test_train_async_adam(client):
     bounds = np.array([[0.01, 10.]] * 6)
     opt_obj = my_gp.train(hyperparameter_bounds=bounds, max_iter=50,
                           dask_client=client, method="adam", asynchronous=True)
+    assert opt_obj.method == "adam" and opt_obj.hyperparameter_bounds is bounds
     time.sleep(3)
     my_gp.update_hyperparameters(opt_obj)
     my_gp.stop_training(opt_obj)
     assert my_gp.hyperparameters.shape == (6,)
+
+
+def _out_of_bounds_warnings(caught):
+    return [w for w in caught if "outside the hyperparameter_bounds" in str(w.message)]
+
+
+def test_adam_leaving_the_bounds_warns():
+    """Adam is unconstrained; a result outside the bounds is kept, with a warning."""
+    import warnings
+    hps0 = np.array([1., 1., 1., 1., 1., 1.])
+    my_gp = GP(x_data, y_data, init_hyperparameters=hps0, noise_variances=np.zeros(y_data.shape) + 0.01)
+    bounds = np.column_stack([hps0 - 1e-4, hps0 + 1e-4])   # adam's first step (lr 0.01) leaves this box
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        my_gp.train(hyperparameter_bounds=bounds, method="adam", max_iter=5,
+                    accept_only_if_improved=False)
+    hits = _out_of_bounds_warnings(caught)
+    assert len(hits) == 1 and "`adam` does not enforce bounds" in str(hits[0].message)
+    assert np.any(my_gp.hyperparameters < bounds[:, 0]) or np.any(my_gp.hyperparameters > bounds[:, 1])
+
+
+def test_callable_method_out_of_bounds_warns_and_in_bounds_does_not():
+    import warnings
+    hps0 = np.array([1., 1., 1., 1., 1., 1.])
+    my_gp = GP(x_data, y_data, init_hyperparameters=hps0, noise_variances=np.zeros(y_data.shape) + 0.01)
+    bounds = np.array([[0.5, 2.]] * 6)
+    outside = hps0.copy()
+    outside[2] = 3.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        my_gp.train(hyperparameter_bounds=bounds, method=lambda gp: outside.copy(),
+                    accept_only_if_improved=False)
+    hits = _out_of_bounds_warnings(caught)
+    assert len(hits) == 1
+    assert "a callable" in str(hits[0].message) and "[2] = 3 not in [0.5, 2]" in str(hits[0].message)
+    assert "does not enforce" not in str(hits[0].message)
+    assert np.allclose(my_gp.hyperparameters, outside)   # kept, not clipped
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        my_gp.train(hyperparameter_bounds=bounds, method=lambda gp: hps0.copy())
+    assert not _out_of_bounds_warnings(caught)
+
+
+def test_update_hyperparameters_warns_when_polled_result_is_out_of_bounds():
+    """The async path: the proxy carries the bounds, the GP checks every applied update."""
+    import warnings
+    hps0 = np.array([1., 1., 1., 1., 1., 1.])
+    my_gp = GP(x_data, y_data, init_hyperparameters=hps0, noise_variances=np.zeros(y_data.shape) + 0.01)
+
+    class _Proxy:
+        def __init__(self, x, bounds, method):
+            self._x, self.hyperparameter_bounds, self.method = x, bounds, method
+
+        def get_latest(self):
+            return {"x": self._x}
+
+    bounds = np.array([[0.5, 2.]] * 6)
+    outside = hps0.copy()
+    outside[0] = 0.1
+    for proxy, expected in ((_Proxy(outside, bounds, "adam"), 1),
+                            (_Proxy(hps0, bounds, "adam"), 0),
+                            (_Proxy(outside, None, None), 0)):   # e.g. HGDL: no bounds attached
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            hps = my_gp.update_hyperparameters(proxy)
+        assert len(_out_of_bounds_warnings(caught)) == expected
+        assert np.allclose(hps, proxy._x) and np.allclose(my_gp.hyperparameters, proxy._x)
 
 
 # =========================================================================

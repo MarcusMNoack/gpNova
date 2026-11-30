@@ -57,6 +57,11 @@ the method, as does an invalid ``burn_in``, ``break_condition`` or ``prior`` (we
 the guess from the bounds, ``True`` for all, ``False`` or ``None`` for none (``None`` used to mean the
 guess), or a boolean mask.
 
+``method='adam'`` does not enforce ``hyperparameter_bounds``, by design. Trained hyperparameters outside the
+bounds -- from ``adam``, a callable method, or a ``local_optimizer`` that ignores bounds -- are now named in a
+``UserWarning``, from :py:meth:`gpnova.GP.train` and, for asynchronous training, from
+:py:meth:`gpnova.GP.update_hyperparameters`. They are kept as returned, not clipped.
+
 :py:meth:`gpnova.GP.train` takes ``tolerance=None`` by default (was 1e-4): ``method='local'`` then uses
 scipy's own stopping rules, ``'global'`` keeps 1e-4. For L-BFGS-B, ``tol`` sets a relative ``ftol``, and the
 negative log likelihood grows with the number of points, so 1e-4 stopped ever further from the optimum
