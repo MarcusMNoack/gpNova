@@ -14,6 +14,7 @@ from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
 from .gp_mcmc import resolve_mcmc_args
 from .kernels import CoregionalizationKernel
+from .sparse_kernel import SparseKernel, wendland_sparse_kernel
 from .options import GPOptions, check_user_args
 import importlib
 warnings.simplefilter("once", UserWarning)
@@ -155,6 +156,9 @@ class GP:
         and the density unless ``linalg_mode`` names one (``"sparseLU"``, ``"sparseMINRES"``,
         ...), and training is derivative-free, as under gp2Scale (``method`` ``'mcmc'``, the
         default then, or ``'bo'``). ``gp2Scale`` adds the distributed computation of K.
+        A :py:class:`gpnova.SparseKernel` is a paired kernel (one value per pair of points)
+        with its worst-case support; with ``gp2Scale_mask`` K is computed only on that support
+        (see there), without it on all pairs, zeros dropped.
         This callable receives the full hyperparameter vector but must only use
         the indices reserved for the kernel (disjoint from mean and noise indices).
     kernel_function_grad : Callable, optional
@@ -287,6 +291,26 @@ class GP:
         re-sort on the host. Row-wise cannot exploit symmetry and so doubles the kernel evaluations, but
         it removes the host as a bottleneck and lowers its peak memory considerably; it is
         the better choice when assembly, not kernel evaluation, dominates the run time.
+    gp2Scale_mask : bool, optional
+        With ``gp2Scale=True``: compute K only on the mask, the pairs of data points that can
+        covary at all, built once from the kernel's worst-case support with a KD-tree. The
+        kernel is then evaluated at the mask's entries only (the upper triangle, mirrored),
+        and never on the full Gram matrix. The kernel must be a
+        :py:class:`gpnova.SparseKernel` with a support (a support radius or a support
+        function), or None for the default: the anisotropic Wendland kernel, whose support
+        radius is the upper bound of its length scales, so ``hyperparameter_bounds`` are
+        required then; training with other bounds rebuilds the mask. A custom kernel's support
+        is the user's responsibility and must be the worst case: the kernel must be monotonic
+        in its hyperparameters (it may be non-stationary). With a ``dask_client``, the
+        mask's pairs are cut into parts of ``gp2Scale_batch_size**2`` pairs, scattered once
+        and kept on the workers, so each evaluation sends only the hyperparameters; a mask
+        that fits in one part, or a GP without a client, is computed on the host (no local
+        client is created for the mask). Without ``gp2Scale`` it warns and is inactive.
+        The default is False.
+    hyperparameter_bounds : np.ndarray, optional
+        Bounds (H x 2) on the hyperparameters, the default for :py:meth:`train` when it gets
+        none. Required for ``gp2Scale_mask`` with the default kernel, whose support radius
+        they give.
     dask_client : dask.distributed.Client, optional
         A dask client for gp2Scale, asynchronous training, and certain linear algebra operations.
         On HPC architecture, this client is provided by the job script. Please have a look at the examples.
@@ -578,6 +602,8 @@ class GP:
         dask_client=None,
         gp2Scale_batch_size=10000,
         gp2Scale_distribution="blockwise",
+        gp2Scale_mask=False,
+        hyperparameter_bounds=None,
         linalg_mode=None,
         gradient_per_direction=False,
         args=None,
@@ -610,14 +636,25 @@ class GP:
                 warnings.warn(f"multi_task_mode='kronecker' brings its own linear algebra; "
                               f"linalg_mode={linalg_mode!r} is ignored.")
                 linalg_mode = None
-        # Check gp2Scale
-        dask_client = self.initialize_gp2Scale_dask_client(gp2Scale, dask_client)
+        if gp2Scale_mask and not gp2Scale:
+            warnings.warn("gp2Scale_mask=True needs gp2Scale=True; neither the mask nor gp2Scale is active.")
+            gp2Scale_mask = False
+        if hyperparameter_bounds is not None:
+            hyperparameter_bounds = np.asarray(hyperparameter_bounds, dtype=float)
+            if hyperparameter_bounds.ndim != 2 or hyperparameter_bounds.shape[1] != 2 or \
+                    np.any(hyperparameter_bounds[:, 0] > hyperparameter_bounds[:, 1]):
+                raise ValueError(f"hyperparameter_bounds must be an (H, 2) array of [lower, upper] pairs, "
+                                 f"got shape {hyperparameter_bounds.shape}.")
+        self._hyperparameter_bounds = hyperparameter_bounds
+        # Check gp2Scale. The mask is computed on the host without a client, so none is created for it.
+        dask_client = self.initialize_gp2Scale_dask_client(gp2Scale, dask_client, create_client=not gp2Scale_mask)
 
         # Race-condition guard: in gp2Scale mode, only one GP can be alive per dask
         # client.  Sharing a client between live GPs causes the new GP's init scatter
         # to race against the previous GP's pending `_dec_ref` callbacks, surfacing as
         # `FutureCancelledError` or `KeyError` from the scheduler.
-        if gp2Scale and dask_client is not None:
+        distributed = gp2Scale and dask_client is not None
+        if distributed:
             existing = _GP_INSTANCES_PER_CLIENT.get(dask_client.id)
             if existing is not None and existing is not self:
                 raise Exception(
@@ -658,17 +695,32 @@ class GP:
                     f"{kernel_function.rank}, needs {kernel_function.n_hyperparameters(self.input_set_dim)} "
                     f"hyperparameters: [length scales (D), W (n_out * rank, row-major), kappa (n_out)], "
                     f"then any of the mean and noise functions. Got {len(init_hyperparameters)}.")
+        mask_default_kernel = gp2Scale_mask and kernel_function is None
+        if mask_default_kernel:
+            kernel_function = self._default_mask_kernel(hyperparameter_bounds)
+        elif gp2Scale_mask:
+            warnings.warn("gp2Scale_mask with a custom SparseKernel: its support must be the worst case, the "
+                          "largest at any hyperparameters the GP will be evaluated at. A sparse kernel may be "
+                          "non-stationary, but it must be monotonic in its hyperparameters.")
+        elif isinstance(kernel_function, SparseKernel) and kernel_function.has_support:
+            warnings.warn("A SparseKernel without gp2Scale_mask: its support is ignored, and the kernel is "
+                          "evaluated on all pairs of points (N^2 evaluations), zeros dropped. Set "
+                          "gp2Scale=True, gp2Scale_mask=True to evaluate it only within its support.")
         hyperparameters = init_hyperparameters
         ########################################
         # prepare initial hyperparameters and bounds
         if self._Euclidean:
-            if callable(kernel_function) or callable(prior_mean_function) or callable(noise_function):
+            if (callable(kernel_function) and not mask_default_kernel) or callable(prior_mean_function) or \
+                    callable(noise_function):
                 if init_hyperparameters is None: raise Exception(
                     "You have provided callables for kernel, mean, or noise functions but no "
                     "initial hyperparameters.")
             else:
                 if init_hyperparameters is None:
                     hyperparameters = np.ones((self.index_set_dim + 1))
+                    if mask_default_kernel:  # inside the bounds, so inside the mask's radius
+                        hyperparameters = np.clip(hyperparameters, hyperparameter_bounds[:len(hyperparameters), 0],
+                                                  hyperparameter_bounds[:len(hyperparameters), 1])
                     warnings.warn("Hyperparameters initialized to a vector of ones.")
         else:
             hyperparameters = init_hyperparameters
@@ -701,6 +753,7 @@ class GP:
                              prior_mean_function_grad=prior_mean_function_grad,
                              gp2Scale_batch_size=gp2Scale_batch_size,
                              gp2Scale_distribution=gp2Scale_distribution,
+                             gp2Scale_mask=gp2Scale_mask,
                              )
         ########################################
         ###init likelihood instance [tier 3]####
@@ -741,7 +794,7 @@ class GP:
 
         # Register this instance for the cross-instance race-condition guard above.
         # Entry is removed automatically when self is garbage-collected.
-        if gp2Scale and dask_client is not None:
+        if distributed:
             _GP_INSTANCES_PER_CLIENT[dask_client.id] = self
 
     #########PROPERTIES#########################################
@@ -967,6 +1020,22 @@ class GP:
         if self.output_num > options.kronecker.coregionalization_max_outputs:
             return None
         return CoregionalizationKernel(self.output_num, rank=options.kronecker.coregionalization_rank)
+
+    def _default_mask_kernel(self, bounds):
+        """The default kernel of gp2Scale_mask: the paired anisotropic Wendland kernel, whose support
+        radius is the upper bound of its length scales (hyperparameters 1 ... D)."""
+        dim = self.index_set_dim
+        if not self._Euclidean:
+            raise ValueError("gp2Scale_mask on a non-Euclidean input space needs a SparseKernel with a support "
+                             "function as kernel_function; the default Wendland kernel needs Euclidean points.")
+        if bounds is None or len(bounds) < dim + 1:
+            raise ValueError(f"gp2Scale_mask=True with the default kernel needs hyperparameter_bounds, at least "
+                             f"{dim + 1} rows (the signal variance, then {dim} length scales): the upper bounds "
+                             f"of the length scales are the support radius from which the mask is built. A custom "
+                             f"kernel is a gpnova.SparseKernel with its own worst-case support.")
+        if np.any(bounds[1:dim + 1, 1] <= 0):
+            raise ValueError("The upper bounds of the length scales must be positive: they are the support radius.")
+        return wendland_sparse_kernel(bounds[1:dim + 1, 1])
 
     def _get_default_hyperparameter_bounds(self):
         """
@@ -1317,11 +1386,15 @@ class GP:
             if dask_client is None: raise Exception("Please provide a dask_client for asynchronous training")   # pragma: no cover
         
         #hyperparameter bounds and init checks
-        if hyperparameter_bounds is None:
+        if hyperparameter_bounds is None and self._hyperparameter_bounds is not None:
+            hyperparameter_bounds = self._hyperparameter_bounds
+        elif hyperparameter_bounds is None:
             hyperparameter_bounds = self._get_default_hyperparameter_bounds()
             warnings.warn("Default hyperparameter_bounds initialized because none were provided. "
                           "This will fail for custom kernel,"
                           " mean, or noise functions")
+        # the default kernel of gp2Scale_mask takes its support radius from the bounds
+        self.prior.update_mask_bounds(hyperparameter_bounds)
         if init_hyperparameters is None:
             if out_of_bounds(self.hyperparameters, hyperparameter_bounds):
                 init_hyperparameters = np.random.uniform(low=hyperparameter_bounds[:, 0],
@@ -2647,7 +2720,7 @@ class GP:
         n = number_of_workers
         return (D ** 2 * tb) / (2. * n * b ** 2)
 
-    def initialize_gp2Scale_dask_client(self, gp2Scale, dask_client):
+    def initialize_gp2Scale_dask_client(self, gp2Scale, dask_client, create_client=True):
         """
         Ensure a Dask client exists when ``gp2Scale=True``, creating a local one if needed.
 
@@ -2657,6 +2730,9 @@ class GP:
             Whether the sparse gp2Scale mode is active.
         dask_client : distributed.Client or None
             An existing Dask client, or None to auto-create a local one.
+        create_client : bool
+            Whether to create a local client when none is given (not for ``gp2Scale_mask``,
+            which computes on the host).
 
         Returns
         -------
@@ -2671,7 +2747,7 @@ class GP:
                 raise Exception(
                     "You have activated `gp2Scale`. You need to install imate"
                     " manually for this to work.")
-            if dask_client is None:
+            if dask_client is None and create_client:
                 logger.debug("Creating my own local client.")
                 try:
                     dask_client = Client()
@@ -2681,6 +2757,7 @@ class GP:
 
     def __getstate__(self):
         state = dict(
+            _hyperparameter_bounds=self._hyperparameter_bounds,
             data=self.data,
             prior=self.prior,
             likelihood=self.likelihood,
@@ -2693,6 +2770,7 @@ class GP:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self.__dict__.setdefault("_hyperparameter_bounds", None)
 
 
 ####################################################################################

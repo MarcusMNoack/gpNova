@@ -1,6 +1,6 @@
 # Kernel Return Types and Fixed Sparsity Patterns
 
-*Design note, November 30, 2026; revised December 1, 2026 (the mask: built by gpNova from a `SparseKernel`'s support, kernel values only at the mask's entries, K stored in full, the `gp2Scale` flag redefined). Status: decided; §5 (LowRank) and the sparse return type implemented, the rest not yet. Roadmap: §3.2.1, §3.3.1–3.3.5.*
+*Design note, November 30, 2026; revised December 1, 2026 (the mask: built by gpNova from a `SparseKernel`'s support, kernel values only at the mask's entries, K stored in full, the `gp2Scale` flag redefined). Status: decided; §5 (LowRank), the sparse return type and the mask (§4; 2026-12-01), on the host and on Dask, implemented; SPARKLE (§6) not yet. Roadmap: §3.2.1, §3.3.1–3.3.5.*
 
 ## 1. Decisions
 
@@ -81,9 +81,9 @@ Revisit with gpNova's own SLQ (roadmap §6.1): it can run on the symmetric produ
 
 ### 4.4 Distribution and the `gp2Scale` flag
 
-The same loop over chunks of the mask runs on the host or on Dask workers. Distributed, a task owns a contiguous slice of `data`: it receives its index pairs and the points they touch once and keeps them; per evaluation only the hyperparameters go out and only the task's values come back, and "assembly" is writing each slice into its place. There is no COO, no sort and no mirroring step beyond the gather of §4.3. This replaces row-wise and block-wise cutting on the mask path; without the mask, `distributed_covariance` (block-wise or row-wise) stays.
+The same loop over chunks of the mask runs on the host or on Dask workers (implemented 2026-12-01). Distributed, the upper-triangle pairs are cut into contiguous parts of `gp2Scale_batch_size**2` pairs, the block-wise budget; each part is a task owning a slice of the value vector. The parts are scattered once per mask, element-wise so that they spread over the workers, and x is broadcast; per evaluation only the hyperparameters go out and each part's values come back, and "assembly" is writing each slice into its place. There is no COO, no sort and no mirroring step beyond the gather of §4.3. This replaces row-wise and block-wise cutting on the mask path; without the mask, `distributed_covariance` (block-wise or row-wise) stays.
 
-The mask's size is known before any values are computed (12 bytes per stored entry, plus the mirror map). With a client, gpNova distributes and warns when the host could hold the computation; without a client it computes on the host, or raises before allocating when the mask does not fit.
+A mask that fits in one part is computed on the host even with a client, as gp2Scale already does for any covariance within one task's budget; no warning, since nothing is lost. Without a client the host computes it, and `GP` no longer creates a local client for the mask. Not yet done: the mask's size is known before any values are computed (12 bytes per stored entry, plus the mirror map), so without a client gpNova could raise before allocating a mask that does not fit.
 
 `gp2Scale` stays as the umbrella flag (decision 6) and acts at construction: it sets up how K is computed. The linear algebra still follows the return type (decision 1), so a sparse kernel without the flag keeps working. Still on the flag: synchronous-only training (the client is busy computing K), `gp2Scale_batch_size` (chunk size) and `gp2Scale_distribution` (the no-mask path).
 
@@ -93,7 +93,7 @@ The mask is valid only while the worst-case support contains the support at the 
 
 - **Custom kernels:** the radius or support function the user gives is the contract; gpNova cannot check it. A wrong radius silently drops covariance entries and so changes the model. For a non-stationary kernel whose radius depends on basis-function weights of either sign, no worst case exists; such a kernel has to be parametrized monotonically (nonnegative weights, as `dev/compact_nonstationary_kernels.md` §9 recommends).
 - **Default Wendland:** the radius is a hyperparameter, so gpNova can check it: a radius beyond the bound the mask was built for (`set_hyperparameters`, a posterior call with explicit hyperparameters) rebuilds the mask with a warning.
-- **Appended data:** extend the mask with the pairs between old and new points and among the new points, the analogue of today's rank-n update.
+- **Appended data:** the mask is extended with the pairs between old and new points and among the new points, and only those are evaluated; the old values are read back from K (implemented 2026-12-01). The CSR structure is re-sorted, without kernel values. Everything is recomputed when K is not on the current mask (rebuilt for a new radius since), or when, with a client, the new pairs exceed one part, so that a large append is distributed.
 - **Prediction points:** the pairs between data and prediction points, from the same radius or support function, then paired values; the cross-covariance comes back sparse, as now.
 - **Optional verification** for tests: the support at the current hyperparameters must be a subset of the mask.
 
@@ -140,6 +140,6 @@ Settled (2026-12-01): the mask is built and kept by gpNova, not by the kernel (r
 
 1. *Done (2026-11-30).* `LowRank` return type and the low-rank mode using it (§5.1), with `kernels.FourierKernel` as its first kernel.
 2. *Done (2026-11-30).* A kernel returning a scipy sparse matrix selects the sparse linear algebra without gp2Scale (roadmap §3.3.2).
-3. The `SparseKernel` class and `gp2Scale_mask` on the host (§4.1–4.3, §4.5): the KD-tree mask, the data vector, upper-triangle evaluation, the Wendland default. Tested against today's gp2Scale path at the worst case and inside it.
-4. The mask path on Dask (§4.4): tasks owning slices of `data`, inputs kept on the workers, the size check and warning.
+3. *Done (2026-12-01).* The `SparseKernel` class and `gp2Scale_mask` on the host (§4.1–4.3, §4.5): the KD-tree mask (`gpnova.distance_support`), the data vector, upper-triangle evaluation, the Wendland default with its radius from the new `GP(hyperparameter_bounds=...)`. Tested against the sparse GP with the same kernel, at the worst case and inside it.
+4. *Done (2026-12-01).* The mask path on Dask (§4.4): parts of `gp2Scale_batch_size**2` pairs, scattered once per mask and kept on the workers (`gp2Scale_covariance.distributed_mask_values`); a mask that fits in one part runs on the host. Not done: the memory check before allocating (§4.4, second paragraph).
 5. `SparsePlusLowRank` and the SPARKLE `GPkv` mode (§6). SLE is tabled until these exist (roadmap §3.3.4).

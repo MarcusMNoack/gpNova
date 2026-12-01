@@ -9115,3 +9115,420 @@ def test_sparse_lu_factor_needs_and_checks_positive_definiteness():
         calculate_sparse_LU_factor(sparse.csr_matrix(np.array([[1., 2], [2, 1]])))
     with pytest.raises(NonPositiveDefiniteError, match="singular"):
         calculate_sparse_LU_factor(sparse.csr_matrix(np.zeros((2, 2))))
+
+
+# ---------------------------------------------------------------- gp2Scale_mask and SparseKernel
+from gpnova import SparseKernel, distance_support
+from gpnova.sparse_kernel import Mask, wendland_anisotropic_paired, wendland_sparse_kernel, PAIR_CHUNK
+from gpnova.gp_prior import GPprior
+
+
+def _brute_pairs(x1, x2, inside):
+    """Every (i, j) with inside(x1[i], x2[j]), sorted."""
+    return np.array([(i, j) for i in range(len(x1)) for j in range(len(x2)) if inside(x1[i], x2[j])],
+                    dtype=np.int64).reshape(-1, 2)
+
+
+def test_distance_support_matches_brute_force():
+    rng = np.random.default_rng(0)
+    x1, x2 = rng.random((60, 2)), rng.random((40, 2))
+    radius_fn = lambda x: 0.05 + 0.2 * x[:, 0]
+    cases = [(0.15, lambda a, b: np.linalg.norm(a - b) <= 0.15),
+             (np.array([0.1, 0.3]), lambda a, b: np.linalg.norm((a - b) / [0.1, 0.3]) <= 1.0),
+             (radius_fn, lambda a, b: np.linalg.norm(a - b) <= max(radius_fn(a[None])[0], radius_fn(b[None])[0]))]
+    for radius, inside in cases:
+        i, j = distance_support(x1, x2, radius)
+        assert np.array_equal(np.column_stack([i, j]), _brute_pairs(x1, x2, inside))
+        i, j = distance_support(x1, radius=radius)  # with itself: the upper triangle, diagonal included
+        expected = _brute_pairs(x1, x1, inside)
+        assert np.array_equal(np.column_stack([i, j]), expected[expected[:, 0] <= expected[:, 1]])
+    # no pair within reach, and empty point sets
+    i, j = distance_support(x1, x2 + 10.0, lambda x: np.full(len(x), 0.01))
+    assert len(i) == len(j) == 0
+    assert len(distance_support(np.empty((0, 2)), x2, 0.1)[0]) == 0
+
+
+def test_distance_support_rejects_bad_input():
+    x = np.random.default_rng(0).random((5, 2))
+    with pytest.raises(TypeError, match="Euclidean"):
+        distance_support([["a"], ["b"]], radius=0.1)
+    with pytest.raises(ValueError, match="2-d array"):
+        distance_support(np.zeros(5), radius=0.1)
+    with pytest.raises(ValueError, match="dimensions"):
+        distance_support(x, np.zeros((3, 3)), 0.1)
+    for bad in (-1.0, np.array([0.1, 0.2, 0.3]), np.array([0.1, np.inf])):
+        with pytest.raises(ValueError, match="positive number or one per dimension"):
+            distance_support(x, radius=bad)
+    with pytest.raises(ValueError, match="one positive, finite radius per point"):
+        distance_support(x, radius=lambda p: np.zeros(len(p)))
+
+
+def _paired_iso_wendland(x1, x2, h):
+    """An isotropic Wendland kernel, paired, with length scale h[1]."""
+    return wendland_anisotropic_paired(x1, x2, np.array([h[0], h[1], h[1]]))
+
+
+def _dense_iso_wendland(x1, x2, h):
+    return wendland_anisotropic_gp2Scale_cpu(x1, x2, np.array([h[0], h[1], h[1]]))
+
+
+def test_sparse_kernel_validates_its_arguments():
+    with pytest.raises(TypeError, match="callable kernel"):
+        SparseKernel(None)
+    with pytest.raises(ValueError, match="not both"):
+        SparseKernel(_paired_iso_wendland, support_radius=0.1, support=lambda a, b: (a, b))
+    with pytest.raises(TypeError, match="support must be a function"):
+        SparseKernel(_paired_iso_wendland, support=0.1)
+    with pytest.raises(ValueError, match="support_radius must be"):
+        SparseKernel(_paired_iso_wendland, support_radius=-0.1)
+    with pytest.raises(TypeError, match=r"\(x1, x2, hps\)"):
+        SparseKernel(lambda a, b: a)
+    k = SparseKernel(_paired_iso_wendland)
+    assert not k.has_support and "no support" in repr(k)
+    with pytest.raises(ValueError, match="no support"):
+        k.pairs(np.zeros((2, 2)))
+    assert "support_radius=[0.1 0.2]" in repr(SparseKernel(_paired_iso_wendland, support_radius=[0.1, 0.2]))
+    assert "<function>" in repr(SparseKernel(_paired_iso_wendland, support_radius=lambda x: np.ones(len(x))))
+    assert "support=" in repr(SparseKernel(_paired_iso_wendland, support=distance_support))
+    wrong_shape = SparseKernel(lambda a, b, h: np.zeros((len(a), 1)), support_radius=0.1)
+    with pytest.raises(ValueError, match="is paired"):
+        wrong_shape.values(np.zeros((3, 2)), np.zeros((3, 2)), np.ones(2))
+
+
+def test_sparse_kernel_support_function_pairs_are_normalized_and_checked():
+    x = np.random.default_rng(0).random((20, 2))
+    # a support function may return both orders, duplicates and no diagonal: the mask needs
+    # each pair once as i <= j, plus the diagonal
+    k = SparseKernel(_paired_iso_wendland,
+                     support=lambda a, b: (np.array([3, 1, 1, 0]), np.array([1, 3, 3, 0])))
+    i, j = k.pairs(x)
+    assert np.array_equal(np.column_stack([i, j]), np.array([[n, n] for n in range(20)] + [[1, 3]])[
+        np.lexsort((np.r_[np.arange(20), 3], np.r_[np.arange(20), 1]))])
+    i, j = k.pairs(x, x[:5])  # with other points: as returned, without duplicates
+    assert np.array_equal(np.column_stack([i, j]), np.array([[0, 0], [1, 3], [3, 1]]))
+    for bad, match in ((lambda a, b: (np.array([0.5]), np.array([1])), "integer arrays"),
+                       (lambda a, b: (np.array([0, 1]), np.array([1])), "integer arrays"),
+                       (lambda a, b: (np.array([0]), np.array([99])), "outside the point sets")):
+        with pytest.raises(ValueError, match=match):
+            SparseKernel(_paired_iso_wendland, support=bad).pairs(x, x[:5])
+
+
+def test_sparse_kernel_without_mask_evaluates_all_pairs_and_drops_zeros():
+    rng = np.random.default_rng(0)
+    x1, x2 = rng.random((30, 2)), rng.random((25, 2))
+    h = np.array([1.0, 0.2])
+    k = SparseKernel(lambda a, b, hp, args: args["scale"] * _paired_iso_wendland(a, b, hp))
+    K = k(x1, x2, h, {"scale": 2.0})
+    assert sparse.isspmatrix_csr(K) and np.all(K.data != 0)
+    assert np.allclose(K.toarray(), 2.0 * _dense_iso_wendland(x1, x2, h))
+    assert k(np.empty((0, 2)), x2, h, {"scale": 1.0}).shape == (0, 25)
+    # the same values on pairs, in small chunks
+    i, j = distance_support(x1, x2, 0.2)
+    v = k.evaluate(x1, x2, i, j, h, {"scale": 2.0}, chunk=7)
+    assert np.allclose(v, 2.0 * _dense_iso_wendland(x1, x2, h)[i, j])
+
+
+def test_mask_mirrors_the_upper_triangle_and_keeps_zeros():
+    x = np.random.default_rng(0).random((40, 2))
+    i, j = distance_support(x, radius=0.3)
+    mask = Mask(i, j, 40)
+    v = _paired_iso_wendland(x[i], x[j], np.array([1.0, 0.1]))  # many zeros: support 0.1 < 0.3
+    K = mask.assemble(v)
+    assert np.allclose(K.toarray(), _dense_iso_wendland(x, x, np.array([1.0, 0.1])))
+    assert K.nnz == mask.nnz == 2 * len(i) - 40 and np.count_nonzero(K.data == 0) > 0
+    assert K.has_sorted_indices
+    with pytest.raises(ValueError, match="upper triangle"):
+        Mask(np.array([1, 0, 1]), np.array([0, 0, 1]), 2)
+    with pytest.raises(ValueError, match="whole diagonal"):
+        Mask(np.array([0]), np.array([0]), 2)
+
+
+def _mask_data(n=300, seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.random((n, 2))
+    y = np.sin(5 * x[:, 0]) + x[:, 1] + 0.05 * rng.standard_normal(n)
+    return x, y, np.full(n, 0.01)
+
+
+_MASK_BOUNDS = np.array([[0.1, 10.], [0.01, 0.2], [0.01, 0.3]])
+
+
+def test_gp2scale_mask_default_kernel_equals_the_sparse_gp():
+    """The mask at the worst case changes no value: K, likelihood, posterior and an append
+    equal the GP with the same Wendland kernel returning a sparse matrix."""
+    x, y, nv = _mask_data()
+    h = np.array([1.0, 0.1, 0.15])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gm = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
+                hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+        gs = GP(x, y, h, noise_variances=nv, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse,
+                linalg_mode="sparseLU")
+    assert gm.dask_client is None and gm.prior.mask is not None
+    # the mask holds the worst case (radii 0.2, 0.3), the values the current support (0.1, 0.15)
+    assert gm.prior.K.nnz == gm.prior.mask.nnz > gs.prior.K.nnz
+    assert abs(gm.prior.K - gs.prior.K).max() < 1e-14
+    assert np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
+    xp = np.random.default_rng(5).random((40, 2))
+    assert np.allclose(gm.posterior_mean(xp)["m(x)"], gs.posterior_mean(xp)["m(x)"], atol=1e-12)
+    assert np.allclose(gm.posterior_covariance(xp)["S"], gs.posterior_covariance(xp)["S"], atol=1e-12)
+    xn, yn, nn = _mask_data(20, seed=3)
+    gm.update_gp_data(xn, yn, noise_variances_new=nn)
+    gs.update_gp_data(xn, yn, noise_variances_new=nn)
+    assert gm.prior.mask.n == 320 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
+    gm.update_gp_data(xn, yn, noise_variances_new=nn, append=False)  # replaced data: a new mask
+    gs.update_gp_data(xn, yn, noise_variances_new=nn, append=False)
+    assert gm.prior.mask.n == 20 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
+
+
+def test_gp2scale_mask_follows_the_bounds_and_hyperparameters_beyond_them():
+    x, y, nv = _mask_data(150)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, gp2Scale=True, gp2Scale_mask=True, noise_variances=nv,
+                hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+    # the default hyperparameters (ones) are clipped into the bounds, so into the radius
+    assert np.array_equal(gp.hyperparameters, [1.0, 0.2, 0.3])
+    mask = gp.prior.mask
+    gp.prior.update_mask_bounds(_MASK_BOUNDS)  # the same bounds keep the mask
+    assert gp.prior.mask is mask
+    # training without bounds uses the GP's own; other bounds rebuild the mask for their radius
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gp.train(method="mcmc", max_iter=20, mcmc_args={"seed": 0})
+    assert not any("Default hyperparameter_bounds" in str(w.message) for w in caught)
+    narrow = np.array([[0.1, 10.], [0.01, 0.12], [0.01, 0.12]])
+    gp.train(hyperparameter_bounds=narrow, method="mcmc", max_iter=20, mcmc_args={"seed": 0})
+    assert np.array_equal(gp.prior.kernel.support_radius, [0.12, 0.12])
+    assert gp.prior.mask.nnz < mask.nnz and np.all(gp.hyperparameters[1:] <= 0.12)
+    # hyperparameters beyond the radius would drop covariance entries: the mask grows instead
+    with pytest.warns(UserWarning, match="exceed the support radius"):
+        gp.set_hyperparameters(np.array([1.0, 0.25, 0.1]))
+    assert np.array_equal(gp.prior.kernel.support_radius, [0.25, 0.12])
+    expected = sparse.csr_matrix(wendland_anisotropic_gp2Scale_cpu(gp.x_data, gp.x_data, gp.hyperparameters))
+    assert abs(gp.prior.K - expected).max() < 1e-14
+
+
+def test_gp2scale_mask_custom_kernels_equal_the_dense_gp():
+    """A user's SparseKernel with a radius function (non-stationary radii) or a support
+    function gives the same GP as the dense kernel, since both supports contain the kernel's."""
+    x, y, nv = _mask_data(200)
+    h = np.array([1.0, 0.12])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        dense = GP(x, y, h, noise_variances=nv, kernel_function=_dense_iso_wendland)
+    for kernel in (SparseKernel(_paired_iso_wendland, support_radius=lambda p: 0.12 + 0.1 * p[:, 0]),
+                   SparseKernel(_paired_iso_wendland, support=lambda a, b: distance_support(a, b, 0.15))):
+        with pytest.warns(UserWarning, match="monotonic"):
+            gp = GP(x, y, h, noise_variances=nv, kernel_function=kernel, gp2Scale=True, gp2Scale_mask=True,
+                    linalg_mode="sparseLU")
+        assert np.isclose(gp.log_likelihood(), dense.log_likelihood(), rtol=1e-12)
+        xp = np.random.default_rng(7).random((30, 2))
+        assert np.allclose(gp.posterior_covariance(xp, variance_only=True)["v(x)"],
+                           dense.posterior_covariance(xp, variance_only=True)["v(x)"], atol=1e-10)
+        # a custom kernel's support is its own: bounds do not change it
+        gp.prior.update_mask_bounds(np.array([[0.1, 1.], [0.01, 0.5]]))
+        assert gp.prior.kernel is kernel
+
+
+def test_gp2scale_mask_on_a_non_euclidean_input_space():
+    rng = np.random.default_rng(2)
+    t = np.sort(rng.random(40))
+    x = [f"{v:.12f}" for v in t]  # points are strings
+    y = np.sin(6 * t)
+
+    def paired(a, b, h):
+        d = np.abs(np.array([float(s) for s in a]) - np.array([float(s) for s in b])) / h[1]
+        d = np.minimum(d, 1.0)
+        return h[0] * (1. - d) ** 8 * (32. * d ** 3 + 25. * d ** 2 + 8. * d + 1.)
+
+    def dense(a, b, h):
+        return np.array([[paired([p], [q], h)[0] for q in b] for p in a])
+
+    def support(a, b):  # every pair: a non-Euclidean space has no KD-tree
+        return np.repeat(np.arange(len(a)), len(b)), np.tile(np.arange(len(b)), len(a))
+
+    h = np.array([1.0, 0.2])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gm = GP(x, y, h, noise_variances=np.full(40, 0.01), gp2Scale=True, gp2Scale_mask=True,
+                kernel_function=SparseKernel(paired, support=support), linalg_mode="sparseLU")
+        gd = GP(x, y, h, noise_variances=np.full(40, 0.01), kernel_function=dense)
+        with pytest.raises(ValueError, match="non-Euclidean"):
+            GP(x, y, h, noise_variances=np.full(40, 0.01), gp2Scale=True, gp2Scale_mask=True,
+               hyperparameter_bounds=_MASK_BOUNDS)
+    assert np.isclose(gm.log_likelihood(), gd.log_likelihood(), rtol=1e-12)
+    xp = ["0.5", "0.25"]
+    assert np.allclose(gm.posterior_mean(xp)["m(x)"], gd.posterior_mean(xp)["m(x)"], atol=1e-12)
+
+
+def test_gp2scale_mask_arguments_are_checked():
+    x, y, nv = _mask_data(50)
+    h = np.array([1.0, 0.1, 0.1])
+    common = dict(noise_variances=nv, gp2Scale=True, gp2Scale_mask=True)
+    with pytest.raises(ValueError, match="needs hyperparameter_bounds"):
+        GP(x, y, h, **common)
+    with pytest.raises(ValueError, match="needs hyperparameter_bounds"):
+        GP(x, y, h, hyperparameter_bounds=_MASK_BOUNDS[:2], **common)
+    with pytest.raises(ValueError, match="must be positive"):
+        GP(x, y, h, hyperparameter_bounds=np.array([[0.1, 1.], [-1., 0.], [0.01, 0.1]]), **common)
+    with pytest.raises(ValueError, match=r"\(H, 2\) array"):
+        GP(x, y, h, hyperparameter_bounds=np.array([[1., 0.1]]), **common)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(TypeError, match="gpnova.SparseKernel"):
+            GP(x, y, h, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse, **common)
+        with pytest.raises(ValueError, match="with a support"):
+            GP(x, y, h, kernel_function=SparseKernel(wendland_anisotropic_paired), **common)
+    # without gp2Scale the mask is not active, with a warning
+    with pytest.warns(UserWarning, match="needs gp2Scale=True"):
+        gp = GP(x, y, h, noise_variances=nv, gp2Scale_mask=True)
+    assert not gp.prior.gp2Scale_mask and gp.prior.mask is None
+    # a SparseKernel with a support but no mask: the support is ignored, all pairs evaluated
+    with pytest.warns(UserWarning, match="support is ignored"):
+        gp = GP(x, y, h, noise_variances=nv,
+                kernel_function=SparseKernel(wendland_anisotropic_paired, support_radius=0.3))
+    assert np.isclose(gp.log_likelihood(), GP(x, y, h, noise_variances=nv,
+                                              kernel_function=wendland_anisotropic_gp2Scale_cpu).log_likelihood())
+
+
+class _FakeClient:
+    """Enough of a dask client for GPdata; the mask path never uses it."""
+    id = "fake"
+
+    def scheduler_info(self):
+        return {"workers": {}}
+
+
+def test_gp2scale_mask_computes_on_the_host_and_pickles():
+    import pickle
+    x, y, nv = _mask_data(100)
+    # a mask that fits in one task's budget (gp2Scale_batch_size**2 pairs) stays on the host
+    gp = GP(x, y, np.array([1.0, 0.1, 0.1]), noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
+            hyperparameter_bounds=_MASK_BOUNDS, dask_client=_FakeClient(), linalg_mode="sparseLU")
+    assert gp.prior.x_data_scatter_future is None and not gp.prior.distributed
+    assert gp.prior._mask_futures is None
+    copy = pickle.loads(pickle.dumps(gp))
+    assert copy.prior.mask is None and np.array_equal(copy._hyperparameter_bounds, _MASK_BOUNDS)
+    assert np.isclose(copy.log_likelihood(hyperparameters=gp.hyperparameters), gp.log_likelihood(), rtol=1e-12)
+    assert copy.prior.mask is not None
+    # a GPprior pickled before the mask existed
+    state = copy.prior.__getstate__()
+    del state["gp2Scale_mask"], state["mask"]
+    old = GPprior.__new__(GPprior)
+    old.__setstate__(state)
+    assert old.gp2Scale_mask is False and old.mask is None
+    state = copy.__getstate__()
+    del state["_hyperparameter_bounds"]
+    old = GP.__new__(GP)
+    old.__setstate__(state)
+    assert old._hyperparameter_bounds is None
+
+
+def test_wendland_sparse_kernel_is_the_paired_default():
+    k = wendland_sparse_kernel(np.array([0.2, 0.3]))
+    assert np.array_equal(k.radius_hyperparameters, [1, 2]) and np.array_equal(k.support_radius, [0.2, 0.3])
+    k2 = k.with_radius(np.array([0.4, 0.4]))
+    assert np.array_equal(k2.radius_hyperparameters, [1, 2]) and k2.kernel is k.kernel
+    x = np.random.default_rng(0).random((10, 2))
+    h = np.array([2.0, 0.2, 0.3])
+    i, j = np.repeat(np.arange(10), 10), np.tile(np.arange(10), 10)
+    assert np.allclose(wendland_anisotropic_paired(x[i], x[j], h).reshape(10, 10),
+                       wendland_anisotropic_gp2Scale_cpu(x, x, h))
+    assert PAIR_CHUNK > 0
+
+
+def test_mask_part_values_is_the_kernel_at_the_part():
+    """The worker function, in-process: dask workers are not measured by coverage."""
+    from gpnova.gp2Scale_covariance import mask_part_values, mask_parts
+    x = np.random.default_rng(0).random((30, 2))
+    i, j = distance_support(x, radius=0.3)
+    part_ranges, parts = mask_parts(i, j, 5)  # 25 pairs per part
+    assert part_ranges[0] == (0, 25) and part_ranges[-1][1] == len(i) and parts[0].shape == (2, 25)
+    k = wendland_sparse_kernel(np.array([0.3, 0.3]))
+    h = np.array([1.0, 0.2, 0.25])
+    v = np.concatenate([mask_part_values(p, x, h, k, None) for p in parts])
+    assert np.allclose(v, wendland_anisotropic_paired(x[i], x[j], h))
+
+
+def test_gp2scale_mask_distributed_over_dask_equals_the_host(client):
+    x, y, nv = _mask_data(200)
+    h = np.array([1.0, 0.1, 0.15])
+    xn, yn, nn = _mask_data(15, seed=3)
+    xp = np.random.default_rng(5).random((20, 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        host = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
+                  hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+        # 15**2 = 225 pairs per part: the mask's ~2700 pairs go out in parts
+        dist = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True, dask_client=client,
+                  gp2Scale_batch_size=15, hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+    x_future, part_futures, part_ranges = dist.prior._mask_futures
+    assert len(part_futures) > 5 and part_ranges[-1][1] == len(dist.prior.mask.rows)
+    assert dist.prior.x_data_scatter_future is None  # the mask keeps its own scatter
+    assert abs(dist.prior.K - host.prior.K).max() < 1e-14
+    assert np.isclose(dist.log_likelihood(), host.log_likelihood(), rtol=1e-12)
+    # another evaluation reuses the scattered parts
+    h2 = np.array([1.5, 0.12, 0.1])
+    assert np.isclose(dist.log_likelihood(hyperparameters=h2), host.log_likelihood(hyperparameters=h2), rtol=1e-12)
+    assert dist.prior._mask_futures[1] is part_futures
+    assert np.allclose(dist.posterior_mean(xp)["m(x)"], host.posterior_mean(xp)["m(x)"], atol=1e-12)
+    # an append makes a new mask, and new parts
+    dist.update_gp_data(xn, yn, noise_variances_new=nn)
+    host.update_gp_data(xn, yn, noise_variances_new=nn)
+    assert dist.prior._mask_futures[1] is not part_futures
+    assert np.isclose(dist.log_likelihood(), host.log_likelihood(), rtol=1e-12)
+
+
+def test_gp2scale_mask_append_computes_only_the_new_covariances():
+    x, y, nv = _mask_data(200)
+    xn, yn, nn = _mask_data(10, seed=4)
+    h = np.array([1.0, 0.1, 0.15])
+    calls = []
+
+    def counting(x1, x2, hp):
+        calls.append(len(x1))
+        return wendland_anisotropic_paired(x1, x2, hp)
+
+    kernel = SparseKernel(counting, support_radius=np.array([0.2, 0.3]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True, kernel_function=kernel,
+                linalg_mode="sparseLU")
+        ref = GP(np.vstack([x, xn]), np.r_[y, yn], h, noise_variances=np.r_[nv, nn], gp2Scale=True,
+                 gp2Scale_mask=True, kernel_function=SparseKernel(wendland_anisotropic_paired,
+                                                                  support_radius=np.array([0.2, 0.3])),
+                 linalg_mode="sparseLU")
+    old_pairs = len(gp.prior.mask.rows)
+    calls.clear()
+    gp.update_gp_data(xn, yn, noise_variances_new=nn)
+    new_pairs = len(gp.prior.mask.rows) - old_pairs
+    assert sum(calls) == new_pairs < old_pairs / 5  # the old pairs were not evaluated again
+    assert gp.prior.mask.holds(gp.prior.K) and gp.prior.mask.n == 210
+    assert abs(gp.prior.K - ref.prior.K).max() < 1e-14
+    assert np.isclose(gp.log_likelihood(), ref.log_likelihood(), rtol=1e-12)
+    # K no longer on the mask (rebuilt for a new radius since): everything is recomputed
+    gp.prior.mask = Mask(*distance_support(gp.x_data, radius=np.array([0.25, 0.3])), 210)
+    assert not gp.prior.mask.holds(gp.prior.K)
+    calls.clear()
+    gp.update_gp_data(xn[:2] + 0.01, yn[:2], noise_variances_new=nn[:2])
+    assert sum(calls) == len(gp.prior.mask.rows)
+    assert gp.prior.mask.holds(gp.prior.K)
+
+
+def test_gp2scale_mask_large_append_with_a_client_is_recomputed(client):
+    x, y, nv = _mask_data(100)
+    xn, yn, nn = _mask_data(60, seed=6)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, np.array([1.0, 0.1, 0.15]), noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
+                dask_client=client, gp2Scale_batch_size=12, hyperparameter_bounds=_MASK_BOUNDS,
+                linalg_mode="sparseLU")
+    gp.update_gp_data(xn[:2], yn[:2], noise_variances_new=nn[:2])  # small: extended on the host
+    assert gp.prior._mask_futures is None and gp.prior.mask.n == 102
+    gp.log_likelihood(hyperparameters=gp.hyperparameters)  # the next evaluation scatters the new parts
+    assert gp.prior._mask_futures is not None
+    gp.update_gp_data(xn[2:], yn[2:], noise_variances_new=nn[2:])  # more new pairs than 12**2: distributed
+    assert gp.prior._mask_futures is not None and gp.prior.mask.n == 160
+    ref = sparse.csr_matrix(wendland_anisotropic_gp2Scale_cpu(gp.x_data, gp.x_data, gp.hyperparameters))
+    assert abs(gp.prior.K - ref).max() < 1e-14

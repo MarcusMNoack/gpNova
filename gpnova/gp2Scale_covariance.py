@@ -29,6 +29,13 @@ Two ways of cutting the work across the cluster are available, chosen with
     ``strip_width x n2`` values on the worker, so ``batch_size`` -- the strip width here
     -- is what bounds worker memory.
 
+A third way serves the mask (``gp2Scale_mask``, :py:mod:`gpnova.sparse_kernel`), and is the
+only one used with it: :py:func:`distributed_mask_values`. The mask's upper-triangle pairs are
+one long 1-D array, cut into contiguous parts of ``batch_size**2`` pairs -- the block-wise
+budget. The parts are scattered once, when the mask is built, and stay on their workers; per
+evaluation only the hyperparameters go out, and each part returns one value vector, written
+into its slice of the result. There is no COO, no sort and no assembly beyond that.
+
 Callers own their scatter futures.  Nothing here scatters or releases, which keeps the
 scatter-lifecycle rules in :py:class:`gpnova.gp_prior.GPprior` where they are documented.
 """
@@ -224,6 +231,11 @@ def col_strip_csc(range_j, x1, x2, hyperparameters, kernel,
 ##########################################################################
 ###################### host-side assembly ################################
 ##########################################################################
+def mask_part_values(part, x, hyperparameters, kernel, args):
+    """The kernel at one part of a mask: ``part`` is a (2, m) array of index pairs into x."""
+    return kernel.evaluate(x, x, part[0], part[1], hyperparameters, args)
+
+
 def _harvest(future_result):
     """Take a result off the wire and drop the client's reference to its future.
 
@@ -432,6 +444,35 @@ def distributed_covariance(client, kernel, hyperparameters,
     logger.debug("        gp2Scale covariance assembled after {} seconds.", time.time() - st)
     logger.debug("        gp2Scale covariance sparsity = {}.", float(K.nnz) / float(n1 * n2))
     return K
+
+
+def mask_parts(rows, cols, batch_size):
+    """The mask's pairs cut into parts of at most ``batch_size**2`` pairs: the ranges into the
+    pair arrays, and each part as a (2, m) index array, ready to scatter."""
+    part_ranges = ranges(len(rows), task_budget(0, batch_size, "blockwise"))
+    return part_ranges, [np.vstack([rows[a:b], cols[a:b]]) for a, b in part_ranges]
+
+
+def distributed_mask_values(client, kernel, hyperparameters, x_future, part_futures, part_ranges,
+                            args=None):
+    """The kernel at every pair of a mask, computed across the cluster: a 1-D array.
+
+    ``part_futures`` are the scattered parts of :py:func:`mask_parts`, which stay on their
+    workers across evaluations, and ``part_ranges`` their slices of the pair arrays.
+    ``x_future`` is the scattered point set. ``kernel`` is a
+    :py:class:`gpnova.SparseKernel`.
+    """
+    st = time.time()
+    worker = partial(mask_part_values, hyperparameters=hyperparameters, kernel=kernel, args=args)
+    futures = client.map(worker, part_futures, [x_future] * len(part_futures), pure=False)
+    where = {future.key: r for future, r in zip(futures, part_ranges)}
+    values = np.empty(part_ranges[-1][1])  # a mask is never empty: it holds the diagonal
+    for future, result in distributed.as_completed(futures, with_results=True):
+        a, b = where[future.key]
+        values[a:b] = _harvest((future, result))
+    logger.debug("        gp2Scale mask values ({} pairs, {} parts) after {} seconds.",
+                 len(values), len(part_futures), time.time() - st)
+    return values
 
 
 def stack_augmented_covariance(K, B, D):
