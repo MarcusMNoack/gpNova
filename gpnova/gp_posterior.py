@@ -119,10 +119,6 @@ class GPposterior:
         return self.likelihood.V
 
     @property
-    def gp2Scale(self):
-        return self.data.gp2Scale
-
-    @property
     def batch_size(self):
         return self.prior.batch_size
 
@@ -168,11 +164,11 @@ class GPposterior:
 
         The solve is dense whatever ``k`` is -- ``KV^-1`` is dense even when ``KV`` is not
         -- so chunking over prediction points is what keeps the intermediate at
-        (N x chunk) rather than (N x n_pred). ``k`` itself stays sparse throughout under
-        gp2Scale; only the chunk handed to the solver is densified.
+        (N x chunk) rather than (N x n_pred). A sparse ``k`` (gp2Scale, or a kernel returning a
+        sparse matrix) stays sparse throughout; only the chunk handed to the solver is densified.
         """
         n_pred = k.shape[1]
-        if chunk_size is None: chunk_size = n_pred if not self.gp2Scale else self.batch_size
+        if chunk_size is None: chunk_size = self.batch_size if issparse(self.K) else n_pred
         chunk_size = max(1, min(int(chunk_size), n_pred))
         product = np.empty((n_pred, n_pred))
         for start in range(0, n_pred, chunk_size):
@@ -190,7 +186,7 @@ class GPposterior:
             k_dense = self._dense(k)
             return np.einsum('ij,jk,ki->i', k_dense.T, self.KVinv, k_dense, optimize=True)
         n_pred = k.shape[1]
-        if chunk_size is None: chunk_size = n_pred if not self.gp2Scale else self.batch_size
+        if chunk_size is None: chunk_size = self.batch_size if issparse(self.K) else n_pred
         chunk_size = max(1, min(int(chunk_size), n_pred))
         diagonal = np.empty(n_pred)
         for start in range(0, n_pred, chunk_size):
@@ -344,9 +340,9 @@ class GPposterior:
                 v = np.array(np.diag(S))
         elif variance_only:
             S = None
-            v = np.diag(kk) - self._cross_solve_diagonal(k)
+            v = (kk.diagonal() if issparse(kk) else np.diag(kk)) - self._cross_solve_diagonal(k)
         else:
-            S = kk - self._cross_solve_product(k)
+            S = self._dense(kk) - self._cross_solve_product(k)
             v = np.array(np.diag(S))
         if np.any(v < -0.0001):
             warnings.warn(

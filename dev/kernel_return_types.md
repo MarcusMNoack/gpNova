@@ -21,7 +21,7 @@
 | `kernel(x1, x2, hps)` returns | Linear algebra | Status |
 |---|---|---|
 | `np.ndarray` | dense: Cholesky and the other dense modes | exists |
-| a `scipy.sparse` matrix, any format | sparse; converted to CSR once per evaluation | exists |
+| a `scipy.sparse` matrix, any format | sparse; converted to CSR once per evaluation | exists, with or without gp2Scale (2026-11-30) |
 | values on a fixed pattern (§4) | sparse; written into a stored CSR pattern, no conversion | new (§3.3.1) |
 | `LowRank(U, W)`, meaning U Wᵀ (§5) | Woodbury and the determinant lemma; K never formed | exists (`gpnova.LowRank`) |
 | `SparsePlusLowRank(S, LowRank(U, U))` (§6) | SPARKLE: sparse solves with S + V, Q × Q Woodbury correction | new (§3.3.3) |

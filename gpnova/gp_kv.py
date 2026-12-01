@@ -164,13 +164,17 @@ class GPkv:
         # and a kernel returning LowRank -- its own factor -- the low-rank mode, without a rank
         # to set and without forming K
         self.factor_kernel = isinstance(K, LowRank)
+        # a sparse K -- from gp2Scale's distributed assembly or from any kernel returning a
+        # scipy sparse matrix -- selects the sparse linear algebra; the solver is chosen per
+        # evaluation from N and the density, unless linalg_mode names one
+        self.sparse_K = issparse(K)
         if self.kronecker: self.mode = "kronecker"
         elif self.factor_kernel:
             if linalg_mode is not None and linalg_mode != "low_rank":
                 warnings.warn(f"The kernel returns a LowRank covariance, which selects the low-rank "
                               f"mode; linalg_mode={linalg_mode!r} is ignored.")
             self.mode = "low_rank"
-        elif self.gp2Scale: self.mode = self._set_gp2Scale_mode(K)
+        elif self.sparse_K: self.mode = self._select_sparse_mode(K)
         elif linalg_mode is not None: self.mode = linalg_mode
         else: self.mode = "Chol"
         self._refresh(rank_n_update=False)
@@ -206,10 +210,6 @@ class GPkv:
     @property
     def compute_device(self):
         return self.data.compute_device
-    
-    @property
-    def gp2Scale(self):
-        return self.data.gp2Scale
 
     @property
     def kronecker(self):
@@ -219,7 +219,8 @@ class GPkv:
         return self.prior.mean_columns(m)
     
     ##################################################################
-    def _set_gp2Scale_mode(self, KV):
+    def _select_sparse_mode(self, KV):
+        """The solver for a sparse K + V: ``linalg_mode`` if given, else from N and the density."""
         Ksparsity = float(KV.nnz) / float(len(self.x_data) ** 2)
         if self.linalg_mode is not None: mode = self.linalg_mode
         elif len(self.x_data) < 50001 and Ksparsity < 0.0001: mode = "sparseLU"
@@ -565,6 +566,7 @@ class GPkv:
             self.KV = KV
         elif self.mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
+            self.KV = KV   # kept so that the factor, which does not pickle, can be rebuilt on load
             self.LU_factor = calculate_sparse_LU_factor(KV, options=self.options)
         elif self.mode == "sparseMINRESpre":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
@@ -613,6 +615,7 @@ class GPkv:
             self.KV = KV
         elif self.mode == "sparseLU":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
+            self.KV = KV   # kept so that the factor, which does not pickle, can be rebuilt on load
             self.LU_factor = calculate_sparse_LU_factor(KV, options=self.options)
         elif self.mode == "sparseMINRESpre":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
@@ -658,8 +661,8 @@ class GPkv:
                 raise ValueError("linalg_mode 'low_rank' needs K and the noise vector V separately.")
             return self.low_rank_factorization(K, V).solve(y_mean).reshape(y_mean.shape)
         x0 = self._record_evaluation(KV, x0)
-        if self.gp2Scale:
-            mode = self._set_gp2Scale_mode(KV)
+        if self.sparse_K:
+            mode = self._select_sparse_mode(KV)
         else:
             mode = self.mode
         if mode in ("Chol", "CholInv"):
@@ -736,8 +739,8 @@ class GPkv:
         KV = self.addKV(K, V)
         x0 = self._record_evaluation(KV, x0)
         y_mean = self.y_data - self.mean_columns(m)
-        if self.gp2Scale:
-            mode = self._set_gp2Scale_mode(KV)
+        if self.sparse_K:
+            mode = self._select_sparse_mode(KV)
         else:
             mode = self.mode
         if mode in ("Chol", "CholInv"):
@@ -796,9 +799,7 @@ class GPkv:
             "V must be the noise variances, a vector with one entry per row of K"
         KV = K.copy()
         if issparse(K):
-            logger.debug("Evaluating K+V in gp2Scale")
             KV.setdiag(K.diagonal() + V)
-            logger.debug("K+V in gp2Scale Computed")
         else:
             np.fill_diagonal(KV, np.diag(K) + V)
         return KV
@@ -868,7 +869,8 @@ class GPkv:
             KVinv=self.KVinv,
             KV=self.KV,
             Chol_factor=self.Chol_factor,
-            LU_factor=self.LU_factor,
+            # scipy's SuperLU does not pickle; __setstate__ refactors self.KV instead
+            LU_factor=None,
             KVinvY=self.KVinvY,
             cached_solve=self.cached_solve,
             cached_precond=self.cached_precond,
@@ -884,6 +886,7 @@ class GPkv:
             Preconditioner_failure=self.Preconditioner_failure,
             low_rank_factor=self.low_rank_factor,
             factor_kernel=self.factor_kernel,
+            sparse_K=self.sparse_K,
             kronecker_factor=self.kronecker_factor,
             custom_obj=self.custom_obj,
             allowed_modes=self.allowed_modes,
@@ -898,6 +901,8 @@ class GPkv:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        if self.mode == "sparseLU" and self.KV is not None:
+            self.LU_factor = calculate_sparse_LU_factor(self.KV, options=self.options)
         # Defensive defaults for unpickling older saved states.
         for attr, default in (
             ("Preconditioner_factor", None),

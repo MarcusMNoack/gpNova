@@ -57,6 +57,17 @@ the method, as does an invalid ``burn_in``, ``break_condition`` or ``prior`` (we
 the guess from the bounds, ``True`` for all, ``False`` or ``None`` for none (``None`` used to mean the
 guess), or a boolean mask.
 
+A kernel returning a sparse matrix (scipy sparse matrix or array, any format) now gets the sparse linear
+algebra without ``gp2Scale``: K stays sparse (stored as CSR), the solver is chosen from N and the density unless
+``linalg_mode`` names one, data can be appended, and posterior variances work -- before, the gradient, the
+variances, appending and training failed, and the default mode turned K + V dense. Training with a sparse K is
+derivative-free, as under gp2Scale: ``mcmc`` is the default, ``bo`` is allowed, and any other method is
+switched to ``mcmc`` with a warning (under gp2Scale this used to happen without one). The likelihood gradient
+raises for a sparse K. A GP in ``linalg_mode="sparseLU"`` can now be pickled. The sparse LU factorization uses a
+symmetric ordering without pivoting, which K + V, positive definite, never needs: on a 2-D Wendland K + V with
+N = 40,000 the factorization is five times faster with half the fill-in (likelihood 4.3 s instead of 13 s), and
+a K + V that is not positive definite now raises ``NonPositiveDefiniteError`` instead of passing silently.
+
 A kernel can return :py:class:`gpnova.LowRank`, its feature matrices ``LowRank(phi(x1), phi(x2))`` with
 k(x1, x2) = phi(x1) phi(x2)^T, and the GP then selects the low-rank mode by itself, without a ``linalg_mode``:
 K is never formed, the likelihood stays exact (Woodbury identity and determinant lemma from phi), and the

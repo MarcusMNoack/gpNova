@@ -5550,8 +5550,9 @@ def test_default_trainer_is_local_with_restarts(monkeypatch):
     assert len(starts) == 1 and np.array_equal(starts[0], first)
 
 
-def test_default_trainer_is_local_except_under_gp2Scale(monkeypatch):
-    """Local, synchronous or asynchronous; under gp2Scale MCMC, without a warning."""
+def test_default_trainer_is_local_except_for_a_sparse_K(monkeypatch):
+    """Local, synchronous or asynchronous; with a sparse K (gp2Scale, or a kernel returning a
+    sparse matrix) MCMC, without a warning."""
     import gpnova.gp_training as training_module
     seen = []
     monkeypatch.setattr(training_module.GPtraining, "train",
@@ -5562,12 +5563,12 @@ def test_default_trainer_is_local_except_under_gp2Scale(monkeypatch):
     bounds = np.array([[0.01, 10.]] * 3)
     gp.train(hyperparameter_bounds=bounds)
     gp.train(hyperparameter_bounds=bounds, asynchronous=True, dask_client=object())
-    monkeypatch.setattr(type(gp), "gp2Scale", property(lambda self: True))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        gp.train(hyperparameter_bounds=bounds)
+        sparse_gp = _tiny_gp(kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse)
+        sparse_gp.train(hyperparameter_bounds=bounds)
     assert seen == ["local", "local", "mcmc"]
-    assert not any("Method switched" in str(w.message) for w in caught)
+    assert not any("switched to 'mcmc'" in str(w.message) for w in caught)
 
 
 def _rank5_kernel(x1, x2, h):
@@ -6953,7 +6954,7 @@ def test_gp2Scale_mode_selection_thresholds():
     gp = _tiny_gp()
     gp.data.gp2Scale = True
     dense_small = sparse.csr_matrix(np.ones((50, 50)))
-    assert gp.kv._set_gp2Scale_mode(dense_small) == "Chol"
+    assert gp.kv._select_sparse_mode(dense_small) == "Chol"
 
 
 ###########################################################################
@@ -7184,8 +7185,8 @@ def test_gp2Scale_mode_selection_covers_every_threshold():
     n = len(gp.x_data)
     very_sparse = sparse.eye(n, format="csr")
     dense_small = sparse.csr_matrix(np.ones((n, n)))
-    assert gp.kv._set_gp2Scale_mode(very_sparse) in ("sparseLU", "Chol", "sparseMINRES")
-    assert gp.kv._set_gp2Scale_mode(dense_small) == "Chol"
+    assert gp.kv._select_sparse_mode(very_sparse) in ("sparseLU", "Chol", "sparseMINRES")
+    assert gp.kv._select_sparse_mode(dense_small) == "Chol"
 
 
 def test_compute_new_KVinvY_uses_the_gp2Scale_mode(client):
@@ -7411,7 +7412,7 @@ def test_gp2Scale_mode_falls_through_to_sparse_minres():
     gp = _tiny_gp()
     gp.data.gp2Scale = True
     gp.data.x_data = np.zeros((3000, 1))          # large, and not sparse enough for LU
-    assert gp.kv._set_gp2Scale_mode(sparse.eye(3000, format="csr")) == "sparseMINRES"
+    assert gp.kv._select_sparse_mode(sparse.eye(3000, format="csr")) == "sparseMINRES"
 
 
 def test_bo_variance_floor_and_acquisition_without_a_gradient():
@@ -9022,3 +9023,95 @@ def test_low_rank_posterior_with_a_differently_factored_cross_covariance():
     for variance_only in (True, False):
         a = gp.posterior_covariance(xp, variance_only=variance_only)["v(x)"]
         assert np.allclose(a, ref.posterior_covariance(xp, variance_only=variance_only)["v(x)"], atol=1e-10)
+
+
+# =========================================================================
+# Kernels returning sparse matrices, without gp2Scale
+# =========================================================================
+
+def _sparse_wendland_csc(x1, x2, h):
+    return sparse.csc_matrix(wendland_anisotropic_gp2Scale_cpu_sparse(x1, x2, h))
+
+
+def _sparse_wendland_array(x1, x2, h):
+    return sparse.csr_array(wendland_anisotropic_gp2Scale_cpu_sparse(x1, x2, h))
+
+
+def _dense_wendland(x1, x2, h):
+    return wendland_anisotropic_gp2Scale_cpu_sparse(x1, x2, h).toarray()
+
+
+def test_sparse_kernel_selects_the_sparse_linear_algebra_and_equals_the_dense_gp():
+    """A kernel returning a sparse matrix, in any format, gets gp2Scale's linear algebra
+    without gp2Scale: K stays sparse (CSR), and every result is the dense GP's."""
+    import pickle
+    rng = np.random.default_rng(0)
+    n = 300
+    x = rng.random((n, 2))
+    y = np.sin(6 * x[:, 0]) * np.cos(3 * x[:, 1]) + 0.05 * rng.standard_normal(n)
+    xp = rng.random((12, 2))
+    h = np.array([1.0, 0.12, 0.15])
+    noise = np.full(n, 0.01)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ref = GP(x, y, h, noise_variances=noise, kernel_function=_dense_wendland)
+        gps = {name: GP(x, y, h, noise_variances=noise, kernel_function=kernel, linalg_mode=mode,
+                        gp2Scale_batch_size=5)          # chunks the posterior over prediction points
+               for name, kernel, mode in (("COO, default mode", wendland_anisotropic_gp2Scale_cpu_sparse, None),
+                                          ("CSC, sparseLU", _sparse_wendland_csc, "sparseLU"),
+                                          ("csr_array, sparseLU", _sparse_wendland_array, "sparseLU"))}
+    h2 = h * 1.1
+    for name, gp in gps.items():
+        assert sparse.issparse(gp.K) and gp.K.format == "csr" and gp.kv.sparse_K, name
+        assert gp.kv.mode == ("Chol" if "default" in name else "sparseLU"), name
+        assert np.isclose(gp.log_likelihood(), ref.log_likelihood(), rtol=1e-10), name
+        assert np.isclose(gp.log_likelihood(h2), ref.log_likelihood(h2), rtol=1e-10), name
+        for method, key, extra in (("posterior_mean", "m(x)", {}), ("posterior_mean", "m(x)", {"hyperparameters": h2}),
+                                   ("posterior_covariance", "v(x)", {"variance_only": True}),
+                                   ("posterior_covariance", "S", {}),
+                                   ("posterior_covariance", "v(x)", {"variance_only": True, "add_noise": True}),
+                                   ("posterior_mean_grad", "dm/dx", {})):
+            a, b = getattr(gp, method)(xp, **extra)[key], getattr(ref, method)(xp, **extra)[key]
+            assert np.allclose(a, b, rtol=1e-6, atol=1e-6), (name, method, extra)
+    gp = gps["CSC, sparseLU"]
+    # appending assembles sparse blocks; replacing recomputes; a pickle keeps the structure
+    x_new = np.array([[0.5, 0.5], [0.1, 0.9]])
+    for g in (gp, ref):
+        g.update_gp_data(x_new, np.array([0.1, -0.2]), noise_variances_new=np.array([0.01, 0.01]), append=True)
+    assert sparse.issparse(gp.K) and gp.K.shape == (302, 302)
+    assert np.isclose(gp.log_likelihood(), ref.log_likelihood(), rtol=1e-10)
+    for g in (gp, ref):
+        g.update_gp_data(x, y, noise_variances_new=noise, append=False)
+    assert np.isclose(gp.log_likelihood(), ref.log_likelihood(), rtol=1e-10)
+    restored = pickle.loads(pickle.dumps(gp))
+    assert restored.kv.sparse_K and np.isclose(restored.log_likelihood(), gp.log_likelihood())
+
+
+def test_sparse_kernel_trains_derivative_free():
+    rng = np.random.default_rng(1)
+    x = rng.random((150, 2))
+    y = np.sin(5 * x[:, 0]) + 0.05 * rng.standard_normal(150)
+    bounds = np.array([[0.1, 5.], [0.05, 0.4], [0.05, 0.4]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, np.array([1.0, 0.1, 0.1]), noise_variances=np.full(150, 0.01),
+                kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse, linalg_mode="sparseLU")
+    with pytest.raises(Exception, match="not available for a sparse K"):
+        gp.marginal_likelihood.neg_log_likelihood_gradient()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gp.train(hyperparameter_bounds=bounds, method="local", max_iter=30, mcmc_args={"seed": 0})
+    assert any("method='local' switched to 'mcmc'" in str(w.message) for w in caught)
+    assert gp.mcmc_info is not None and np.all((gp.hyperparameters >= bounds[:, 0]) & (gp.hyperparameters <= bounds[:, 1]))
+
+
+def test_sparse_lu_factor_needs_and_checks_positive_definiteness():
+    """No pivoting with a symmetric ordering: exact for K + V, and a matrix that is not positive
+    definite is reported instead of being hidden by |diag(U)| in the log-determinant."""
+    from gpnova.gp_lin_alg import calculate_sparse_LU_factor, calculate_LU_logdet, NonPositiveDefiniteError
+    spd = sparse.csr_matrix(np.array([[2., 1, 0], [1, 2, 1], [0, 1, 2]]))
+    assert np.isclose(calculate_LU_logdet(calculate_sparse_LU_factor(spd)), np.linalg.slogdet(spd.toarray())[1])
+    with pytest.raises(NonPositiveDefiniteError, match="non-positive pivot"):
+        calculate_sparse_LU_factor(sparse.csr_matrix(np.array([[1., 2], [2, 1]])))
+    with pytest.raises(NonPositiveDefiniteError, match="singular"):
+        calculate_sparse_LU_factor(sparse.csr_matrix(np.zeros((2, 2))))

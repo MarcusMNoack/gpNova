@@ -4,6 +4,7 @@ import numpy as np
 from loguru import logger
 from distributed import Client
 from scipy.stats import norm
+from scipy.sparse import issparse
 from .gp_prior import GPprior
 from .gp_data import GPdata
 from .gp_marginal_likelihood import GPMarginalLikelihood
@@ -139,7 +140,7 @@ class GP:
         See :py:mod:`gpnova.kernels` for those, their support-aware sparse variants, and the
         other built-in kernels.
         The output is a matrix, an N1 x N2 numpy array, or a structure that selects the linear
-        algebra: a scipy sparse matrix (gp2Scale), a list of factors
+        algebra: a scipy sparse matrix or array, in any format, a list of factors
         (``multi_task_mode='kronecker'``, see there), or a :py:class:`gpnova.LowRank`.
         A kernel of finite rank r that returns ``LowRank(phi(x1), phi(x2))``, with phi its
         (len(x), r) features, puts the GP in the low-rank mode by itself: K is never formed,
@@ -149,6 +150,11 @@ class GP:
         structure is ignored with a warning. :py:class:`gpnova.kernels.FourierKernel` is such a
         kernel. The kernel must return the same structure every time, and phi(x) phi(x)^T for
         the data (the same factor on both sides). Not with gp2Scale.
+        A kernel returning a sparse matrix gets the sparse linear algebra of gp2Scale on one
+        node, without ``gp2Scale``: K stays sparse (stored as CSR), the solver is chosen from N
+        and the density unless ``linalg_mode`` names one (``"sparseLU"``, ``"sparseMINRES"``,
+        ...), and training is derivative-free, as under gp2Scale (``method`` ``'mcmc'``, the
+        default then, or ``'bo'``). ``gp2Scale`` adds the distributed computation of K.
         This callable receives the full hyperparameter vector but must only use
         the indices reserved for the kernel (disjoint from mean and noise indices).
     kernel_function_grad : Callable, optional
@@ -1059,7 +1065,9 @@ class GP:
             The callable gets a :py:class:`gpnova.GP` instance and has to return a 1d np.ndarray of hyperparameters.
             The default, None, is ``local`` -- a gradient-based optimization from ``n_restarts``
             starting points, keeping the best, also with ``asynchronous=True`` -- or ``mcmc``
-            under gp2Scale. Use ``mcmc`` when the uncertainty of the hyperparameters is
+            for a sparse K (gp2Scale, or a kernel returning a sparse matrix), where training is
+            derivative-free and any method but ``'bo'`` is switched to ``'mcmc'`` with a warning.
+            Use ``mcmc`` when the uncertainty of the hyperparameters is
             of interest, not just a point estimate.
             If method = ``mcmc``,
             the attribute :py:attr:`gpnova.GP.mcmc_info` is updated and contains convergence and distribution information
@@ -1272,10 +1280,12 @@ class GP:
         # validated whatever the method, so a misspelled key fails here, before any work
         mcmc_args = resolve_mcmc_args(mcmc_args)
         # The default: local optimization with restarts -- measured, as accurate as MCMC on
-        # held-out data and 2-4x faster -- synchronous or asynchronous, except under gp2Scale,
-        # whose stochastic log-determinant needs a method that tolerates noise.
+        # held-out data and 2-4x faster -- synchronous or asynchronous, except for a sparse K
+        # (gp2Scale, or a kernel returning a sparse matrix): training is then derivative-free,
+        # and its stochastic log-determinant needs a method that tolerates noise.
+        sparse_K = issparse(self.K)
         if method is None:
-            method = "mcmc" if self.gp2Scale else "local"
+            method = "mcmc" if sparse_K else "local"
 
         #gp2Scale checks
         # This must stay ahead of the method checks below: gp2Scale already owns the Dask
@@ -1290,8 +1300,9 @@ class GP:
         # truncated solve are precisely the expensive, noisy, gradient-free regime that
         # Bayesian optimization of the hyperparameters is meant for, so forcing it to MCMC
         # would rule the method out exactly where it is most useful.
-        if self.gp2Scale and method not in ('mcmc', 'bo'):  # pragma: no cover
-            warnings.warn("gp2Scale enabled. Method switched to MCMC!")
+        if sparse_K and method not in ('mcmc', 'bo'):
+            warnings.warn(f"With a sparse K (gp2Scale, or a kernel returning a sparse matrix) training is "
+                          f"derivative-free, with method 'mcmc' or 'bo'; method={method!r} switched to 'mcmc'.")
             method = 'mcmc'
 
         #async checks

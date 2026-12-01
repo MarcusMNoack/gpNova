@@ -54,10 +54,6 @@ class GPMarginalLikelihood:
         return self.data.gradient_per_direction
 
     @property
-    def gp2Scale(self):
-        return self.data.gp2Scale
-
-    @property
     def compute_device(self):
         return self.data.compute_device
 
@@ -283,7 +279,9 @@ class GPMarginalLikelihood:
         Gradient of the negative log marginal likelihood : np.ndarray
         """
         if self.kronecker: return self._kronecker_neg_log_likelihood_gradient(hyperparameters)
-        if self.gp2Scale: raise Exception("Can't compute neg_log_likelihood_gradient for gp2Scale")
+        if sparse.issparse(self.K):
+            raise Exception("The likelihood gradient is not available for a sparse K (gp2Scale, or a kernel "
+                            "returning a sparse matrix): train with method='mcmc' or 'bo', which need none.")
         if isinstance(self.K, LowRank): return self._low_rank_neg_log_likelihood_gradient(hyperparameters, component)
         dK_dH = None
         # "low_rank": every solve below goes through the Woodbury factorization, O(N^2 r) per

@@ -5,6 +5,7 @@ from .kernels import *
 from .gp2Scale_covariance import (distributed_covariance, stack_augmented_covariance,
                                   should_distribute, _as_csr)
 from loguru import logger
+from scipy.sparse import issparse
 from .covariances import LowRank
 warnings.simplefilter("once", UserWarning)
 
@@ -245,13 +246,16 @@ class GPprior:
         return self.compute_covariances(self.x_data, x_pred, hyperparameters)
 
     def compute_covariances(self, x1, x2, hps):
-        """computes the covariances via k(x,x')"""
+        """computes the covariances via k(x,x'); a sparse result in any format comes back as CSR"""
         if self.k_n_params == 3:
-            return self.kernel(x1, x2, hps)
+            k = self.kernel(x1, x2, hps)
         elif self.k_n_params == 4:
-            return self.kernel(x1, x2, hps, self.args)
+            k = self.kernel(x1, x2, hps, self.args)
         else:
             raise Exception("No valid kernel function signature")
+        # CSR is what the sparse linear algebra, row slicing and the posterior's chunking work on
+        if issparse(k) and k.format != "csr": k = k.tocsr()
+        return k
 
     def compute_mean(self, x, hyperparameters):
         """The prior mean at the points ``x``, checked: every caller -- the prior, training at
@@ -434,6 +438,9 @@ class GPprior:
             finally:
                 x_new_future.release()
             K = stack_augmented_covariance(self.K, B, D)
+        elif issparse(self.K):
+            K = stack_augmented_covariance(self.K, self.compute_covariances(x_old, x_new, hyperparameters),
+                                           self.compute_covariances(x_new, x_new, hyperparameters))
         elif isinstance(self.K, LowRank):
             # the kernel's factor for all points: O(N r), less than the refactorization that follows
             K = self.compute_covariances(self.x_data, self.x_data, hyperparameters)
@@ -489,7 +496,7 @@ class GPprior:
         # more than the kernel call. Measured, a 10 000 x 2 cross-covariance took 0.83 ms
         # in one call against 1.8 s spread over 1000 dask tasks of 20 entries each.
         # `_as_csr` because everything downstream assumes gp2Scale's K is sparse --
-        # GPkv._set_gp2Scale_mode reads KV.nnz, which a dense array does not have. A
+        # GPkv._select_sparse_mode reads KV.nnz, which a dense array does not have. A
         # support-aware kernel already returns sparse and passes straight through.
         if not should_distribute(len(x1), len(x2), self.batch_size,
                                  self.gp2Scale_distribution):
