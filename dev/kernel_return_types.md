@@ -6,7 +6,7 @@
 
 1. **The kernel's return type selects the linear algebra** (decided 2026-11-30). gpNova does not guess a structure from values, and `linalg_mode` only chooses among solvers for the structure the kernel declares. Kronecker mode already works this way: a list of factors selects it.
 2. **The mask: gpNova builds it once and evaluates the kernel only on it** (revised 2026-12-01). With `gp2Scale=True` and `gp2Scale_mask=True`, gpNova computes the sparsity pattern (the mask) from the support a `SparseKernel` describes, keeps it, and asks the kernel for values at the mask's entries only, as a 1-D array. The kernel never sees the mask or how K is assembled; the caller knows where every value goes. The result is a CSR matrix, so the linear algebra downstream is the existing sparse path (§4).
-3. **The support is the user's responsibility** (decided 2026-11-30, revised 2026-12-01). A custom `SparseKernel` states its support at the worst case: a scalar radius, a radius function over the domain, or the mask itself (§4.1). Only the default Wendland kernel gets its radius from the hyperparameter bounds.
+3. **The support is the user's responsibility** (decided 2026-11-30, revised 2026-12-01). A custom `SparseKernel` states its support at the worst case: a scalar radius, a radius function over the domain, or a support function (§4.1). Only the default Wendland kernel gets its radius from the hyperparameter bounds.
 4. **A low-rank kernel returns its factor, not an operator** (§5).
 5. **K is stored in full; only the upper triangle is evaluated** (revised 2026-12-01; on 2026-11-30 the plan was to store the triangle). The mask holds the pairs with row ≤ column; their values are mirrored into the full CSR matrix through an index map built with the mask: half the kernel evaluations, and no consumer of K has to know about symmetry (§4.3).
 6. **The `gp2Scale` flag stays, redefined** (decided 2026-12-01): the umbrella for the mask, sparse kernels and distributed computation; it acts at construction only, and nothing downstream reads it (§4.4; roadmap §3.3.5). A wrapper class replacing the flag was considered the same day and dropped.
@@ -42,9 +42,9 @@ A user who wants the mask passes a `SparseKernel` as the kernel and sets `gp2Sca
 - **The support, one of:**
   - a **scalar support radius**,
   - a **support radius function over the domain**, `support_radius(x)`, one radius per point (non-stationary kernels; per-dimension radii for anisotropy are a rescaling of the coordinates),
-  - **the mask itself**, as index pairs (i, j) of the training data.
+  - a **support function**, `support(x1, x2) -> (i, j)`, the pairs that can be nonzero, for supports that are not balls (SLE's landmark overlap, non-Euclidean inputs).
 
-The radius, scalar or function, is the worst case, the largest support at any hyperparameters the GP will be evaluated at; the user is responsible for it (§4.5). With a radius, gpNova builds the mask with a KD-tree (§4.2); the same helper is public, so a user can build a mask with it and pass that. A `SparseKernel` without a kernel function, or without one of the three supports, raises with `gp2Scale_mask=True`, and the message says what is missing.
+Each of them is the worst case, the largest support at any hyperparameters the GP will be evaluated at; the user is responsible for it (§4.5), and no separate worst-case hyperparameter vector is needed. Each also works for any pair of point sets, so the same support serves the training data, appends and prediction points. A mask given directly as index pairs was considered and dropped (2026-12-01): it covers the training data only, so the posterior and appends would have had nothing to go on. With a radius, gpNova builds the mask with a KD-tree (§4.2); the helper is public. A `SparseKernel` without a kernel function, or without one of the three supports, raises with `gp2Scale_mask=True`, and the message says what is missing.
 
 **Non-stationary kernels** are fine; what the mask needs is monotonicity in the hyperparameters, so that the worst-case support contains every other. gpNova warns once, with `gp2Scale_mask=True` and a custom kernel, that a sparse custom kernel may be non-stationary but must be monotonic.
 
@@ -52,9 +52,13 @@ The radius, scalar or function, is the worst case, the largest support at any hy
 
 **Flags.** `gp2Scale_mask` defaults to False. `gp2Scale_mask=True` without `gp2Scale=True` warns, and neither is active.
 
+**A `SparseKernel` without the mask** (`gp2Scale_mask=False`): its radius or support function is ignored, with a warning. It then evaluates the paired kernel on all pairs, row block by row block, drops the zeros, and returns a CSR matrix, so it runs on the existing sparse path (§3). That costs N² kernel evaluations, and a kernel that is not actually sparse ends up as a dense matrix stored in CSR, which is slower and larger than the dense path; the docs say so. Dropping zeros is right here, where the structure is rebuilt at every evaluation; on the mask it would be wrong (§4.3, kept zeros).
+
 ### 4.2 Building the mask: KD-tree, no Gram matrix
 
-No kernel values are needed to build the mask, and the full Gram matrix is never computed. With a scalar radius r, the mask is the pairs with distance ≤ r. With a radius function, `query_ball_point` takes one radius per point: querying every point with its own rᵢ and adding the mirrored pairs gives exactly the pairs with d ≤ max(rᵢ, rⱼ), which contains the support of any kernel whose pair support is a ball no larger than that; a tighter rule is a filter afterwards. Supports that are not balls (SLE's landmark overlap, non-Euclidean inputs) are passed as a mask.
+No kernel values are needed to build the mask, and the full Gram matrix is never computed. With a scalar radius r, the mask is the pairs with distance ≤ r. With a radius function, `query_ball_point` takes one radius per point: querying every point with its own rᵢ and adding the mirrored pairs gives exactly the pairs with d ≤ max(rᵢ, rⱼ), which contains the support of any kernel whose pair support is a ball no larger than that; a tighter rule is a filter afterwards. Supports that are not balls (SLE's landmark overlap, non-Euclidean inputs) come as a support function, which gpNova calls instead.
+
+The KD-tree (`scipy.spatial.cKDTree`) is the fastest general tool we have for this. For a scalar radius, `query_pairs` returns the pairs as one array; the per-point query returns Python lists, which may need a compiled or chunked path at 10⁶ points. A uniform grid of cells (cell lists) can beat it in 2-D and 3-D with near-uniform data; worth measuring, not assuming.
 
 ### 4.3 Storage: one data vector, full CSR
 
@@ -87,10 +91,10 @@ The mask's size is known before any values are computed (12 bytes per stored ent
 
 The mask is valid only while the worst-case support contains the support at the hyperparameters in use.
 
-- **Custom kernels:** the radius or mask the user gives is the contract; gpNova cannot check it. A wrong radius silently drops covariance entries and so changes the model. For a non-stationary kernel whose radius depends on basis-function weights of either sign, no worst case exists; such a kernel has to be parametrized monotonically (nonnegative weights, as `dev/compact_nonstationary_kernels.md` §9 recommends).
+- **Custom kernels:** the radius or support function the user gives is the contract; gpNova cannot check it. A wrong radius silently drops covariance entries and so changes the model. For a non-stationary kernel whose radius depends on basis-function weights of either sign, no worst case exists; such a kernel has to be parametrized monotonically (nonnegative weights, as `dev/compact_nonstationary_kernels.md` §9 recommends).
 - **Default Wendland:** the radius is a hyperparameter, so gpNova can check it: a radius beyond the bound the mask was built for (`set_hyperparameters`, a posterior call with explicit hyperparameters) rebuilds the mask with a warning.
 - **Appended data:** extend the mask with the pairs between old and new points and among the new points, the analogue of today's rank-n update.
-- **Prediction points:** the pairs between data and prediction points, from the same support, then paired values; the cross-covariance comes back sparse, as now.
+- **Prediction points:** the pairs between data and prediction points, from the same radius or support function, then paired values; the cross-covariance comes back sparse, as now.
 - **Optional verification** for tests: the support at the current hyperparameters must be a subset of the mask.
 
 ### 4.6 The cost of the worst case
@@ -126,12 +130,11 @@ An operator-like interface does fit the other half of §3.2.1: kernels that are 
 
 ## 7. Open questions
 
-1. **Prediction and appends with a mask given directly.** A mask of index pairs covers the training data only; the posterior's cross-covariance and an append need the pairs for new points. Either such a kernel also gives a support function `support(x1, x2) -> (i, j)` (SLE has one: landmark overlap), or the posterior and appends raise.
-2. **A `SparseKernel` without `gp2Scale_mask`.** Called as an ordinary kernel, it could return a CSR matrix built from its support and paired values, so it would work on the existing sparse path too; with only a mask, it cannot.
+None at present.
 
 Tabled (2026-11-30): **the round trip through the host.** The kernel's values come back from the GPU to the host, and imate copies K to its GPUs again for the log-determinant. This is fine in practice: imate's GPUs are not the ones that assemble K, so the matrix has to move between them anyway. gpNova's own SLQ (roadmap §6.1) would change this only if assembly and log-determinant shared GPUs.
 
-Settled (2026-12-01): the mask is built and kept by gpNova, not by the kernel (replaces the kernel object holding the pattern, and the `pattern=` argument and `options.sparsity` of 2026-11-30); the kernel returns values at the mask's entries only; the support comes as a scalar radius, a radius function or the mask; the `gp2Scale` flag stays; full storage with upper-triangle evaluation.
+Settled (2026-12-01): the mask is built and kept by gpNova, not by the kernel (replaces the kernel object holding the pattern, and the `pattern=` argument and `options.sparsity` of 2026-11-30); the kernel returns values at the mask's entries only; the support comes as a scalar radius, a radius function or a support function, each of them the worst case (a mask given directly was dropped: it covers no new points); a `SparseKernel` without the mask ignores its support with a warning, evaluates all pairs and drops zeros; the `gp2Scale` flag stays; full storage with upper-triangle evaluation.
 
 ## 8. Order of work
 
