@@ -1440,6 +1440,23 @@ def _import_imate_logdet():
     return imate_logdet
 
 
+def _jacobi_scaled(KV):
+    """(D^-1/2 KV D^-1/2, sum(log d)) for D = diag(KV): log|KV| = log|A| + sum(log d), exactly.
+
+    A shares KV's index arrays; only its values are new (one array of nnz). A diagonal that is
+    not positive (KV not positive definite) is left to fail where it would without scaling:
+    KV is returned unchanged, with shift 0.
+    """
+    KV = KV.tocsr()
+    d = np.asarray(KV.diagonal(), dtype=float)
+    if not np.all(d > 0): return KV, 0.0
+    s = 1.0 / np.sqrt(d)
+    data = KV.data * np.repeat(s, np.diff(KV.indptr))
+    data *= s[KV.indices]
+    A = sparse.csr_matrix((data, KV.indices, KV.indptr), shape=KV.shape)
+    return A, float(np.sum(np.log(d)))
+
+
 def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
     """Estimate log|det KV| for a sparse matrix via stochastic Lanczos quadrature (imate).
 
@@ -1490,6 +1507,11 @@ def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
     if error_atol is None and error_rtol is None: error_rtol = 0.01
     error_atol = 0.0 if error_atol is None else float(error_atol)
 
+    # Jacobi scaling: imate estimates log|A|, A = D^-1/2 KV D^-1/2 with a unit diagonal, and the
+    # exact sum(log d) is added back. The identity is exact; the Lanczos quadrature's bias shrinks
+    # with the spread of the diagonal it no longer sees (roadmap 3.2.10).
+    KV, shift = _jacobi_scaled(KV) if settings.jacobi else (KV, 0.0)
+
     # A relative target is never passed to imate: it stops sampling once its error is below
     # max(error_atol, error_rtol * mean) -- the signed mean, not |mean| (imate <= 0.29.11,
     # convergence_tools.cpp) -- so for a negative log-determinant, the common case, a
@@ -1501,13 +1523,15 @@ def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
         pilot = imate_logdet(KV, method='slq', min_num_samples=min_num_samples,
                              max_num_samples=min_num_samples, lanczos_degree=lanczos_degree,
                              gpu=gpu, plot=False, verbose=False, orthogonalize=0)
-        error_atol = max(error_atol, float(error_rtol) * abs(float(pilot)))
+        # relative to log|KV| itself, not to the smaller log|A|, which would tighten the target
+        error_atol = max(error_atol, float(error_rtol) * abs(float(pilot) + shift))
 
     logdet, info_slq = imate_logdet(KV, method='slq', min_num_samples=min_num_samples,
                                     max_num_samples=max_num_samples,
                                     lanczos_degree=lanczos_degree, error_atol=error_atol,
                                     error_rtol=0.0, gpu=gpu,
                                     return_info=True, plot=False, verbose=verbose, orthogonalize=0)
+    logdet = logdet + shift
     logger.debug("Stochastic Lanczos logdet() compute time: {} seconds", time.time() - st)
     if print_info: logger.debug(info_slq)
     assert np.isscalar(logdet), "stochastic logdet result must be scalar"
@@ -1530,6 +1554,7 @@ def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
                 "num_samples_used": n_used,
                 "absolute_error": float(info_slq["error"]["absolute_error"]),
                 "relative_error": float(info_slq["error"]["relative_error"]),
+                "jacobi_shift": shift,   # sum(log diag(KV)), exact; 0.0 without scaling
             })
         except Exception:  # pragma: no cover
             info_out.update({"variance": None})

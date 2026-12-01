@@ -35,7 +35,7 @@ kernel must be monotonic in its hyperparameters. Without a kernel, the default i
 with the upper bounds of its length scales as the radius, which needs the new ``hyperparameter_bounds`` argument
 of :py:class:`gpnova.GP` (also the default bounds of :py:meth:`gpnova.GP.train`); training with other bounds
 rebuilds the mask, and length scales beyond the radius grow it with a warning. With a ``dask_client``, the mask's pairs
-are cut into parts of ``gp2Scale_batch_size**2`` pairs, scattered once and kept on the workers, so each evaluation
+are cut into parts of ``gp2Scale_batch_size`` pairs, scattered once and kept on the workers, so each evaluation
 sends only the hyperparameters and gets one value vector back per part. An append evaluates only the new pairs; a mask that fits in one part, or a GP
 without a client, is computed on the host. :py:func:`gpnova.distance_support` is the KD-tree search, public.
 
@@ -46,6 +46,13 @@ the determinant lemma, exact whenever the sparse solver is. A :py:class:`gpnova.
 ``features(x, hps)``, with and without ``gp2Scale_mask``. Training is derivative-free, as for any sparse K. The
 solves with S + V take the sparse modes' paths: the cached, lazily built preconditioner and warm starts from the
 previous solutions (``options.krylov.warm_start``), with the same drift checks.
+
+The stochastic log-determinant is Jacobi-scaled (``options.logdet.jacobi``, on by default): imate estimates log|A| for
+A = D^-1/2 (K+V) D^-1/2 with D = diag(K+V), and the exact sum(log D) is added back. The identity is exact; it removes
+much of the Lanczos quadrature's systematic error when the diagonal spreads (a signal variance varying over the
+inputs, heteroscedastic noise), an error the estimator's reported variance does not contain. The default Lanczos degree is now 50 (was 20), which
+makes each estimate about 2.5 times slower: at 20 the quadrature's bias was several probe standard deviations in every
+case measured, at 50 within one.
 
 Modules: ``gpnova.kernels`` holds all kernels, :py:class:`gpnova.SparseKernel` included; ``gpnova.covariances`` the
 structures a kernel returns (:py:class:`gpnova.LowRank`); ``gpnova.gp2Scale`` (was ``gpnova.gp2Scale_covariance``)

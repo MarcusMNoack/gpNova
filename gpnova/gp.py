@@ -135,9 +135,11 @@ class GP:
         only be used for tests and in the simplest of cases.
         If ``gp2Scale`` is enabled, the default changes to a compactly supported anisotropic
         Wendland kernel instead -- compact support is what makes the covariance matrix sparse.
-        Which one is used depends on ``compute_device``:
-        :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu` or
-        :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_gpu`.
+        Without ``gp2Scale_mask`` it is evaluated on whole blocks, and which one is used depends
+        on ``compute_device``: :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu` or
+        :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_gpu`. With ``gp2Scale_mask`` it is
+        the paired :py:func:`gpnova.kernels.wendland_anisotropic_paired` in a
+        :py:class:`gpnova.SparseKernel`, evaluated only on the mask (see ``gp2Scale_mask``).
         See :py:mod:`gpnova.kernels` for those, their support-aware sparse variants, and the
         other built-in kernels.
         The output is a matrix, an N1 x N2 numpy array, or a structure that selects the linear
@@ -234,13 +236,15 @@ class GP:
         The same rules regarding ``gradient_per_direction`` as for the kernel definition apply here.
         That means the function will have an additional ``direction`` parameter.
     gp2Scale: bool, optional
-        Turns on gp2Scale. This will distribute the covariance computations across multiple workers.
-        This is an advanced feature for HPC GPs up to 10
-        million data points. If gp2Scale is used, the default kernel is an anisotropic
-        Wendland kernel which is compactly supported. There are a few
-        things to consider (read on); this is an advanced option.
-        If no kernel is provided, the ``compute_device`` option should be revisited.
-        The default kernel will use the specified device to compute covariances.
+        Turns on gp2Scale: sparse covariances from compactly supported kernels, optionally on a
+        mask (``gp2Scale_mask``), computed across the workers of a ``dask_client``. This is an
+        advanced feature for HPC GPs up to 10 million data points. The default kernel is then
+        an anisotropic Wendland kernel, which is compactly supported: signal variance first, then
+        one length scale per dimension, which is also the semi-axis of its support. Without the
+        mask it is :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu` or ``_gpu``,
+        following ``compute_device``; with the mask the paired version (see ``gp2Scale_mask``).
+        Without the mask, a local client is created when none is given. The linear algebra
+        follows K's structure, not this flag: a sparse K is solved sparsely with or without it.
         The default is False.
     gp2Scale_batch_size : int, optional
         How finely the covariance is cut up for distributed computing in gp2Scale.
@@ -280,6 +284,15 @@ class GP:
         ``gp2Scale_distribution`` says, with the strip width taken from the budget above.
         Blocking a tall thin matrix multiplies the task count without reducing per-task
         memory, since the long axis has to be traversed either way.
+
+        **With** ``gp2Scale_mask`` it means something simpler: the **length of the value vector
+        one worker computes**. The mask's upper-triangle pairs are one long array, cut into
+        contiguous parts of ``gp2Scale_batch_size`` pairs; each part is a task, scattered once
+        with the mask and kept on its worker. A mask of at most ``gp2Scale_batch_size`` pairs,
+        and an append adding at most that many, are computed on the host. The default of 10 000
+        is small for this meaning: at N = 1e6 and 25 upper-triangle pairs per point it makes
+        2 500 tasks; parts of 1e6 to 1e7 pairs (8 to 80 MB of values) are a better start.
+        ``gp2Scale_distribution`` does not apply to the mask.
     gp2Scale_distribution : str, optional
         How the covariance computation is cut across the workers in gp2Scale.
         ``"blockwise"`` (default) sends (row block, column block) pairs and, for the
@@ -297,16 +310,21 @@ class GP:
         kernel is then evaluated at the mask's entries only (the upper triangle, mirrored),
         and never on the full Gram matrix. The kernel must be a
         :py:class:`gpnova.SparseKernel` with a support (a support radius or a support
-        function), or None for the default: the anisotropic Wendland kernel, whose support
-        radius is the upper bound of its length scales, so ``hyperparameter_bounds`` are
-        required then; training with other bounds rebuilds the mask. A custom kernel's support
-        is the user's responsibility and must be the worst case: the kernel must be monotonic
-        in its hyperparameters (it may be non-stationary). With a ``dask_client``, the
-        mask's pairs are cut into parts of ``gp2Scale_batch_size**2`` pairs, scattered once
-        and kept on the workers, so each evaluation sends only the hyperparameters; a mask
-        that fits in one part, or a GP without a client, is computed on the host (no local
-        client is created for the mask). Without ``gp2Scale`` it warns and is inactive.
-        The default is False.
+        function), or None for the default: the paired anisotropic Wendland kernel, whose
+        support is an axis-aligned ellipsoid around each point with the length scales as
+        semi-axes. Its mask is built at the upper bounds of the length scales, so
+        ``hyperparameter_bounds`` are required then: the coordinates are divided by those
+        bounds, which turns every ellipsoid into a unit ball, and a KD-tree finds every pair
+        within distance 1 (:py:func:`gpnova.distance_support`) -- no kernel value is computed.
+        Training with other bounds rebuilds the mask, and length scales beyond them (for
+        example through ``set_hyperparameters``) grow it, with a warning. A custom kernel's
+        support is the user's responsibility and must be the worst case: the kernel must be
+        monotonic in its hyperparameters (it may be non-stationary). With a ``dask_client``,
+        the mask's pairs are cut into parts of ``gp2Scale_batch_size`` pairs (see there),
+        scattered once and kept on the workers, so each evaluation sends only the
+        hyperparameters; a mask that fits in one part, or a GP without a client, is computed on
+        the host (no local client is created for the mask). Without ``gp2Scale`` it warns and
+        is inactive. The default is False.
     hyperparameter_bounds : np.ndarray, optional
         Bounds (H x 2) on the hyperparameters, the default for :py:meth:`train` when it gets
         none. Required for ``gp2Scale_mask`` with the default kernel, whose support radius
@@ -1107,8 +1125,8 @@ class GP:
         ----------
         hyperparameter_bounds : np.ndarray, optional
             A 2d numpy array of shape (N x 2), where N is the number of hyperparameters.
-            The default means inferring the bounds from the communicated dataset.
-            This only works for the default kernel.
+            The default means inferring the bounds from the communicated dataset or using bounds provided at initialization.
+            Inferring bounds from dataset only works for the default kernel.
         objective_function : callable, optional
             The function that will be MINIMIZED for training the GP. The form of the function is f(hyperparameters=hps)
             and returns a scalar. This function can be used to train via non-standard user-defined objectives.

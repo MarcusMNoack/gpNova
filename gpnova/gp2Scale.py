@@ -36,8 +36,8 @@ Two ways of cutting the work across the cluster are available, chosen with
 
 A third way serves the mask (``gp2Scale_mask``, see below), and is the
 only one used with it: :py:func:`distributed_mask_values`. The mask's upper-triangle pairs are
-one long 1-D array, cut into contiguous parts of ``batch_size**2`` pairs -- the block-wise
-budget. The parts are scattered once, when the mask is built, and stay on their workers; per
+one long 1-D array, cut into contiguous parts of ``batch_size`` pairs: ``gp2Scale_batch_size``
+is the length of the value vector one worker computes. The parts are scattered once, when the mask is built, and stay on their workers; per
 evaluation only the hyperparameters go out, and each part returns one value vector, written
 into its slice of the result. There is no COO, no sort and no assembly beyond that.
 
@@ -461,9 +461,9 @@ def distributed_covariance(client, kernel, hyperparameters,
 
 
 def mask_parts(rows, cols, batch_size):
-    """The mask's pairs cut into parts of at most ``batch_size**2`` pairs: the ranges into the
+    """The mask's pairs cut into parts of at most ``batch_size`` pairs: the ranges into the
     pair arrays, and each part as a (2, m) index array, ready to scatter."""
-    part_ranges = ranges(len(rows), task_budget(0, batch_size, "blockwise"))
+    part_ranges = ranges(len(rows), batch_size)
     return part_ranges, [np.vstack([rows[a:b], cols[a:b]]) for a, b in part_ranges]
 
 
@@ -722,7 +722,7 @@ class GP2Scale:
         """K on the mask: the paired kernel at the mask's upper-triangle pairs, mirrored into
         the CSR structure computed once with the mask. Every caller passes the current x_data.
 
-        With a dask client and more pairs than one task's budget (batch_size**2), the pairs are
+        With a dask client and more pairs than one part holds (batch_size), the pairs are
         cut into parts, scattered with x once per mask and kept on the workers; each evaluation
         sends only the hyperparameters. Otherwise the host computes them."""
         self._check_mask_radius(hyperparameters)
@@ -732,7 +732,7 @@ class GP2Scale:
             logger.debug("gp2Scale mask built: {} points, {} stored entries ({:.1f} per row)",
                          len(x), self.mask.nnz, self.mask.nnz / max(len(x), 1))
         rows, cols = self.mask.rows, self.mask.cols
-        if self.client is not None and len(rows) > self.batch_size ** 2:
+        if self.client is not None and len(rows) > self.batch_size:
             if self._mask_futures is None:
                 part_ranges, parts = mask_parts(rows, cols, self.batch_size)
                 # a list scatters element-wise: the parts are spread over the workers, x is broadcast
@@ -751,7 +751,7 @@ class GP2Scale:
         mask is extended by the new pairs (its CSR structure is re-sorted, without kernel values).
 
         Everything is recomputed instead when K is not on the current mask (the mask was rebuilt
-        for a new radius since K was computed), or when the new pairs exceed one task's budget
+        for a new radius since K was computed), or when the new pairs exceed one part (batch_size)
         with a client, so that a large append is distributed like a new mask."""
         self._check_mask_radius(hyperparameters)
         mask, n_old = self.mask, len(x_old)
@@ -761,7 +761,7 @@ class GP2Scale:
             return self._mask_covariance(self.x_data, hyperparameters)
         i1, j1 = self.kernel.pairs(x_old, x_new)
         i2, j2 = self.kernel.pairs(x_new)
-        if self.client is not None and len(i1) + len(i2) > self.batch_size ** 2:
+        if self.client is not None and len(i1) + len(i2) > self.batch_size:
             self.mask = None
             return self._mask_covariance(self.x_data, hyperparameters)
         values = np.concatenate([mask.upper_values(K),

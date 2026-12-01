@@ -84,7 +84,9 @@ class LogdetOptions:
     Attributes
     ----------
     lanczos_degree : int
-        Lanczos steps per probe. Default 20.
+        Lanczos steps per probe. Default 50: at 20 the quadrature's bias was several probe
+        standard deviations in every case measured at N = 20,000, at 50 within one, and 100
+        bought nothing more at twice the cost (roadmap 3.2.10).
     error_rtol : float or None
         Target error relative to ``|log|K+V||``. Sampling stops once it is reached or at
         ``max_num_samples``. The log marginal likelihood contains -1/2 log|K+V|, so 0.01
@@ -98,14 +100,22 @@ class LogdetOptions:
         fidelity dial of this estimator: its variance falls as 1/t while its cost grows as
         t. The variance achieved is reported by
         :py:meth:`gpnova.gp_marginal_likelihood.GPMarginalLikelihood.log_likelihood_variance`.
+    jacobi : bool
+        Jacobi-scale K+V before the estimate: imate estimates log|A| for A = D^-1/2 (K+V) D^-1/2,
+        D = diag(K+V), whose diagonal is one, and the exact sum(log D) is added back. The
+        identity is exact; what changes is the Lanczos quadrature's systematic error, which
+        grows with the spread of the diagonal (heteroscedastic noise, a signal variance that
+        varies over the inputs) and is not in the estimator's reported variance. Costs one
+        array of K+V's values and O(nnz). Default True.
     verbose, print_info : bool
         imate's own progress output, and its info dict in the debug log. Default False.
     """
-    lanczos_degree: int = 20
+    lanczos_degree: int = 50
     error_rtol: Optional[float] = None
     error_atol: Optional[float] = None
     min_num_samples: int = 10
     max_num_samples: int = 5000
+    jacobi: bool = True
     verbose: bool = False
     print_info: bool = False
 
@@ -119,6 +129,7 @@ class LogdetOptions:
         _require(self.max_num_samples >= self.min_num_samples,
                  f"{owner}.max_num_samples ({self.max_num_samples}) must be at least "
                  f"min_num_samples ({self.min_num_samples}).")
+        _boolean(owner, "jacobi", self.jacobi)
         _boolean(owner, "verbose", self.verbose)
         _boolean(owner, "print_info", self.print_info)
 

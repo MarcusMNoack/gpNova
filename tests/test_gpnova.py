@@ -9406,7 +9406,7 @@ class _FakeClient:
 def test_gp2scale_mask_computes_on_the_host_and_pickles():
     import pickle
     x, y, nv = _mask_data(100)
-    # a mask that fits in one task's budget (gp2Scale_batch_size**2 pairs) stays on the host
+    # a mask that fits in one part (gp2Scale_batch_size pairs) stays on the host
     gp = GP(x, y, np.array([1.0, 0.1, 0.1]), noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
             hyperparameter_bounds=_MASK_BOUNDS, dask_client=_FakeClient(), linalg_mode="sparseLU")
     assert gp.prior.gp2Scale_engine.x_data_scatter_future is None
@@ -9436,7 +9436,7 @@ def test_mask_part_values_is_the_kernel_at_the_part():
     from gpnova.gp2Scale import mask_part_values, mask_parts
     x = np.random.default_rng(0).random((30, 2))
     i, j = distance_support(x, radius=0.3)
-    part_ranges, parts = mask_parts(i, j, 5)  # 25 pairs per part
+    part_ranges, parts = mask_parts(i, j, 25)  # 25 pairs per part
     assert part_ranges[0] == (0, 25) and part_ranges[-1][1] == len(i) and parts[0].shape == (2, 25)
     k = wendland_sparse_kernel(np.array([0.3, 0.3]))
     h = np.array([1.0, 0.2, 0.25])
@@ -9453,9 +9453,9 @@ def test_gp2scale_mask_distributed_over_dask_equals_the_host(client):
         warnings.simplefilter("ignore")
         host = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
                   hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
-        # 15**2 = 225 pairs per part: the mask's ~2700 pairs go out in parts
+        # 225 pairs per part: the mask's ~2700 pairs go out in parts
         dist = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True, dask_client=client,
-                  gp2Scale_batch_size=15, hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+                  gp2Scale_batch_size=225, hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
     x_future, part_futures, part_ranges = dist.prior.gp2Scale_engine._mask_futures
     assert len(part_futures) > 5 and part_ranges[-1][1] == len(dist.prior.gp2Scale_engine.mask.rows)
     assert dist.prior.gp2Scale_engine.x_data_scatter_future is None  # the mask keeps its own scatter
@@ -9515,13 +9515,13 @@ def test_gp2scale_mask_large_append_with_a_client_is_recomputed(client):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         gp = GP(x, y, np.array([1.0, 0.1, 0.15]), noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
-                dask_client=client, gp2Scale_batch_size=12, hyperparameter_bounds=_MASK_BOUNDS,
+                dask_client=client, gp2Scale_batch_size=144, hyperparameter_bounds=_MASK_BOUNDS,
                 linalg_mode="sparseLU")
     gp.update_gp_data(xn[:2], yn[:2], noise_variances_new=nn[:2])  # small: extended on the host
     assert gp.prior.gp2Scale_engine._mask_futures is None and gp.prior.gp2Scale_engine.mask.n == 102
     gp.log_likelihood(hyperparameters=gp.hyperparameters)  # the next evaluation scatters the new parts
     assert gp.prior.gp2Scale_engine._mask_futures is not None
-    gp.update_gp_data(xn[2:], yn[2:], noise_variances_new=nn[2:])  # more new pairs than 12**2: distributed
+    gp.update_gp_data(xn[2:], yn[2:], noise_variances_new=nn[2:])  # more new pairs than 144: distributed
     assert gp.prior.gp2Scale_engine._mask_futures is not None and gp.prior.gp2Scale_engine.mask.n == 160
     ref = sparse.csr_matrix(wendland_anisotropic_gp2Scale_cpu(gp.x_data, gp.x_data, gp.hyperparameters))
     assert abs(gp.prior.K - ref).max() < 1e-14
@@ -9790,3 +9790,79 @@ def test_sparkle_reuses_the_cached_preconditioner(monkeypatch):
     assert len(builds) == 3   # new hyperparameters: rebuilt with the state, as set_KV does
     assert np.allclose(gp.posterior_mean(xp)["m(x)"], exact.posterior_mean(xp, hyperparameters=1.05 * _SPARKLE_H)["m(x)"],
                        atol=1e-8)
+
+
+# ---------------------------------------------------------------- Jacobi-scaled stochastic log-determinant
+def _spd_with_a_spread_diagonal(n=300, seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.random((n, 2))
+    K = sparse.csr_matrix(wendland_anisotropic_gp2Scale_cpu(x, x, np.array([1.0, 0.15, 0.15])))
+    amp = sparse.diags(np.sqrt(10 ** rng.uniform(-1, 1, n)))
+    return (amp @ K @ amp + sparse.diags(np.full(n, 0.01))).tocsr()
+
+
+def _exact_logdet(A):
+    return float(np.linalg.slogdet(A.toarray())[1])
+
+
+def test_jacobi_scaling_hands_imate_a_unit_diagonal(monkeypatch):
+    """imate estimates log|A| for A = D^-1/2 (K+V) D^-1/2 and the exact sum(log d) is added back;
+    the relative target is converted with the total log|K+V|. A stand-in for imate that returns
+    the exact log-determinant of what it is given checks the arithmetic."""
+    import gpnova.gp_lin_alg as la
+    seen = []
+
+    def fake_import():
+        def logdet(A, **kw):
+            seen.append((A, kw))
+            value = _exact_logdet(A)
+            if not kw.get("return_info"): return value
+            return value, {"convergence": {"num_samples_used": 3, "samples": [value] * 3},
+                           "error": {"absolute_error": 0.0, "relative_error": 0.0}}
+        return logdet
+
+    monkeypatch.setattr(la, "_import_imate_logdet", fake_import)
+    KV = _spd_with_a_spread_diagonal()
+    exact = _exact_logdet(KV)
+    info = {}
+    assert np.isclose(calculate_random_logdet(KV, "cpu", info_out=info), exact)
+    (pilot, pilot_kw), (A, kw) = seen
+    assert np.allclose(A.diagonal(), 1.0) and np.shares_memory(A.indices, KV.indices)
+    assert np.isclose(info["jacobi_shift"], np.sum(np.log(KV.diagonal())))
+    # 1% of |log|K+V||, not of the smaller |log|A||
+    assert np.isclose(kw["error_atol"], 0.01 * abs(exact)) and kw["error_rtol"] == 0.0
+    assert not np.isclose(kw["error_atol"], 0.01 * abs(_exact_logdet(A)))
+    seen.clear()
+    info = {}
+    assert np.isclose(calculate_random_logdet(KV, "cpu", options={"logdet": {"jacobi": False}}, info_out=info), exact)
+    assert np.allclose(seen[-1][0].diagonal(), KV.diagonal()) and info["jacobi_shift"] == 0.0
+
+
+def test_jacobi_scaling_leaves_a_non_positive_diagonal_alone():
+    from gpnova.gp_lin_alg import _jacobi_scaled
+    KV = sparse.csr_matrix(np.array([[1., 2.], [2., -1.]]))
+    A, shift = _jacobi_scaled(KV)
+    assert A is KV and shift == 0.0
+    A, shift = _jacobi_scaled(sparse.coo_matrix(np.diag([4., 9.])))
+    assert A.format == "csr" and np.allclose(A.toarray(), np.eye(2)) and np.isclose(shift, np.log(36.))
+    with pytest.raises(ValueError, match="jacobi"):
+        GPOptions.coerce({"logdet": {"jacobi": "yes"}})
+
+
+def test_jacobi_scaling_reduces_the_lanczos_bias():
+    """With a signal variance varying 0.01-100 over the inputs, Lanczos at degree 20 overestimates
+    log|K+V| by about 1,100 nats; scaled, by -8 to 77 (ten runs each, N = 3000). The margins
+    are far outside that spread: the estimate is stochastic."""
+    rng = np.random.default_rng(1)
+    x = rng.random((3000, 2))
+    r = np.sqrt(40 / (np.pi * 3000))
+    K = sparse.csr_matrix(wendland_anisotropic_gp2Scale_cpu_sparse(x, x, np.array([1.0, r, r])))
+    amp = sparse.diags(np.sqrt(10 ** rng.uniform(-2, 2, 3000)))
+    KV = (amp @ K @ amp + sparse.diags(np.full(3000, 0.01))).tocsr()
+    lu = sparse.linalg.splu(KV.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0)
+    exact = float(np.sum(np.log(lu.U.diagonal())))
+    errors = {}
+    for jacobi in (False, True):
+        opts = {"logdet": {"lanczos_degree": 20, "min_num_samples": 20, "max_num_samples": 20, "jacobi": jacobi}}
+        errors[jacobi] = np.mean([calculate_random_logdet(KV, "cpu", options=opts) - exact for _ in range(3)])
+    assert errors[False] > 600 and abs(errors[True]) < 250
