@@ -9,7 +9,7 @@
 3. **The user supplies the worst-case hyperparameters and is responsible for them** (decided 2026-11-30), as a constructor argument of the kernel object. The pattern depends only on them (§4.1).
 4. **A low-rank kernel returns its factor, not an operator** (§5).
 5. **K is stored in full; only the upper triangle is evaluated** (revised 2026-12-01; on 2026-11-30 the plan was to store the triangle). The kernel computes the values with row ≤ column and mirrors them into the full CSR matrix through an index map built with the pattern: half the kernel evaluations, and no consumer of K has to know about symmetry (§4.3).
-6. **gp2Scale becomes a kernel wrapper, and the `gp2Scale` flag goes** (decided 2026-12-01). Distributing the computation of K is a property of how the kernel is evaluated, not of the GP (§4.4; roadmap §3.3.5).
+6. *Superseded the same day:* the `gp2Scale` flag stays, redefined as the umbrella for mask, sparse kernels and distribution, acting at construction only (roadmap §3.3.5). §4.1, §4.4 and §4.7 still describe the kernel-object design and will be revised once the mask's design is settled.
 
 ## 2. Why
 
