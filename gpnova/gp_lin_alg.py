@@ -586,15 +586,20 @@ class SparsePlusLowRankFactorization:
     once per factorization and r x r work per solve, and the result is exactly as exact as
     A's own linear algebra. ``logdet_A`` is a function, called only when a log-determinant
     is asked for, since a solve-only evaluation (the posterior) need not pay for it.
+
+    ``solve_A(b, x0)`` takes an initial guess, used by the iterative solvers: ``x0`` warm-starts
+    A^-1 U (typically the previous factorization's ``AinvU``), and ``solve(b, x0)`` the solve
+    A^-1 b inside it, whose result is kept as ``last_A_solution`` to warm-start the next one.
     """
 
-    def __init__(self, solve_A, logdet_A, U):
+    def __init__(self, solve_A, logdet_A, U, x0=None):
         self.U = np.asarray(U, dtype=float)
         self._solve_A = solve_A
         self._logdet_A = logdet_A
         self._logdet = None
+        self.last_A_solution = None
         r = self.U.shape[1]
-        self.AinvU = np.asarray(solve_A(self.U), dtype=float).reshape(self.U.shape)
+        self.AinvU = np.asarray(solve_A(self.U, x0), dtype=float).reshape(self.U.shape)
         C = np.eye(r) + self.U.T @ self.AinvU
         try:
             self._C_factor = cho_factor((C + C.T) / 2.0, lower=True)
@@ -607,11 +612,12 @@ class SparsePlusLowRankFactorization:
     def rank(self):
         return self.U.shape[1]
 
-    def solve(self, b):
+    def solve(self, b, x0=None):
         if sparse.issparse(b): b = b.toarray()
         b = np.asarray(b, dtype=float)
         B = b.reshape(len(b), -1)
-        Z = np.asarray(self._solve_A(B), dtype=float).reshape(B.shape)
+        Z = np.asarray(self._solve_A(B, x0), dtype=float).reshape(B.shape)
+        self.last_A_solution = Z
         Z = Z - self.AinvU @ cho_solve(self._C_factor, self.U.T @ Z)
         return Z.reshape(b.shape)
 

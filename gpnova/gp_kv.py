@@ -156,6 +156,10 @@ class GPkv:
         # a kernel returning SparsePlusLowRank: the SparsePlusLowRankFactorization of the current
         # K + V; None after unpickling (it holds solver closures), rebuilt on first use
         self.sparse_plus_low_rank_factor = None
+        # SPARKLE: the sparse mode of A = S + V (the preconditioner cache checks it), and the last
+        # (A^-1 U, A^-1 y), the warm starts of the next factorization's iterative solves
+        self.sparse_mode = None
+        self.Sparkle_solutions = None
         self.allowed_modes = ["Chol", "CholInv", "Inv", "sparseMINRES", "sparseCG",
                               "sparseLU", "sparseMINRESpre", "sparseCGpre", "low_rank_<r>",
                               "sparseMINRESpre_<type>", "sparseCGpre_<type>",
@@ -377,7 +381,7 @@ class GPkv:
         self.Last_preconditioner_error = None
 
     def _can_reuse_sparse_preconditioner(self, KV):
-        if self.mode not in self._PRECONDITIONED_MODES:
+        if self._solver_mode() not in self._PRECONDITIONED_MODES:
             return False
         if self.Preconditioner_operator is None:
             return False
@@ -403,7 +407,7 @@ class GPkv:
         except Exception as exc:
             self.Last_preconditioner_error = f"{type(exc).__name__}: {exc}"
             warnings.warn(
-                f"Failed to build sparse preconditioner for mode {self.mode}; "
+                f"Failed to build sparse preconditioner for mode {self._solver_mode()}; "
                 f"falling back to unpreconditioned MINRES. "
                 f"Reason: {self.Last_preconditioner_error}. "
                 f"{sparse_preconditioner_failure_guidance(self.options)}"
@@ -422,7 +426,7 @@ class GPkv:
         Returns ``None`` if construction fails; the caller falls back to an
         unpreconditioned iterative solve.
         """
-        if self.mode not in self._PRECONDITIONED_MODES:
+        if self._solver_mode() not in self._PRECONDITIONED_MODES:
             return None
         if not force_refresh and self._can_reuse_sparse_preconditioner(KV):
             return self._reuse_preconditioner()
@@ -543,8 +547,18 @@ class GPkv:
             # refactors, at O(N r^2) as cheap as any update would be
             self.low_rank_factor = self.low_rank_factorization(K, V)
         elif self.mode == "sparse_plus_low_rank":
-            # an append refactors too: the r solves with the new S + V are the update
-            self.sparse_plus_low_rank_factor = self.sparse_plus_low_rank_factorization(K, V)
+            # an append refactors too: the r solves with the new S + V are the update, warm-started
+            # from the previous ones (zero-padded) as the sparse modes' KVinvY is; new hyperparameters
+            # rebuild the cached preconditioner, as set_KV does, and an append may reuse it
+            warm = self.Sparkle_solutions if rank_n_update else None
+            factor = self.sparse_plus_low_rank_factorization(K, V, warm_start=warm, training=False,
+                                                             force_refresh=not rank_n_update)
+            self.sparse_plus_low_rank_factor = factor
+            y_mean = self.y_data - self.mean_columns(m)
+            self.KVinvY = factor.solve(y_mean, x0=None if warm is None else warm[1]).reshape(y_mean.shape)
+            self.Sparkle_solutions = (factor.AinvU, factor.last_A_solution)
+            self.logdet_KV = factor.logdet()
+            return
         else:
             KV = self.addKV(K, V)
             logger.debug("K+V computed")
@@ -651,9 +665,14 @@ class GPkv:
                              f"{type(K).__name__} now; it has to return the same structure every time.")
         return calculate_low_rank_factorization(K, V, self.options.low_rank.rank, options=self.options)
 
-    def sparse_plus_low_rank_factorization(self, K, V):
+    def sparse_plus_low_rank_factorization(self, K, V, warm_start=None, training=True, force_refresh=False):
         """The SPARKLE factorization of K + V = (S + V) + U U^T: A = S + V in the sparse mode
-        that ``linalg_mode`` or the size heuristic picks for it, and the Woodbury correction."""
+        that ``linalg_mode`` or the size heuristic picks for it, and the Woodbury correction.
+
+        A's iterative solves take the paths of the sparse modes: ``warm_start`` is the previous
+        (A^-1 U, A^-1 y), and the preconditioner comes from the same cache -- the lazy training
+        preconditioner when ``training``, else the state's, rebuilt when ``force_refresh``.
+        One preconditioner serves all solves of the factorization, the posterior's included."""
         if not isinstance(K, SparsePlusLowRank):
             raise ValueError(f"The kernel returned a SparsePlusLowRank covariance at first and a "
                              f"{type(K).__name__} now; it has to return the same structure every time.")
@@ -661,36 +680,67 @@ class GPkv:
             raise ValueError("The prior covariance's low-rank term must have the same factor on both sides, "
                              "LowRank(phi(x), phi(x)).")
         A = self.addKV(K.sparse, V)
-        solve_A, logdet_A = self._sparse_operations(A, self._select_sparse_mode(A))
-        return SparsePlusLowRankFactorization(solve_A, logdet_A, K.low_rank.left)
+        solve_A, logdet_A = self._sparse_operations(A, self._select_sparse_mode(A), training, force_refresh)
+        return SparsePlusLowRankFactorization(solve_A, logdet_A, K.low_rank.left,
+                                              x0=None if warm_start is None else warm_start[0])
 
-    def _sparse_operations(self, A, mode):
-        """(solve, logdet) for a sparse A in a given mode: solve(b) -> A^-1 b, logdet() -> log|A|."""
+    def _sparse_operations(self, A, mode, training=True, force_refresh=False):
+        """(solve, logdet) for a sparse A in a given mode: solve(b, x0) -> A^-1 b, logdet() -> log|A|.
+        The direct solvers ignore x0; the iterative ones start from it."""
         o, device = self.options, self.compute_device
+        self.sparse_mode = mode
         if mode in ("Chol", "CholInv"):
             F = calculate_Chol_factor(A.toarray(), compute_device=device, options=o)
-            return (lambda b: calculate_Chol_solve(F, b, compute_device=device, options=o),
+            return (lambda b, x0=None: calculate_Chol_solve(F, b, compute_device=device, options=o),
                     lambda: calculate_Chol_logdet(F, compute_device=device, options=o))
         if mode == "Inv":
             Ainv = calculate_inv(A.toarray(), compute_device=device, options=o)
-            return lambda b: Ainv @ b, lambda: calculate_logdet(A.toarray(), compute_device=device, options=o)
+            return lambda b, x0=None: Ainv @ b, lambda: calculate_logdet(A.toarray(), compute_device=device, options=o)
         if mode == "sparseLU":
             F = calculate_sparse_LU_factor(A, options=o)
-            return lambda b: calculate_LU_solve(F, b, options=o), lambda: calculate_LU_logdet(F, options=o)
+            return lambda b, x0=None: calculate_LU_solve(F, b, options=o), lambda: calculate_LU_logdet(F, options=o)
         logdet = lambda: self._random_logdet(A)  # noqa: E731
-        if mode == "sparseCG": return lambda b: calculate_sparse_conj_grad(A, b, options=o), logdet
-        if mode == "sparseMINRES": return lambda b: calculate_sparse_minres(A, b, options=o), logdet
-        if mode in self._PRECONDITIONED_MODES: return lambda b: self._preconditioned_training_solve(A, b, None), logdet
-        if mode == "sparseSolve": return lambda b: calculate_sparse_solve(A, b, options=o), logdet
+        if mode == "sparseCG":
+            return lambda b, x0=None: calculate_sparse_conj_grad(A, b, x0=x0, options=o), logdet
+        if mode == "sparseMINRES":
+            return lambda b, x0=None: calculate_sparse_minres(A, b, x0=x0, options=o), logdet
+        if mode in self._PRECONDITIONED_MODES:
+            # once per factorization, from the cache, as for KV in the sparse modes: CG only with
+            # a preconditioner, MINRES without one (skipped by the lazy rule, or failed to build)
+            M = self._training_preconditioner(A) if training else self._get_or_refresh_preconditioner(A, force_refresh)
+            if mode == "sparseCGpre" and M is not None:
+                return lambda b, x0=None: calculate_sparse_conj_grad(A, b, M=M, x0=x0, options=o), logdet
+            return lambda b, x0=None: calculate_sparse_minres(A, b, M=M, x0=x0, options=o), logdet
+        if mode == "sparseSolve":
+            return lambda b, x0=None: calculate_sparse_solve(A, b, options=o), logdet
         if isinstance(mode, tuple) and len(mode) == 3 and all(callable(f) for f in mode):
             F = mode[0](A)
-            return lambda b: mode[1](F, b), lambda: mode[2](F)
+            return lambda b, x0=None: mode[1](F, b), lambda: mode[2](F)
         raise Exception(f"No mode: {mode}")
+
+    def _sparkle_evaluation(self, K, V, m, x0):
+        """One SPARKLE training evaluation: (factor, KVinvY). ``x0`` from the likelihood only says
+        whether warm starts are on (options.krylov.warm_start); the guesses themselves are the
+        previous A^-1 U and A^-1 y, kept here, and go through the same drift check as the
+        sparse modes' -- which also counts the settled steps the lazy preconditioner needs."""
+        if not isinstance(K, SparsePlusLowRank):
+            raise ValueError(f"The kernel returned a SparsePlusLowRank covariance at first and a "
+                             f"{type(K).__name__} now; it has to return the same structure every time.")
+        warm = self._record_evaluation(self.addKV(K.sparse, V), self.Sparkle_solutions if x0 is not None else None)
+        factor = self.sparse_plus_low_rank_factorization(K, V, warm_start=warm, training=True)
+        y_mean = self.y_data - self.mean_columns(m)
+        KVinvY = factor.solve(y_mean, x0=None if warm is None else warm[1]).reshape(y_mean.shape)
+        self.Sparkle_solutions = (factor.AinvU, factor.last_A_solution)
+        return factor, KVinvY
 
     def _sparkle_factor(self):
         if self.sparse_plus_low_rank_factor is None:
-            self.sparse_plus_low_rank_factor = self.sparse_plus_low_rank_factorization(self.K, self.V)
+            self.sparse_plus_low_rank_factor = self.sparse_plus_low_rank_factorization(self.K, self.V, training=False)
         return self.sparse_plus_low_rank_factor
+
+    def _solver_mode(self):
+        """The mode whose solver runs: A's sparse mode under SPARKLE, else the mode itself."""
+        return self.sparse_mode if self.mode == "sparse_plus_low_rank" else self.mode
 
     def kronecker_factorization(self, K, V):
         """The ``"kronecker"`` factorization of K + V; K the list of factors, V the noise vector (one per input)."""
@@ -711,9 +761,8 @@ class GPkv:
         if self.mode in ("low_rank", "sparse_plus_low_rank"):
             if K is None or V is None:
                 raise ValueError(f"linalg_mode {self.mode!r} needs K and the noise vector V separately.")
-            factor = (self.low_rank_factorization(K, V) if self.mode == "low_rank"
-                      else self.sparse_plus_low_rank_factorization(K, V))
-            return factor.solve(y_mean).reshape(y_mean.shape)
+            if self.mode == "sparse_plus_low_rank": return self._sparkle_evaluation(K, V, m, x0)[1]
+            return self.low_rank_factorization(K, V).solve(y_mean).reshape(y_mean.shape)
         x0 = self._record_evaluation(KV, x0)
         if self.sparse_K:
             mode = self._select_sparse_mode(KV)
@@ -786,9 +835,11 @@ class GPkv:
         if self.mode == "kronecker":   # exact and deterministic: the factors' eigendecompositions
             factor = self.kronecker_factorization(K, V)
             return factor.solve(self.y_data - self.mean_columns(m)), factor.logdet()
-        if self.mode in ("low_rank", "sparse_plus_low_rank"):   # Woodbury and the determinant lemma
-            factor = (self.low_rank_factorization(K, V) if self.mode == "low_rank"
-                      else self.sparse_plus_low_rank_factorization(K, V))
+        if self.mode == "sparse_plus_low_rank":   # A's solver, plus Woodbury and the determinant lemma
+            factor, KVinvY = self._sparkle_evaluation(K, V, m, x0)
+            return KVinvY, factor.logdet()
+        if self.mode == "low_rank":   # exact and deterministic: Woodbury and the determinant lemma
+            factor = self.low_rank_factorization(K, V)
             y_mean = self.y_data - self.mean_columns(m)
             return factor.solve(y_mean).reshape(y_mean.shape), factor.logdet()
         KV = self.addKV(K, V)
@@ -945,6 +996,8 @@ class GPkv:
             low_rank_factor=self.low_rank_factor,
             sparse_plus_low_rank_factor=None,  # solver closures do not pickle; rebuilt on first use
             sparse_plus_low_rank_K=self.sparse_plus_low_rank_K,
+            sparse_mode=self.sparse_mode,
+            Sparkle_solutions=None,  # N x (r + outputs); only warm starts
             factor_kernel=self.factor_kernel,
             sparse_K=self.sparse_K,
             kronecker_factor=self.kronecker_factor,

@@ -43,7 +43,9 @@ SPARKLE: a kernel may return :py:class:`gpnova.SparsePlusLowRank`, a sparse near
 far field, ``SparsePlusLowRank(S, LowRank(phi(x1), phi(x2)))``. gpNova then solves with S + V in the sparse mode
 ``linalg_mode`` or the size heuristic picks for it and corrects for the low-rank term by the Woodbury identity and
 the determinant lemma, exact whenever the sparse solver is. A :py:class:`gpnova.SparseKernel` takes the far field as
-``features(x, hps)``, with and without ``gp2Scale_mask``. Training is derivative-free, as for any sparse K.
+``features(x, hps)``, with and without ``gp2Scale_mask``. Training is derivative-free, as for any sparse K. The
+solves with S + V take the sparse modes' paths: the cached, lazily built preconditioner and warm starts from the
+previous solutions (``options.krylov.warm_start``), with the same drift checks.
 
 Modules: ``gpnova.kernels`` holds all kernels, :py:class:`gpnova.SparseKernel` included; ``gpnova.covariances`` the
 structures a kernel returns (:py:class:`gpnova.LowRank`); ``gpnova.gp2Scale`` (was ``gpnova.gp2Scale_covariance``)

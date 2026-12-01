@@ -9593,14 +9593,14 @@ def test_sparse_plus_low_rank_factorization_is_woodbury_over_the_sparse_solver()
     A = (A @ A.T + sparse.identity(40)).tocsr()
     U = rng.random((40, 3))
     lu = calculate_sparse_LU_factor(A)
-    f = SparsePlusLowRankFactorization(lambda b: calculate_LU_solve(lu, b), lambda: calculate_LU_logdet(lu), U)
+    f = SparsePlusLowRankFactorization(lambda b, x0=None: calculate_LU_solve(lu, b), lambda: calculate_LU_logdet(lu), U)
     dense = A.toarray() + U @ U.T
     b = rng.random((40, 2))
     assert f.rank == 3
     assert np.allclose(f.solve(b), np.linalg.solve(dense, b)) and np.allclose(f.solve(sparse.csr_matrix(b)), np.linalg.solve(dense, b))
     assert np.isclose(f.logdet(), np.linalg.slogdet(dense)[1]) and f.logdet() == f.logdet()
     with pytest.raises(NonPositiveDefiniteError, match="low-rank correction"):
-        SparsePlusLowRankFactorization(lambda b: -b, lambda: 0.0, 3.0 * U)
+        SparsePlusLowRankFactorization(lambda b, x0=None: -b, lambda: 0.0, 3.0 * U)
 
 
 def test_sparkle_gp_equals_the_dense_gp():
@@ -9659,6 +9659,8 @@ def test_sparkle_trains_derivative_free_and_keeps_its_structure():
         kv.sparse_plus_low_rank_factorization(gp.prior.K[:, np.arange(120)[::-1]], gp.V)
     with pytest.raises(ValueError, match="separately"):
         kv.compute_new_KVinvY(None, gp.prior.m)
+    with pytest.raises(ValueError, match="same structure every time"):
+        kv.compute_new_KVlogdet_KVinvY(gp.prior.K.sparse, gp.V, gp.prior.m)
     with pytest.raises(Exception, match="No mode"):
         kv._sparse_operations(gp.prior.K.sparse, "bogus")
     # a kernel that changes its structure on an append
@@ -9702,3 +9704,89 @@ def test_gp2scale_without_the_mask_rejects_sparse_plus_low_rank_blocks():
     x = np.random.default_rng(0).random((10, 2))
     with pytest.raises(ValueError, match="gp2Scale_mask=True"):
         block_to_coo(_sparkle_kernel(x, x, _SPARKLE_H), np.int32)
+
+
+def test_sparkle_warm_starts_the_solves_with_the_sparse_part(monkeypatch):
+    """A's iterative solves (U and y) start from the previous A^-1 U and A^-1 y: in training
+    with options.krylov.warm_start, dropped after a large step like the sparse modes' guess;
+    on an append always, zero-padded; never after new hyperparameters."""
+    import gpnova.gp_kv as kv_module
+    real = kv_module.calculate_sparse_minres
+    calls = []
+
+    def recording(A, b, x0=None, M=None, options=None):
+        calls.append(x0 is not None)
+        return real(A, b, x0=x0, M=M, options=options)
+
+    monkeypatch.setattr(kv_module, "calculate_sparse_minres", recording)
+    x, y, nv = _sparkle_data(150)
+    options = {"krylov": {"warm_start": True, "minres_tol": 1e-12}}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseMINRES",
+                options=options)
+        exact = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseLU")
+    ml = gp.marginal_likelihood
+    for h, expected in ((1.01 * _SPARKLE_H, [True, True]),     # from the state's solutions, as the sparse modes
+                        (1.02 * _SPARKLE_H, [True, True]),     # a small step: both solves warm
+                        (3.00 * _SPARKLE_H, [False, False])):  # a large one: the drift check drops them
+        calls.clear()
+        ml.log_likelihood(hyperparameters=h)
+        assert calls[:2] == expected
+    gp.data.options = gp.options.replace(krylov={"warm_start": False})
+    calls.clear()
+    ml.log_likelihood(hyperparameters=3.01 * _SPARKLE_H)
+    assert calls[:2] == [False, False]   # warm starts off
+    gp.data.options = gp.options.replace(krylov={"warm_start": True})
+    h = 3.03 * _SPARKLE_H
+    K = gp.prior.compute_prior_covariance_matrix(x, h)
+    warm = ml.compute_new_KVinvY(None, gp.prior.compute_mean(x, h), K=K, V=nv)
+    assert np.allclose(warm, exact.marginal_likelihood.compute_new_KVinvY(None, gp.prior.compute_mean(x, h), K=K, V=nv),
+                       atol=1e-8)
+    calls.clear()
+    gp.set_hyperparameters(_SPARKLE_H)   # new hyperparameters: cold
+    assert calls == [False, False]
+    xn, yn, nn = _sparkle_data(10, seed=5)
+    calls.clear()
+    gp.update_gp_data(xn, yn, noise_variances_new=nn)   # an append: warm, zero-padded
+    exact.update_gp_data(xn, yn, noise_variances_new=nn)
+    assert calls == [True, True]
+    assert np.allclose(gp.kv.KVinvY, exact.kv.KVinvY, atol=1e-8)
+
+
+def test_sparkle_reuses_the_cached_preconditioner(monkeypatch):
+    """A's preconditioner comes from the sparse modes' cache: built with the state, shared by all
+    solves of a factorization and the posterior's, reused in training while A stays close, lazy
+    otherwise, and rebuilt for new hyperparameters."""
+    import gpnova.gp_kv as kv_module
+    real = kv_module.calculate_sparse_preconditioner
+    builds = []
+
+    def counting(KV, options=None):
+        builds.append(KV.shape)
+        return real(KV, options=options)
+
+    monkeypatch.setattr(kv_module, "calculate_sparse_preconditioner", counting)
+    x, y, nv = _sparkle_data(150)
+    xp = np.random.default_rng(3).random((20, 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseCGpre",
+                options={"krylov": {"cg_tol": 1e-12, "minres_tol": 1e-12}})
+        exact = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseLU")
+    kv = gp.kv
+    assert kv.sparse_mode == "sparseCGpre" and kv.Preconditioner_operator is not None and len(builds) == 1
+    assert np.allclose(gp.posterior_covariance(xp, variance_only=True)["v(x)"],
+                       exact.posterior_covariance(xp, variance_only=True)["v(x)"], atol=1e-8)
+    assert len(builds) == 1   # the posterior's solves used the factorization's preconditioner
+    gp.log_likelihood(hyperparameters=1.01 * _SPARKLE_H)
+    assert len(builds) == 1 and kv.Preconditioner_reuse_counter == 1   # close: reused
+    gp.log_likelihood(hyperparameters=3.0 * _SPARKLE_H)
+    assert len(builds) == 1   # far, and not settled: no build, MINRES
+    gp.data.options = gp.options.replace(preconditioner={"lazy": False})
+    gp.log_likelihood(hyperparameters=3.0 * _SPARKLE_H)
+    assert len(builds) == 2
+    gp.set_hyperparameters(1.05 * _SPARKLE_H)
+    assert len(builds) == 3   # new hyperparameters: rebuilt with the state, as set_KV does
+    assert np.allclose(gp.posterior_mean(xp)["m(x)"], exact.posterior_mean(xp, hyperparameters=1.05 * _SPARKLE_H)["m(x)"],
+                       atol=1e-8)
