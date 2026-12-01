@@ -54,6 +54,9 @@ inputs, heteroscedastic noise), an error the estimator's reported variance does 
 makes each estimate about 2.5 times slower: at 20 the quadrature's bias was several probe standard deviations in every
 case measured, at 50 within one.
 
+``method='bo'`` returns hyperparameters within the bounds: mapping a result on the upper bound back from the log scale
+could round past it (exp(log(0.04)) = 0.04000000000000001) and set off the out-of-bounds warning.
+
 Modules: ``gpnova.kernels`` holds all kernels, :py:class:`gpnova.SparseKernel` included; ``gpnova.covariances`` the
 structures a kernel returns (:py:class:`gpnova.LowRank`); ``gpnova.gp2Scale`` (was ``gpnova.gp2Scale_covariance``)
 everything about how gp2Scale computes K, including its state, which ``GPprior`` no longer holds.

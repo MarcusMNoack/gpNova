@@ -9866,3 +9866,15 @@ def test_jacobi_scaling_reduces_the_lanczos_bias():
         opts = {"logdet": {"lanczos_degree": 20, "min_num_samples": 20, "max_num_samples": 20, "jacobi": jacobi}}
         errors[jacobi] = np.mean([calculate_random_logdet(KV, "cpu", options=opts) - exact for _ in range(3)])
     assert errors[False] > 600 and abs(errors[True]) < 250
+
+
+def test_bo_transform_returns_the_bounds_exactly():
+    """exp(log(0.04)) is 0.04000000000000001: a BO result on the upper bound used to come back
+    outside it and set off the out-of-bounds warning (seen in the gp2Scale example)."""
+    from gpnova.gp_bo import _LogAffineTransform
+    bounds = np.array([[0.1, 1.], [0.001, 0.04], [-1., 2.]])
+    t = _LogAffineTransform(bounds)
+    corners = t.from_unit(np.array([[0., 0., 0.], [1., 1., 1.]]))
+    assert np.all((corners >= bounds[:, 0]) & (corners <= bounds[:, 1])) and np.allclose(corners, bounds.T)
+    inside = t.from_unit(np.random.default_rng(0).random((1000, 3)))
+    assert np.all((inside >= bounds[:, 0]) & (inside <= bounds[:, 1]))

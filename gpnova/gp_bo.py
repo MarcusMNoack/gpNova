@@ -87,6 +87,7 @@ class _LogAffineTransform:
         lo = np.where(self.log_mask, np.log(np.where(self.log_mask, bounds[:, 0], 1.0)), bounds[:, 0])
         hi = np.where(self.log_mask, np.log(np.where(self.log_mask, bounds[:, 1], 1.0)), bounds[:, 1])
         self.lo, self.hi = lo, hi
+        self.bounds = bounds
         self.span = np.where(hi > lo, hi - lo, 1.0)
         self.dim = len(bounds)
 
@@ -100,7 +101,9 @@ class _LogAffineTransform:
         """Unit cube -> hyperparameters."""
         u = np.atleast_2d(np.asarray(u, dtype=float))
         w = self.lo + np.clip(u, 0.0, 1.0) * self.span
-        return np.where(self.log_mask, np.exp(w), w)
+        # clipped to the bounds: exp(log(b)) can round past b (exp(log(0.04)) = 0.04000000000000001),
+        # which put a result on the upper bound outside it and set off the out-of-bounds warning
+        return np.clip(np.where(self.log_mask, np.exp(w), w), self.bounds[:, 0], self.bounds[:, 1])
 
 
 # ----------------------------------------------------------------------------- #
