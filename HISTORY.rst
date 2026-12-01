@@ -57,6 +57,17 @@ the method, as does an invalid ``burn_in``, ``break_condition`` or ``prior`` (we
 the guess from the bounds, ``True`` for all, ``False`` or ``None`` for none (``None`` used to mean the
 guess), or a boolean mask.
 
+A kernel can return :py:class:`gpnova.LowRank`, its feature matrices ``LowRank(phi(x1), phi(x2))`` with
+k(x1, x2) = phi(x1) phi(x2)^T, and the GP then selects the low-rank mode by itself, without a ``linalg_mode``:
+K is never formed, the likelihood stays exact (Woodbury identity and determinant lemma from phi), and the
+gradient and the posterior work in factor form, at O(N r^2) and O(N r) memory. At N = 10^5 with rank 400,
+where a dense K would take 80 GB, a likelihood evaluation takes about a second. Gradients come from a
+``kernel_function_grad`` returning ``LowRank`` derivatives (or arrays), from the kernel's own ``gradient``
+method, or from central differences of the factors. :py:class:`gpnova.kernels.FourierKernel` is the first
+such kernel: random Fourier features with fixed directions (orthogonal, i.i.d. or Sobol; squared exponential
+or Matern) and ARD length scales, ``[signal variance, length scales]``, with an exact factor-form gradient.
+gp2Scale does not accept a ``LowRank`` kernel.
+
 gpNova's settings moved from ``args`` to typed options: ``GP(..., options=...)`` takes a
 :py:class:`gpnova.GPOptions` -- groups :py:class:`gpnova.LogdetOptions`, :py:class:`gpnova.KrylovOptions`,
 :py:class:`gpnova.PreconditionerOptions`, :py:class:`gpnova.LowRankOptions`, :py:class:`gpnova.KroneckerOptions`

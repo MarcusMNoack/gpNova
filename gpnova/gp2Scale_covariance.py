@@ -42,6 +42,8 @@ import numpy as np
 import scipy.sparse as sparse
 from loguru import logger
 
+from .covariances import LowRank
+
 _DISTRIBUTIONS = ("blockwise", "rowwise")
 
 
@@ -140,6 +142,7 @@ def block_to_coo(k, index_dtype):
     :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu_sparse`) hands us a sparse
     block, and is passed straight through rather than round-tripped via dense.
     """
+    _reject_low_rank(k)
     if sparse.issparse(k):
         k = k.tocoo()
         return k.data, k.row.astype(index_dtype, copy=False), k.col.astype(index_dtype, copy=False)
@@ -443,5 +446,13 @@ def stack_augmented_covariance(K, B, D):
     return sparse.block_array([[K, B], [_as_csr(B.transpose()), D]], format="csr")
 
 
+def _reject_low_rank(matrix):
+    if isinstance(matrix, LowRank):
+        raise ValueError("gp2Scale does not support kernels returning LowRank: gp2Scale assembles a "
+                         "sparse K. Use the kernel without gp2Scale, where it selects the exact "
+                         "low-rank mode; sparse plus low-rank kernels are planned (SPARKLE).")
+
+
 def _as_csr(matrix):
+    _reject_low_rank(matrix)
     return matrix.tocsr() if sparse.issparse(matrix) else sparse.csr_matrix(matrix)

@@ -5,6 +5,7 @@ from .kernels import *
 from .gp2Scale_covariance import (distributed_covariance, stack_augmented_covariance,
                                   should_distribute, _as_csr)
 from loguru import logger
+from .covariances import LowRank
 warnings.simplefilter("once", UserWarning)
 
 
@@ -325,6 +326,36 @@ class GPprior:
         a = self.compute_covariances(x, x, hps1)
         b = self.compute_covariances(x, x, hps2)
         return [(np.asarray(F1) - np.asarray(F2)) / (2.0 * epsilon) for F1, F2 in zip(a, b)]
+    def low_rank_dk_dh(self, x, hyperparameters, direction=None):
+        """dK/dh in factor form for a kernel returning LowRank: a LowRank (or None, for a
+        hyperparameter K does not depend on) for ``direction``, or a list of them, one per
+        hyperparameter, for ``direction=None``.
+
+        From the user's ``kernel_function_grad`` if there is one (callers ask for one
+        ``direction`` exactly when ``gradient_per_direction`` is set, as for ``dk_dh``), else from
+        the kernel's own ``gradient`` method (:py:class:`gpnova.kernels.FourierKernel` has one),
+        else by central differences, kept exact and low-rank: with K(h +- e) = P P^T and M M^T,
+        (P P^T - M M^T) / 2e = (D S^T + S D^T) / 4e, D = P - M and S = P + M, of rank 2r.
+        Differencing the factors entrywise is as accurate as differencing dense matrices.
+        """
+        if self.user_kernel_grad:
+            return self.dk_dh(x, x, hyperparameters, direction)
+        if callable(getattr(self.kernel, "gradient", None)):
+            return self.kernel.gradient(x, x, hyperparameters, direction)
+        if direction is None:
+            return [self.low_rank_dk_dh(x, hyperparameters, i) for i in range(len(hyperparameters))]
+        epsilon = 1e-8
+        hps1 = np.array(hyperparameters)
+        hps2 = np.array(hyperparameters)
+        hps1[direction] += epsilon
+        hps2[direction] -= epsilon
+        P = self.compute_covariances(x, x, hps1).left
+        M = self.compute_covariances(x, x, hps2).left
+        D = P - M
+        if not np.any(D): return None
+        S = P + M
+        return LowRank(np.hstack([D, S]) / (4.0 * epsilon), np.hstack([S, D]))
+
     #################################################################
     #END: FUNCTIONS THAT ALLOW INTERACTING WITH THE CLASS############
     #################################################################
@@ -403,6 +434,9 @@ class GPprior:
             finally:
                 x_new_future.release()
             K = stack_augmented_covariance(self.K, B, D)
+        elif isinstance(self.K, LowRank):
+            # the kernel's factor for all points: O(N r), less than the refactorization that follows
+            K = self.compute_covariances(self.x_data, self.x_data, hyperparameters)
         else:
             k = self.compute_covariances(x_old, x_new, hyperparameters)
             kk = self.compute_covariances(x_new, x_new, hyperparameters)

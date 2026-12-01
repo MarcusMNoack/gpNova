@@ -4,6 +4,7 @@ from loguru import logger
 from scipy.sparse import issparse
 from .gp_lin_alg import *
 from .gp_lin_alg import _outer
+from .covariances import LowRank
 
 
 class GPposterior:
@@ -98,6 +99,10 @@ class GPposterior:
         return self.kv.kronecker_factor
 
     @property
+    def low_rank_factor(self):
+        return self.kv.low_rank_factor
+
+    @property
     def input_set_dim(self):
         return self.data.input_set_dim
 
@@ -139,22 +144,23 @@ class GPposterior:
 
     @staticmethod
     def _dense(matrix):
-        """A dense view of a covariance block that may have arrived sparse from gp2Scale."""
-        return matrix.toarray() if issparse(matrix) else matrix
+        """A dense covariance block, from one that may have arrived sparse (gp2Scale) or as a
+        LowRank factor pair (a kernel of finite rank)."""
+        return matrix.toarray() if issparse(matrix) or isinstance(matrix, LowRank) else matrix
 
     def _dense_K(self):
         """K as a dense array, for the methods that build a joint (N + n_pred)^2 matrix.
 
-        Those methods are dense in N by construction, so under gp2Scale they are only
-        usable on small problems and the user should know that the sparsity they asked
-        for is being thrown away here.
+        Those methods are dense in N by construction, so with a sparse (gp2Scale) or low-rank
+        K they are only usable on small problems, and the user should know that the compact
+        form they chose is being thrown away here.
         """
-        if not issparse(self.K): return self.K
+        if not (issparse(self.K) or isinstance(self.K, LowRank)): return self.K
         warnings.warn(
             "This method assembles a joint covariance over data and prediction points, "
-            "which is dense in the number of data points. Under gp2Scale that discards "
-            "the sparse representation and costs O(N^2) memory; it is only usable on "
-            "small problems. Consider posterior_covariance instead.")
+            "which is dense in the number of data points. With a sparse (gp2Scale) or "
+            "low-rank K that discards its compact form and costs O(N^2) memory; it is only "
+            "usable on small problems. Consider posterior_covariance instead.")
         return self.K.toarray()
 
     def _cross_solve_product(self, k, chunk_size=None):
@@ -319,7 +325,24 @@ class GPposterior:
         """Posterior variances, and unless ``variance_only`` the covariance, at the index points ``x_in``."""
         k = self.cross_covariance(x_in, self.hyperparameters)
         kk = self.compute_covariances(x_in, x_in, self.hyperparameters)
-        if variance_only:
+        if isinstance(k, LowRank):
+            # k = phi(x_data) phi(x_pred)^T, so k^T (K+V)^-1 k = phi(x_pred) A phi(x_pred)^T with
+            # A = phi(x_data)^T (K+V)^-1 phi(x_data), r x r: one solve with r right-hand sides,
+            # then O(r^2) per prediction point -- no (N x n_pred) array
+            P = k.right
+            factor = self.low_rank_factor
+            if np.array_equal(k.left, factor.L):
+                A = factor.projected_inverse()    # the factorization's own factor: O(r^3)
+            else:
+                A = k.left.T @ self.KVsolve(k.left)
+            PA = P @ A
+            if variance_only:
+                S = None
+                v = kk.diagonal() - np.einsum("ij,ij->i", PA, P)
+            else:
+                S = kk.toarray() - PA @ P.T
+                v = np.array(np.diag(S))
+        elif variance_only:
             S = None
             v = np.diag(kk) - self._cross_solve_diagonal(k)
         else:
@@ -419,15 +442,15 @@ class GPposterior:
         self._perform_input_checks(x_pred)
         x_in = self._index_points(x_pred, x_out)
         hps = self.hyperparameters
-        kk = self.compute_covariances(x_in, x_in, hps)
-        k_covariance_prod = self.KVsolve(self.compute_covariances(self.x_data, x_in, hps))
+        kk = self._dense(self.compute_covariances(x_in, x_in, hps))
+        k_covariance_prod = self.KVsolve(self._dense(self.compute_covariances(self.x_data, x_in, hps)))
         eps = 1e-6
 
         def covariance_gradient(d):
             k_g = self.d_kernel_dx(x_in, self.x_data, d, hps).T
             x1 = np.array(x_in)
             x1[:, d] = x1[:, d] + eps
-            kk_g = (self.compute_covariances(x1, x1, hps) - kk) / eps
+            kk_g = (self._dense(self.compute_covariances(x1, x1, hps)) - kk) / eps
             # d(k^T KV^-1 k) = M + M^T: 2 M would be right on the diagonal only
             M = k_g.T @ k_covariance_prod
             return kk_g - (M + M.T)
@@ -447,8 +470,8 @@ class GPposterior:
         for independent outputs the blocks of one output, which all of them share."""
         x_in = self._index_points(x_pred, x_out)
         K = self._dense_K() + np.identity(len(self.x_data)) * 1e-9
-        k = self.compute_covariances(self.x_data, x_in, self.hyperparameters)
-        kk = self.compute_covariances(x_in, x_in, self.hyperparameters)
+        k = self._dense(self.compute_covariances(self.x_data, x_in, self.hyperparameters))
+        kk = self._dense(self.compute_covariances(x_in, x_in, self.hyperparameters))
         return K, k, kk
 
     def _observed_joint_covariances(self, x_pred, x_out):
@@ -473,13 +496,13 @@ class GPposterior:
         by central differences; for independent outputs those of one output (the mean's per output)."""
         x_in = self._index_points(x_pred, x_out)
         hps = self.hyperparameters
-        k_g = self.d_kernel_dx(x_in, self.x_data, direction, hps).T
+        k_g = self._dense(self.d_kernel_dx(x_in, self.x_data, direction, hps).T)
         x1 = np.array(x_in)
         x2 = np.array(x_in)
         eps = 1e-6
         x1[:, direction] = x1[:, direction] + eps
         x2[:, direction] = x2[:, direction] - eps
-        kk_g = (self.compute_covariances(x1, x1, hps) - self.compute_covariances(x2, x2, hps)) / (2.0 * eps)
+        kk_g = (self._dense(self.compute_covariances(x1, x1, hps)) - self._dense(self.compute_covariances(x2, x2, hps))) / (2.0 * eps)
         mean_der = self.mean_columns((self.compute_mean(x1, hps) - self.compute_mean(x2, hps)) / (2.0 * eps))
         return k_g, kk_g, self._per_output(mean_der, x_out)
 
@@ -652,7 +675,7 @@ class GPposterior:
         hps = self.hyperparameters
         x_in = self._index_points(x_pred, x_out)
         mean = self._per_output(self.mean_columns(self.compute_mean(x_in, hps)), x_out)
-        kk = self.compute_covariances(x_in, x_in, hps)
+        kk = self._dense(self.compute_covariances(x_in, x_in, hps))
         if self.kronecker: kk = self._kronecker_pair_covariance(kk, *self._kronecker_pairs(len(x_pred), x_out, kk))
         return mean, self._shared_by_outputs(x_out, kk, pairs=True)
 

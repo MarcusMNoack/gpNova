@@ -8754,3 +8754,271 @@ def test_gp_options_reach_every_component_and_survive_pickling():
     assert gp.options is gp.data.options is gp.kv.options
     restored = pickle.loads(pickle.dumps(gp))
     assert restored.options == gp.options
+
+
+# =========================================================================
+# Kernels returning LowRank (gpnova.covariances) and the Fourier kernel
+# =========================================================================
+
+def test_low_rank_matrix_algebra():
+    from gpnova import LowRank
+    rng = np.random.default_rng(0)
+    L, R = rng.random((6, 3)), rng.random((4, 3))
+    A = LowRank(L, R)
+    dense = L @ R.T
+    assert A.shape == (6, 4) and A.rank == 3 and np.ndim(A) == 2 and "rank=3" in repr(A)
+    assert np.allclose(A.toarray(), dense) and np.allclose(A.T.toarray(), dense.T)
+    v = rng.random((4, 2))
+    assert np.allclose(A @ v, dense @ v) and np.allclose(rng.random((5, 6)) @ A * 0 + (np.ones((5, 6)) @ A), np.ones((5, 6)) @ dense)
+    assert np.allclose((2.0 * A).toarray(), 2 * dense) and np.allclose((A * 2.0).toarray(), 2 * dense)
+    assert np.allclose((A / 4.0).toarray(), dense / 4) and np.allclose((-A).toarray(), -dense)
+    S = LowRank(L)
+    assert S.is_symmetric() and LowRank(L, L.copy()).is_symmetric() and not A.is_symmetric()
+    assert np.allclose(S.diagonal(), np.diag(L @ L.T))
+    # differences: a shared factor is differenced entrywise, otherwise the factors are stacked
+    B = LowRank(rng.random((6, 3)), R.copy())
+    assert (A - B).rank == 3 and np.allclose((A - B).toarray(), dense - B.toarray())
+    C = LowRank(L.copy(), rng.random((4, 3)))
+    assert (A - C).rank == 3 and np.allclose((A - C).toarray(), dense - C.toarray())
+    E = LowRank(rng.random((6, 2)), rng.random((4, 2)))
+    assert (A - E).rank == 5 and np.allclose((A - E).toarray(), dense - E.toarray())
+    for bad in (lambda: A.diagonal(), lambda: A - LowRank(L), lambda: LowRank(L, rng.random((4, 2))),
+                lambda: LowRank(np.ones(3))):
+        with pytest.raises(ValueError):
+            bad()
+    # never densified by accident
+    for bad in (lambda: np.asarray(A), lambda: np.add(A, 1.0), lambda: A * np.ones(2), lambda: A / np.ones(2),
+                lambda: A - dense):
+        with pytest.raises(TypeError):
+            bad()
+
+
+def _fourier_reference(Z, x1, x2, h):
+    """The kernel of dev/fixed_rank_fourier_kernel_gpNova.md, dense."""
+    W = Z / h[1:Z.shape[1] + 1]
+    P1, P2 = x1 @ W.T, x2 @ W.T
+    return (h[0] / len(Z)) * (np.cos(P1) @ np.cos(P2).T + np.sin(P1) @ np.sin(P2).T)
+
+
+def test_fourier_kernel_matches_the_reference_and_its_gradient_is_exact():
+    from gpnova import LowRank
+    from gpnova.kernels import FourierKernel, fourier_directions
+    rng = np.random.default_rng(1)
+    for method in ("orthogonal", "iid", "sobol"):
+        for nu in (None, 1.5):
+            Z = fourier_directions(16, 3, method, nu, seed=3)
+            assert Z.shape == (16, 3) and np.all(np.isfinite(Z))
+    with pytest.raises(ValueError):
+        fourier_directions(4, 2, "lattice")
+    for bad in ({"input_dim": 0}, {"input_dim": 2, "n_frequencies": 0}):
+        with pytest.raises(ValueError):
+            FourierKernel(**bad)
+    k = FourierKernel(3, 40, seed=7)
+    assert k.rank == 80
+    x1, x2 = rng.random((30, 3)), rng.random((20, 3))
+    h = np.array([1.3, 0.15, 0.3, 0.07, 0.5])          # the fifth is not the kernel's
+    K = k(x1, x1, h)
+    assert isinstance(K, LowRank) and K.right is K.left
+    assert np.allclose(K.toarray(), _fourier_reference(k.directions, x1, x1, h))
+    assert np.allclose(K.diagonal(), h[0])
+    assert np.linalg.eigvalsh(K.toarray()).min() > -1e-10
+    assert np.allclose(k(x1, x2, h).toarray(), _fourier_reference(k.directions, x1, x2, h))
+    with pytest.raises(ValueError):
+        k(x1, x1, h[:3])
+    grads = k.gradient(x1, x2, h)
+    assert len(grads) == 5 and grads[4] is None
+    for i in range(4):
+        e = np.zeros(5)
+        e[i] = 1e-6 * h[i]
+        fd = (_fourier_reference(k.directions, x1, x2, h + e) - _fourier_reference(k.directions, x1, x2, h - e)) / (2 * e[i])
+        assert np.allclose(grads[i].toarray(), fd, rtol=1e-5, atol=1e-6 * np.abs(fd).max()), i
+        assert np.allclose(k.gradient(x1, x1, h, i).toarray(), k.gradient(x1, x1.copy(), h, i).toarray())
+
+
+def _low_rank_problem(n=200, outputs=1, seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.random((n, 2))
+    f = np.sin(6 * x[:, 0]) * np.cos(4 * x[:, 1])
+    y = np.column_stack([f + 0.3 * j for j in range(outputs)]) + 0.05 * rng.standard_normal((n, outputs))
+    return x, (y[:, 0] if outputs == 1 else y), rng.random((15, 2))
+
+
+def _low_rank_test_noise(x, h):
+    return np.full(len(x), h[3])
+
+
+def _low_rank_test_mean(x, h):
+    return np.full(len(x), h[4])
+
+
+def _dense_twin(kernel):
+    """The same kernel, returning dense arrays, with its exact dense gradient: the reference."""
+    def k(a, b, h):
+        return kernel(a, b, h).toarray()
+
+    def kg(a, b, h):
+        return np.array([np.zeros((len(a), len(b))) if g is None else g.toarray() for g in kernel.gradient(a, b, h)])
+    return k, kg
+
+
+def test_low_rank_kernel_gp_equals_the_dense_gp():
+    """A kernel returning LowRank selects the low-rank mode and changes nothing but the cost."""
+    import pickle
+    from gpnova import LowRank
+    from gpnova.kernels import FourierKernel
+    x, y, xp = _low_rank_problem()
+    k = FourierKernel(2, 20, seed=3)
+    dk, dkg = _dense_twin(k)
+    # signal variance, two length scales, a noise level, a constant mean
+    h = np.array([1.2, 0.2, 0.3, 0.004, 0.1])
+    kw = dict(noise_function=_low_rank_test_noise, prior_mean_function=_low_rank_test_mean)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        low = GP(x, y, h, kernel_function=k, **kw)
+        ref = GP(x, y, h, kernel_function=dk, kernel_function_grad=dkg, **kw)
+    assert low.kv.mode == "low_rank" and isinstance(low.K, LowRank) and low.kv.factor_kernel
+    h2 = h * np.array([0.9, 1.1, 0.8, 1.2, 1.0])
+    assert np.isclose(low.log_likelihood(), ref.log_likelihood(), rtol=1e-10)
+    assert np.isclose(low.log_likelihood(h2), ref.log_likelihood(h2), rtol=1e-10)
+    g_ref = ref.marginal_likelihood.neg_log_likelihood_gradient()
+    assert np.allclose(low.marginal_likelihood.neg_log_likelihood_gradient(), g_ref, rtol=1e-7)
+    assert np.allclose(low.marginal_likelihood.neg_log_likelihood_gradient(h2),
+                       ref.marginal_likelihood.neg_log_likelihood_gradient(h2), rtol=1e-7)
+    # the posterior, factored and dense paths alike
+    for method, key, extra in (("posterior_mean", "m(x)", {}), ("posterior_mean", "m(x)", {"hyperparameters": h2}),
+                               ("posterior_covariance", "v(x)", {"variance_only": True}),
+                               ("posterior_covariance", "S", {}), ("posterior_covariance", "v(x)", {"add_noise": True}),
+                               ("posterior_mean_grad", "dm/dx", {}), ("posterior_covariance_grad", "dv/dx", {})):
+        a, b = getattr(low, method)(xp, **extra)[key], getattr(ref, method)(xp, **extra)[key]
+        # the gradients in x are one-sided differences with step 1e-8 on both sides, of the
+        # factors here and of the dense matrices there: equal to that accuracy
+        tolerance = dict(rtol=1e-5, atol=1e-6) if method.endswith("grad") else dict(rtol=1e-6, atol=1e-8)
+        assert np.allclose(a, b, **tolerance), (method, extra)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for method, key in (("joint_gp_prior", "S"), ("gp_entropy", "entropy"),
+                            ("gp_mutual_information", "mutual information")):
+            assert np.allclose(getattr(low, method)(xp[:4])[key], getattr(ref, method)(xp[:4])[key])
+        assert np.allclose(low.joint_gp_prior_grad(xp[:4], 0)["dS/dx"], ref.joint_gp_prior_grad(xp[:4], 0)["dS/dx"],
+                           atol=1e-6)
+    assert any("low-rank K that discards its compact form" in str(w.message) for w in caught)
+    assert np.isclose(low.gp_relative_information_entropy(xp[:4])["RIE"], ref.gp_relative_information_entropy(xp[:4])["RIE"])
+    # appending refactors from the kernel's factor; a pickle round trip keeps the mode
+    x_new = np.array([[0.2, 0.4], [0.7, 0.1]])
+    for gp in (low, ref):
+        gp.update_gp_data(x_new, np.sin(x_new[:, 0]), append=True)
+    assert isinstance(low.K, LowRank) and low.K.shape == (202, 202)
+    assert np.isclose(low.log_likelihood(), ref.log_likelihood(), rtol=1e-10)
+    for gp in (low, ref):
+        gp.update_gp_data(x, y, append=False)
+    assert np.isclose(low.log_likelihood(), ref.log_likelihood(), rtol=1e-10)
+    restored = pickle.loads(pickle.dumps(low))
+    assert restored.kv.factor_kernel and np.isclose(restored.log_likelihood(), low.log_likelihood())
+    # and it trains
+    before = low.log_likelihood()
+    bounds = np.array([[0.1, 5.], [0.02, 1.], [0.02, 1.], [1e-4, 0.1], [-1., 1.]])
+    low.train(hyperparameter_bounds=bounds, method="local", n_restarts=1, max_iter=20)
+    assert low.log_likelihood() >= before
+
+
+def test_low_rank_kernel_gradient_sources_agree():
+    """The kernel's own gradient, central differences of the factor, a user gradient in factor,
+    dense or sparse form, per direction or all at once: one answer."""
+    from gpnova import LowRank
+    from gpnova.kernels import FourierKernel
+    x, y, _ = _low_rank_problem(n=120, outputs=2)
+    k = FourierKernel(2, 15, seed=4)
+    dk, dkg = _dense_twin(k)
+    h = np.array([0.9, 0.25, 0.2, 0.7])                     # the last hyperparameter is unused
+    noise = np.full(len(x), 0.003)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ref = GP(x, y, h, noise_variances=noise, kernel_function=dk, kernel_function_grad=dkg)
+        expected = ref.marginal_likelihood.neg_log_likelihood_gradient()
+        expected_1 = ref.marginal_likelihood.neg_log_likelihood_gradient(component=1)
+
+        def build(**kw):
+            return GP(x, y, h, noise_variances=noise, **kw)
+
+        sources = {
+            "kernel.gradient": build(kernel_function=k),
+            "central differences": build(kernel_function=lambda a, b, hh: k(a, b, hh)),
+            "user, LowRank": build(kernel_function=k, kernel_function_grad=lambda a, b, hh: k.gradient(a, b, hh)),
+            "user, per direction": build(kernel_function=k, gradient_per_direction=True,
+                                         kernel_function_grad=lambda a, b, hh, d: k.gradient(a, b, hh, d)),
+            "user, dense and sparse": build(kernel_function=k, kernel_function_grad=lambda a, b, hh: [
+                dkg(a, b, hh)[0], sparse.csr_matrix(dkg(a, b, hh)[1]), k.gradient(a, b, hh, 2), None]),
+        }
+    for name, gp in sources.items():
+        assert isinstance(gp.K, LowRank), name
+        assert np.allclose(gp.marginal_likelihood.neg_log_likelihood_gradient(), expected, rtol=1e-6), name
+        assert np.allclose(gp.marginal_likelihood.neg_log_likelihood_gradient(component=1), expected_1, rtol=1e-6), name
+    # central differences skip a hyperparameter the kernel does not depend on, one at a time or all
+    fd = sources["central differences"].prior
+    assert fd.low_rank_dk_dh(x, h, 3) is None
+    every = fd.low_rank_dk_dh(x, h)
+    assert len(every) == 4 and every[3] is None
+    assert np.allclose(every[1].toarray(), dkg(x, x, h)[1], rtol=1e-5, atol=1e-7)
+
+
+def test_low_rank_kernel_rejections():
+    from gpnova import LowRank
+    from gpnova.kernels import FourierKernel
+    from gpnova.gp_lin_alg import calculate_low_rank_factorization, LowRankPlusDiagonal
+    from gpnova.gp2Scale_covariance import block_to_coo, _as_csr
+    x, y, _ = _low_rank_problem(n=60)
+    k = FourierKernel(2, 10, seed=5)
+    h = np.array([1.0, 0.3, 0.3])
+    noise = np.full(len(x), 0.01)
+    # a linalg_mode naming another structure is ignored, with a warning; a low-rank one is accepted
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gp = GP(x, y, h, noise_variances=noise, kernel_function=k, linalg_mode="Chol")
+        GP(x, y, h, noise_variances=noise, kernel_function=k, linalg_mode="low_rank_7")
+    assert gp.kv.mode == "low_rank"
+    assert sum("selects the low-rank mode" in str(w.message) for w in caught) == 1
+
+    # the structure is fixed by the first evaluation
+    def switching(a, b, hh):
+        return k(a, b, hh) if hh[0] < 2 else k(a, b, hh).toarray()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, h, noise_variances=noise, kernel_function=switching)
+    with pytest.raises(Exception, match="same structure every time"):
+        gp.log_likelihood(np.array([3.0, 0.3, 0.3]))
+    # K of the data must be symmetric in its factors
+    phi = k.features(x, h)
+    with pytest.raises(ValueError, match="same factor on both sides"):
+        calculate_low_rank_factorization(LowRank(phi, 2 * phi), noise, 1)
+    # gp2Scale assembles a sparse K and refuses a LowRank block, in both of its paths
+    for assemble in (lambda m: block_to_coo(m, np.int32), _as_csr):
+        with pytest.raises(ValueError, match="gp2Scale does not support kernels returning LowRank"):
+            assemble(LowRank(phi))
+    # diag((K + D)^-1) in chunks, and L^T (K + D)^-1 L = I - C^-1
+    factor = LowRankPlusDiagonal(phi, noise)
+    inverse = np.linalg.inv(phi @ phi.T + np.diag(noise))
+    assert np.allclose(factor.diag_inverse(chunk=7), np.diag(inverse))
+    assert np.allclose(factor.projected_inverse(), phi.T @ inverse @ phi)
+    assert factor.projected_inverse() is factor.projected_inverse()
+
+
+def test_low_rank_posterior_with_a_differently_factored_cross_covariance():
+    """A kernel may split k(x_data, x_pred) into factors other than K's own; the posterior then
+    solves for phi(x_data)^T (K+V)^-1 phi(x_data) instead of taking it from the factorization."""
+    from gpnova import LowRank
+    from gpnova.kernels import FourierKernel
+    x, y, xp = _low_rank_problem(n=80)
+    k = FourierKernel(2, 12, seed=6)
+
+    def rescaled(a, b, hh):
+        K = k(a, b, hh)
+        return K if b is a else LowRank(2.0 * K.left, K.right / 2.0)
+    h = np.array([1.0, 0.3, 0.25])
+    noise = np.full(len(x), 0.01)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, h, noise_variances=noise, kernel_function=rescaled)
+        ref = GP(x, y, h, noise_variances=noise, kernel_function=_dense_twin(k)[0])
+    for variance_only in (True, False):
+        a = gp.posterior_covariance(xp, variance_only=variance_only)["v(x)"]
+        assert np.allclose(a, ref.posterior_covariance(xp, variance_only=variance_only)["v(x)"], atol=1e-10)

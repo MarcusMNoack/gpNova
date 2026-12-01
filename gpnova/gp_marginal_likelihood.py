@@ -1,6 +1,7 @@
 import numpy as np
 import time
 from .gp_lin_alg import *
+from .covariances import LowRank
 from loguru import logger
 
 
@@ -115,6 +116,13 @@ class GPMarginalLikelihood:
 
     def kronecker_hyperparameter_gradient(self, x, hyperparameters, factor_gradients):
         return self.prior.kronecker_hyperparameter_gradient(x, hyperparameters, factor_gradients)
+
+    def low_rank_dk_dh(self, x, hyperparameters, direction=None):
+        return self.prior.low_rank_dk_dh(x, hyperparameters, direction=direction)
+
+    @property
+    def user_kernel_grad(self):
+        return self.prior.user_kernel_grad
     ###################################################################
     def addKV(self, K, V):
         return self.kv.addKV(K, V)
@@ -276,6 +284,7 @@ class GPMarginalLikelihood:
         """
         if self.kronecker: return self._kronecker_neg_log_likelihood_gradient(hyperparameters)
         if self.gp2Scale: raise Exception("Can't compute neg_log_likelihood_gradient for gp2Scale")
+        if isinstance(self.K, LowRank): return self._low_rank_neg_log_likelihood_gradient(hyperparameters, component)
         dK_dH = None
         # "low_rank": every solve below goes through the Woodbury factorization, O(N^2 r) per
         # hyperparameter instead of the O(N^3) dense solve, and K + V is never formed
@@ -350,6 +359,60 @@ class GPMarginalLikelihood:
             else:
                 dL_dH[i] = 0.0
         return dL_dH + dL_dHm
+
+    def _low_rank_neg_log_likelihood_gradient(self, hyperparameters, component):
+        """The gradient for a kernel returning LowRank, without forming K or any dK/dh.
+
+        With C = K + V factored by the Woodbury identity and dK/dh = U W^T a LowRank (from
+        :py:meth:`gpnova.gp_prior.GPprior.low_rank_dk_dh`), both terms of
+        dL/dh = 1/2 alpha^T dK alpha - 1/2 tr(C^-1 dK) stay in factor form:
+        alpha^T U W^T alpha = (U^T alpha) . (W^T alpha), and tr(C^-1 U W^T) = sum(C^-1 U * W),
+        O(N r^2) per hyperparameter. The noise terms use diag(C^-1). A dense or sparse dK/dh
+        (a user's ``kernel_function_grad`` may return one) is accepted, at its own cost.
+        """
+        if hyperparameters is None:
+            hyperparameters = self.hyperparameters
+            factor, KVinvY = self.low_rank_factor, self.KVinvY
+        else:
+            K = self.compute_prior_covariance_matrix(self.x_data, hyperparameters)
+            V = self.calculate_V(self.x_data, hyperparameters)
+            m = self.compute_mean(self.x_data, hyperparameters)
+            factor = self.low_rank_factorization(K, V)
+            KVinvY = factor.solve(self.y_data - self.mean_columns(m)).reshape(self.y_data.shape)
+        # as in the dense gradient: the columns' likelihoods are averaged, `component` picks one
+        B = KVinvY if component is None else KVinvY[:, [component]]
+        columns = B.shape[1]
+        dm_dh = self.dm_dh(self.x_data, hyperparameters)
+        if not self.gradient_per_direction: noise_der = self.calculate_V_grad(self.x_data, hyperparameters)
+        # one dK/dh at a time -- each is a pair of N x 2r factors -- unless the user's gradient
+        # function returns them all at once (gradient_per_direction=False)
+        all_at_once = self.user_kernel_grad and not self.gradient_per_direction
+        if all_at_once: kernel_der = self.low_rank_dk_dh(self.x_data, hyperparameters)
+        diag_inverse = None
+        gradient = np.zeros(len(hyperparameters))
+        for i in range(len(hyperparameters)):
+            dm = self.mean_columns(dm_dh[i])
+            gradient[i] = -np.sum((dm if component is None else dm[:, [component]]) * B) / columns
+            # as in the dense gradient: mean and kernel/noise hyperparameters are disjoint
+            if gradient[i] != 0.0: continue
+            dK = kernel_der[i] if all_at_once else self.low_rank_dk_dh(self.x_data, hyperparameters, i)
+            dV = self.calculate_V_grad(self.x_data, hyperparameters, direction=i) if self.gradient_per_direction \
+                else noise_der[i]
+            quadratic, trace = 0.0, 0.0
+            if isinstance(dK, LowRank):
+                quadratic = np.sum((dK.left.T @ B) * (dK.right.T @ B)) / columns
+                trace = np.sum(factor.solve(dK.left) * dK.right)
+            elif dK is not None:
+                dK = dK.toarray() if sparse.issparse(dK) else np.asarray(dK, dtype=float)
+                quadratic = np.sum(B * (dK @ B)) / columns
+                trace = np.trace(factor.solve(dK))
+            dV = np.asarray(dV, dtype=float)
+            if np.any(dV):
+                if diag_inverse is None: diag_inverse = factor.diag_inverse()
+                quadratic += np.sum(dV[:, None] * B ** 2) / columns
+                trace += np.sum(dV * diag_inverse)
+            gradient[i] = -0.5 * (quadratic - trace)
+        return gradient
 
     def _kronecker_neg_log_likelihood_gradient(self, hyperparameters):
         """The gradient for GP(multi_task_mode='kronecker'), without ever forming K or dK/dh.

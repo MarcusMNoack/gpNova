@@ -138,11 +138,19 @@ class GP:
         :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_gpu`.
         See :py:mod:`gpnova.kernels` for those, their support-aware sparse variants, and the
         other built-in kernels.
-        The output is a matrix, an N1 x N2 numpy array.
+        The output is a matrix, an N1 x N2 numpy array, or a structure that selects the linear
+        algebra: a scipy sparse matrix (gp2Scale), a list of factors
+        (``multi_task_mode='kronecker'``, see there), or a :py:class:`gpnova.LowRank`.
+        A kernel of finite rank r that returns ``LowRank(phi(x1), phi(x2))``, with phi its
+        (len(x), r) features, puts the GP in the low-rank mode by itself: K is never formed,
+        K + V is factored from phi by the Woodbury identity and the determinant lemma, exactly,
+        at O(N r^2) per likelihood evaluation and O(N r) memory, and the gradient and the
+        posterior stay in factor form too. No ``linalg_mode`` is needed; one naming another
+        structure is ignored with a warning. :py:class:`gpnova.kernels.FourierKernel` is such a
+        kernel. The kernel must return the same structure every time, and phi(x) phi(x)^T for
+        the data (the same factor on both sides). Not with gp2Scale.
         This callable receives the full hyperparameter vector but must only use
         the indices reserved for the kernel (disjoint from mean and noise indices).
-        With ``multi_task_mode='kronecker'`` the kernel receives the inputs only and returns a list of
-        factors instead, and so does its gradient; see ``multi_task_mode``.
     kernel_function_grad : Callable, optional
         A function that calculates the derivative of the ``kernel_function`` with respect to the hyperparameters.
         If provided, it will be used for local training (optimization) and can speed up the calculations.
@@ -154,6 +162,11 @@ class GP:
         The output is a numpy array of shape (len(hps) x N).
         If ``gradient_per_direction`` is ``False``, the function's input is x1, x2, and hyperparameters.
         The output is a numpy array of shape (len(hyperparameters) x N1 x N2). See ``gradient_per_direction``.
+        For a kernel returning :py:class:`gpnova.LowRank`, each derivative may be a ``LowRank`` itself
+        (a list of them, or one per direction), or None for a hyperparameter the kernel does not use;
+        dense and sparse arrays are accepted too, at their own cost. Without this function such a
+        kernel's own ``gradient`` method is used if it has one (:py:class:`gpnova.kernels.FourierKernel`
+        does), otherwise central differences of its factors, both without forming any N x N matrix.
     prior_mean_function : Callable, optional
         A function f(x, hyperparameters, [args]) that evaluates the prior mean at a set of input position.
         It accepts as input
@@ -301,7 +314,9 @@ class GP:
           Requires vector (diagonal), strictly positive noise. If K has a lower rank, the factor
           stops there and stays exact; if a higher one, a warning reports the trace left out,
           and the mode approximates K by its rank-r factor. Equivalent to ``"low_rank"`` with
-          ``options.low_rank.rank = r``.
+          ``options.low_rank.rank = r``. A kernel that knows its features does better by
+          returning them as a :py:class:`gpnova.LowRank`: K is then never formed, and this
+          mode is selected without a ``linalg_mode`` (see ``kernel_function``).
         * ``"sparseCGpre"`` — preconditioned conjugate-gradient. The preconditioner type
           is selected by ``options.preconditioner.type`` (default ``"ilu"``;
           also compiled incomplete Cholesky ``"ichol"``/``"ic"``/``"incomplete_cholesky"``,

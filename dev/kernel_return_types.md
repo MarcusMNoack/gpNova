@@ -1,6 +1,6 @@
 # Kernel Return Types and Fixed Sparsity Patterns
 
-*Design note, November 30, 2026. Status: decided in principle, not implemented. Roadmap: §3.2.1, §3.3.1–3.3.5.*
+*Design note, November 30, 2026. Status: decided; §5 (LowRank) implemented, the rest not yet. Roadmap: §3.2.1, §3.3.1–3.3.4.*
 
 ## 1. Decisions
 
@@ -23,7 +23,7 @@
 | `np.ndarray` | dense: Cholesky and the other dense modes | exists |
 | a `scipy.sparse` matrix, any format | sparse; converted to CSR once per evaluation | exists |
 | values on a fixed pattern (§4) | sparse; written into a stored CSR pattern, no conversion | new (§3.3.1) |
-| `LowRank(U, W)`, meaning U Wᵀ (§5) | Woodbury and the determinant lemma; K never formed | new (§3.2.1) |
+| `LowRank(U, W)`, meaning U Wᵀ (§5) | Woodbury and the determinant lemma; K never formed | exists (`gpnova.LowRank`) |
 | `SparsePlusLowRank(S, LowRank(U, U))` (§6) | SPARKLE: sparse solves with S + V, Q × Q Woodbury correction | new (§3.3.3) |
 | a list `[K_x, F_1, …]` | Kronecker | exists |
 
@@ -156,7 +156,7 @@ Settled: who supplies the worst case, and what happens for kernels whose support
 
 ## 8. Order of work
 
-1. `LowRank` return type and the low-rank mode using it (§5.1). Small, exact, testable against today's low-rank mode; makes the Fourier kernel (§3.3.5) efficient.
+1. *Done (2026-11-30).* `LowRank` return type and the low-rank mode using it (§5.1), with `kernels.FourierKernel` as its first kernel.
 2. The `CompactKernel` protocol, `options.sparsity`, the upper-triangle CSR pattern store and its rules (§4), with the anisotropic Wendland kernel as the first implementation. Tested against today's gp2Scale path at the worst case and inside it.
 3. Distribution by row ranges (§4.4) and gp2Scale without Dask (§3.3.2).
 4. `SparsePlusLowRank` and the SPARKLE `GPkv` mode (§6). SLE is tabled until these exist (roadmap §3.3.4).

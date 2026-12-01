@@ -12,6 +12,7 @@ from scipy.spatial.distance import cdist
 from .gp_lin_alg import (get_gpu_engine as _get_gpu_engine,
                          _torch_gpu_device as _get_torch_gpu_device)
 from .options import KroneckerOptions as _KroneckerOptions
+from .covariances import LowRank
 
 
 def squared_exponential_kernel(distance, length):
@@ -1073,3 +1074,152 @@ class CoregionalizationKernel:
         return np.vstack([np.column_stack([ranges / 100.0, ranges * 10.0]),
                           np.column_stack([-w, w]),
                           np.column_stack([variances / 1000.0, variances * 10.0])])
+
+
+#: the samplers :py:func:`fourier_directions` accepts
+FOURIER_SAMPLERS = ("orthogonal", "iid", "sobol")
+
+
+def fourier_directions(n_frequencies, input_dim, method="orthogonal", nu=None, seed=0):
+    """The fixed frequency directions of :py:class:`FourierKernel`, one per row: (M, D).
+
+    Parameters
+    ----------
+    n_frequencies : int
+        M, the number of frequencies.
+    input_dim : int
+        D, the input dimension.
+    method : str, optional
+        ``"orthogonal"`` (the default): orthogonal random features, blocks of D mutually
+        orthogonal rows with chi_D-distributed norms (Yu et al., 2016), which lowers the
+        variance of the kernel approximation without changing its distribution.
+        ``"iid"``: independent standard normal rows. ``"sobol"``: scrambled Sobol points
+        through the inverse normal CDF (choose M a power of 2).
+    nu : float, optional
+        None (the default) for the squared exponential kernel (Gaussian spectral density);
+        a number for the Matern kernel of smoothness nu, by rescaling every row to a
+        multivariate Student-t vector with 2 nu degrees of freedom.
+    seed : int, optional
+        The random seed. The directions must stay fixed for the life of a GP: drawing new
+        ones would make the likelihood a random function of the hyperparameters.
+    """
+    from scipy.stats import norm, qmc
+    rng = np.random.default_rng(seed)
+    if method == "iid":
+        Z = rng.standard_normal((n_frequencies, input_dim))
+    elif method == "orthogonal":
+        blocks = []
+        for _ in range(int(np.ceil(n_frequencies / input_dim))):
+            Q, _ = np.linalg.qr(rng.standard_normal((input_dim, input_dim)))
+            radii = np.sqrt(rng.chisquare(df=input_dim, size=input_dim))
+            blocks.append(radii[:, None] * Q.T)       # the rows of Q.T are orthonormal
+        Z = np.vstack(blocks)[:n_frequencies]
+    elif method == "sobol":
+        u = qmc.Sobol(input_dim, scramble=True, seed=rng).random(n_frequencies)
+        Z = norm.ppf(np.clip(u, 1e-12, 1.0 - 1e-12))
+    else:
+        raise ValueError(f"Unknown Fourier sampler {method!r}; choose one of {FOURIER_SAMPLERS}.")
+    if nu is not None:
+        u = rng.chisquare(df=2.0 * nu, size=n_frequencies)
+        Z = Z * np.sqrt(2.0 * nu / u)[:, None]
+    return Z
+
+
+class FourierKernel:
+    """A stationary kernel of fixed, finite rank: random Fourier features with ARD length scales.
+
+        k(x, x') = sigma^2 / M  sum_j cos(w_j^T (x - x')),   w_j = z_j / l  (elementwise),
+
+    with M fixed directions z_j (:py:func:`fourier_directions`) and the hyperparameters
+    ``[sigma^2, l_1, ..., l_D]``: D + 1, like the default kernel; any further ones (noise, mean)
+    are left alone. Through cos(a - b) = cos a cos b + sin a sin b the kernel is the inner
+    product of the features
+
+        phi(x) = sqrt(sigma^2 / M) [cos(w_1^T x), ..., cos(w_M^T x), sin(w_1^T x), ..., sin(w_M^T x)],
+
+    so it returns ``LowRank(phi(x1), phi(x2))``: rank r = 2M, positive semi-definite for any
+    hyperparameters, and k(x, x) = sigma^2 exactly. A GP with this kernel uses the low-rank
+    mode on its own -- K is never formed -- at O(N r^2) per likelihood evaluation and O(N r)
+    memory, and the likelihood gradient comes from :py:meth:`gradient`, also without forming
+    any N x N matrix.
+
+    As M grows, k tends to the ARD squared exponential kernel (``nu=None``) or the ARD Matern
+    kernel of smoothness ``nu``. At finite M it is a kernel of its own, with two properties to
+    know: far from each other, points stay correlated at about sigma^2 / sqrt(2M); and since
+    every feature spans the whole domain, the posterior variance away from the data shrinks
+    with N ("variance starvation"), which matters wherever decisions depend on it. Scale the
+    inputs to [0, 1]; the length scales' lower bound then sets the highest frequency. The
+    method is described in ``dev/fixed_rank_fourier_kernel_gpNova.md``.
+
+    Parameters
+    ----------
+    input_dim : int
+        D, the input dimension.
+    n_frequencies : int, optional
+        M; the rank is 2M. Default 200. Useful when N is much larger than 2M.
+    method, nu, seed
+        Passed to :py:func:`fourier_directions`: the sampler (``"orthogonal"`` by default),
+        the Matern smoothness (None, squared exponential), and the seed (0).
+    """
+
+    def __init__(self, input_dim, n_frequencies=200, method="orthogonal", nu=None, seed=0):
+        if int(input_dim) < 1 or int(n_frequencies) < 1:
+            raise ValueError("FourierKernel needs input_dim >= 1 and n_frequencies >= 1.")
+        self.input_dim = int(input_dim)
+        self.n_frequencies = int(n_frequencies)
+        self.method, self.nu, self.seed = method, nu, seed
+        self.directions = fourier_directions(self.n_frequencies, self.input_dim, method, nu, seed)
+
+    @property
+    def rank(self):
+        return 2 * self.n_frequencies
+
+    def _check(self, hps):
+        if len(hps) < self.input_dim + 1:
+            raise ValueError(f"FourierKernel needs {self.input_dim + 1} hyperparameters "
+                             f"[signal variance, {self.input_dim} length scales], got {len(hps)}.")
+
+    def _projections(self, x, hps):
+        """P[a, j] = w_j^T x_a, (len(x), M)."""
+        return np.asarray(x, dtype=float) @ (self.directions / np.asarray(hps[1:self.input_dim + 1])).T
+
+    def features(self, x, hps):
+        """phi(x), (len(x), 2M)."""
+        self._check(hps)
+        P = self._projections(x, hps)
+        return np.sqrt(hps[0] / self.n_frequencies) * np.hstack([np.cos(P), np.sin(P)])
+
+    def __call__(self, x1, x2, hps):
+        f1 = self.features(x1, hps)
+        return LowRank(f1, f1 if x2 is x1 else self.features(x2, hps))
+
+    def gradient(self, x1, x2, hps, direction=None):
+        """dk/dh in factor form: a LowRank per hyperparameter, None for those the kernel does not use.
+
+        All of them as a list, or the one for ``direction``. For a length scale,
+        dK = dphi(x1) phi(x2)^T + phi(x1) dphi(x2)^T, a LowRank of rank 4M; for the signal
+        variance dK = K / sigma^2. Usable as ``kernel_function_grad`` with either setting of
+        ``gradient_per_direction``; a GP with this kernel uses it even when none is given.
+        """
+        if direction is None:
+            return [self.gradient(x1, x2, hps, i) for i in range(len(hps))]
+        self._check(hps)
+        if direction > self.input_dim:
+            return None
+        f1 = self.features(x1, hps)
+        f2 = f1 if x2 is x1 else self.features(x2, hps)
+        if direction == 0:
+            return LowRank(f1 / hps[0], f2)
+        i = direction - 1
+        scale = np.sqrt(hps[0] / self.n_frequencies)
+
+        def dphi(x):
+            P = self._projections(x, hps)
+            # dP/dl_i = -x_i z_ji / l_i^2
+            dP = -np.outer(np.asarray(x, dtype=float)[:, i], self.directions[:, i]) / hps[1 + i] ** 2
+            return scale * np.hstack([-np.sin(P) * dP, np.cos(P) * dP])
+
+        d1 = dphi(x1)
+        d2 = d1 if x2 is x1 else dphi(x2)
+        return LowRank(np.hstack([d1, f1]), np.hstack([f2, d2]))
+

@@ -15,11 +15,12 @@ from .gp import GP
 from .gp_mcmc import gpMCMC, ProposalDistribution
 from .options import (GPOptions, LogdetOptions, KrylovOptions, PreconditionerOptions,
                       LowRankOptions, KroneckerOptions, GPUOptions)
+from .covariances import LowRank
 from . import ggmp
 
 
 __all__ = ['GP', 'gpMCMC', 'ProposalDistribution', 'ggmp',
            'GPOptions', 'LogdetOptions', 'KrylovOptions', 'PreconditionerOptions',
-           'LowRankOptions', 'KroneckerOptions', 'GPUOptions']
+           'LowRankOptions', 'KroneckerOptions', 'GPUOptions', 'LowRank']
 
 logger.disable('gpnova')

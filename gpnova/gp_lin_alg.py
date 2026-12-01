@@ -23,6 +23,7 @@ from scipy.sparse import identity
 from scipy.sparse.linalg import cg, minres, onenormest, splu, spsolve, spsolve_triangular
 
 from .options import GPOptions, normalize_preconditioner_type
+from .covariances import LowRank
 
 warnings.simplefilter("once", UserWarning)
 
@@ -510,6 +511,7 @@ class LowRankPlusDiagonal:
             block = self.L[start:start + chunk]
             C += block.T @ (block / self.d[start:start + chunk, None])
         self._C_factor = cho_factor(C, lower=True)
+        self._projected_inverse = None
 
     @property
     def rank(self):
@@ -525,6 +527,28 @@ class LowRankPlusDiagonal:
 
     def logdet(self):
         return float(np.sum(np.log(self.d)) + 2.0 * np.sum(np.log(np.diag(self._C_factor[0]))))
+
+    def projected_inverse(self):
+        """L^T (K + D)^-1 L, (r, r), for the factor L itself: I - C^-1 by the Woodbury identity.
+
+        With G = L^T D^-1 L = C - I, L^T (K + D)^-1 L = G - G C^-1 G = G C^-1 (C - G) = I - C^-1:
+        O(r^3), no solve with N rows. It is what a posterior variance needs when the
+        cross-covariance's data factor is this L (:py:class:`gpnova.covariances.LowRank`).
+        """
+        if self._projected_inverse is None:
+            r = self.rank
+            self._projected_inverse = np.eye(r) - cho_solve(self._C_factor, np.eye(r))
+        return self._projected_inverse
+
+    def diag_inverse(self, chunk=100000):
+        """diag((K + D)^-1) = 1/d - rowsums((D^-1 L R^-T)^2), with C = R R^T: O(N r^2), no N x N array."""
+        R = self._C_factor[0]
+        out = np.empty(len(self.d))
+        for start in range(0, len(self.d), chunk):
+            block = self.L[start:start + chunk] / self.d[start:start + chunk, None]
+            G = solve_triangular(R, block.T, lower=True)          # R^-1 (D^-1 L)^T, (r, chunk)
+            out[start:start + chunk] = 1.0 / self.d[start:start + chunk] - np.sum(G * G, axis=0)
+        return out
 
 
 def _pivoted_cholesky(K, rank, tol):
@@ -561,7 +585,11 @@ def _pivoted_cholesky(K, rank, tol):
 
 
 def calculate_low_rank_factorization(K, V, rank, options=None):
-    """Factor K + V for ``linalg_mode="low_rank_<r>"``: a rank-``rank`` pivoted Cholesky of K.
+    """Factor K + V in the low-rank mode.
+
+    A :py:class:`gpnova.covariances.LowRank` K -- the kernel returned its factor -- is used as
+    it is: K = L L^T with L its factor, exact, and ``rank`` is not needed. Otherwise K is a
+    stored matrix (``linalg_mode="low_rank_<r>"``), factored by a rank-``rank`` pivoted Cholesky.
 
     ``V`` must be the noise variances as a vector, all positive -- the Woodbury identity needs
     V^-1, which for a full noise matrix would cost what this mode avoids. If K turns out to have
@@ -579,6 +607,14 @@ def calculate_low_rank_factorization(K, V, rank, options=None):
     d = np.asarray(V, dtype=float)
     if not np.all(np.isfinite(d)) or np.any(d <= 0.0):
         raise ValueError("linalg_mode 'low_rank' needs strictly positive, finite noise variances.")
+    if isinstance(K, LowRank):
+        if not K.is_symmetric():
+            raise ValueError("The kernel returned a LowRank covariance of the data with two different "
+                             "factors; K = phi(x) phi(x)^T needs the same factor on both sides.")
+        factor = LowRankPlusDiagonal(K.left, d)
+        logger.debug("low-rank factorization from the kernel's factor (rank {}) compute time: {} seconds. "
+                     "(n = {})", factor.rank, time.time() - st, K.shape[0])
+        return factor
     rank = max(1, min(int(rank), K.shape[0]))
     L, residual = _pivoted_cholesky(K, rank, tol=float(options.low_rank.tol))
     trace = float(np.sum(K.diagonal()))

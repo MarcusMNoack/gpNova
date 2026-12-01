@@ -8,6 +8,7 @@ from scipy.sparse import issparse
 
 from .gp_lin_alg import *
 from .options import GPOptions
+from .covariances import LowRank
 
 
 ##################################################################
@@ -158,8 +159,17 @@ class GPkv:
                               "sparseSolve", "a set of callables"]
         K, V, m = self._get_KVm()
 
-        # set by GP(multi_task_mode='kronecker'), never by linalg_mode: K is then a list of factors
+        # the kernel's return type selects the linear algebra, linalg_mode only a solver within it
+        # (dev/kernel_return_types.md): GP(multi_task_mode='kronecker') makes K a list of factors,
+        # and a kernel returning LowRank -- its own factor -- the low-rank mode, without a rank
+        # to set and without forming K
+        self.factor_kernel = isinstance(K, LowRank)
         if self.kronecker: self.mode = "kronecker"
+        elif self.factor_kernel:
+            if linalg_mode is not None and linalg_mode != "low_rank":
+                warnings.warn(f"The kernel returns a LowRank covariance, which selects the low-rank "
+                              f"mode; linalg_mode={linalg_mode!r} is ignored.")
+            self.mode = "low_rank"
         elif self.gp2Scale: self.mode = self._set_gp2Scale_mode(K)
         elif linalg_mode is not None: self.mode = linalg_mode
         else: self.mode = "Chol"
@@ -622,6 +632,9 @@ class GPkv:
 
     def low_rank_factorization(self, K, V):
         """The ``"low_rank"`` factorization of K + V; K and the noise vector V kept apart."""
+        if self.factor_kernel and not isinstance(K, LowRank):
+            raise ValueError(f"The kernel returned a LowRank covariance at first and a "
+                             f"{type(K).__name__} now; it has to return the same structure every time.")
         return calculate_low_rank_factorization(K, V, self.options.low_rank.rank, options=self.options)
 
     def kronecker_factorization(self, K, V):
@@ -870,6 +883,7 @@ class GPkv:
             Last_preconditioner_error=self.Last_preconditioner_error,
             Preconditioner_failure=self.Preconditioner_failure,
             low_rank_factor=self.low_rank_factor,
+            factor_kernel=self.factor_kernel,
             kronecker_factor=self.kronecker_factor,
             custom_obj=self.custom_obj,
             allowed_modes=self.allowed_modes,
