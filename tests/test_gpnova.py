@@ -3210,7 +3210,7 @@ def _wendland_with_args(x1, x2, hps, args):
 def test_distributed_covariance_matches_dense(client):
     """One primitive, four shapes of problem: the assembled sparse matrix must equal the
     dense kernel evaluation for both distributions, symmetric and rectangular."""
-    from gpnova.gp2Scale_covariance import distributed_covariance
+    from gpnova.gp2Scale import distributed_covariance
 
     rng = np.random.default_rng(42)
     x1 = rng.random((57, 2))
@@ -3248,7 +3248,7 @@ def test_distributed_covariance_matches_dense(client):
 def test_distributed_covariance_empty_and_args_kernel(client):
     """Two things the old workers got wrong: an all-empty result, and a kernel that takes
     ``args`` -- supported everywhere else in gpNova but not on the gp2Scale workers."""
-    from gpnova.gp2Scale_covariance import distributed_covariance
+    from gpnova.gp2Scale import distributed_covariance
 
     rng = np.random.default_rng(7)
     x1 = rng.random((40, 2))
@@ -3277,7 +3277,7 @@ def test_distributed_covariance_empty_and_args_kernel(client):
 
 
 def test_distributed_covariance_rejects_bad_distribution(client):
-    from gpnova.gp2Scale_covariance import distributed_covariance
+    from gpnova.gp2Scale import distributed_covariance
 
     x = np.random.rand(5, 1)
     f = client.scatter(x, broadcast=True, direct=True)
@@ -3311,7 +3311,7 @@ def test_gp2Scale_posterior_matches_dense(client):
     del dense
     gc.collect()
 
-    from gpnova.gp2Scale_covariance import should_distribute
+    from gpnova.gp2Scale import should_distribute
 
     for distribution in ("blockwise", "rowwise"):
         # batch_size has to be small enough that the 120 x 17 cross-covariance exceeds one
@@ -3373,7 +3373,7 @@ def test_gp2Scale_distributions_agree(client):
 # collected. They are plain functions over plain arrays, so calling them directly is both
 # the way to measure them and a sharper test than going through a cluster.
 def test_evaluate_kernel_signatures():
-    from gpnova.gp2Scale_covariance import evaluate_kernel
+    from gpnova.gp2Scale import evaluate_kernel
 
     x1 = np.random.rand(4, 2)
     x2 = np.random.rand(3, 2)
@@ -3393,7 +3393,7 @@ def test_evaluate_kernel_signatures():
 
 def test_block_to_coo_dense_and_sparse():
     """A support-aware kernel hands back a sparse block; it must not be densified."""
-    from gpnova.gp2Scale_covariance import block_to_coo
+    from gpnova.gp2Scale import block_to_coo
 
     dense = np.array([[1.0, 0.0], [0.0, 2.0], [3.0, 0.0]])
     data, rows, cols = block_to_coo(dense, np.int32)
@@ -3407,7 +3407,7 @@ def test_block_to_coo_dense_and_sparse():
 
 
 def test_block_triplets_masking_and_offsets():
-    from gpnova.gp2Scale_covariance import block_triplets
+    from gpnova.gp2Scale import block_triplets
 
     x = np.sort(np.random.rand(20, 1), axis=0)
     hps = np.array([1.0, 0.5])
@@ -3432,7 +3432,7 @@ def test_block_triplets_masking_and_offsets():
 
 
 def test_block_triplets_empty_block():
-    from gpnova.gp2Scale_covariance import block_triplets
+    from gpnova.gp2Scale import block_triplets
 
     x1 = np.random.rand(5, 1)
     x2 = np.random.rand(5, 1) + 50.0
@@ -3442,7 +3442,7 @@ def test_block_triplets_empty_block():
 
 
 def test_row_strip_csr_full_and_empty():
-    from gpnova.gp2Scale_covariance import row_strip_csr
+    from gpnova.gp2Scale import row_strip_csr
 
     x = np.sort(np.random.rand(30, 1), axis=0)
     hps = np.array([1.0, 0.4])
@@ -3461,7 +3461,7 @@ def test_batch_size_is_a_maximum_with_a_remainder():
     """`gp2Scale_batch_size` bounds a chunk; it is not a target to divide evenly around.
     100 000 points at 15 000 is six chunks of 15 000 and one of 10 000 -- not seven
     equal chunks of 14 285, and certainly not one oversized chunk."""
-    from gpnova.gp2Scale_covariance import ranges
+    from gpnova.gp2Scale import ranges
     from collections import Counter
 
     assert Counter(e - s for s, e in ranges(100000, 15000)) == {15000: 6, 10000: 1}
@@ -3482,7 +3482,7 @@ def test_batch_size_is_a_maximum_with_a_remainder():
 
 def test_row_strip_is_computed_in_one_call_over_the_whole_row():
     """Row-wise means the kernel sees the entire row at once -- no column chunking."""
-    from gpnova.gp2Scale_covariance import row_strip_csr
+    from gpnova.gp2Scale import row_strip_csr
 
     calls = []
 
@@ -3500,7 +3500,7 @@ def test_row_strip_is_computed_in_one_call_over_the_whole_row():
 
 
 def test_assemblers_handle_nothing_to_assemble():
-    from gpnova.gp2Scale_covariance import assemble_triplets, assemble_row_strips, index_dtype_for
+    from gpnova.gp2Scale import assemble_triplets, assemble_row_strips, index_dtype_for
 
     empty_triplets = [(np.empty(0), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32))]
     K = assemble_triplets(iter(empty_triplets), 6, 6, True, np.int32)
@@ -3512,7 +3512,7 @@ def test_assemblers_handle_nothing_to_assemble():
 
 def test_harvest_raises_on_a_failed_block():
     """A cancelled task comes back *as* its exception; it must not reach the assembly."""
-    from gpnova.gp2Scale_covariance import _harvest
+    from gpnova.gp2Scale import _harvest
 
     class _FakeFuture:
         def __init__(self): self.released = False
@@ -3533,7 +3533,7 @@ def test_harvest_raises_on_a_failed_block():
 
 
 def test_stack_augmented_covariance():
-    from gpnova.gp2Scale_covariance import stack_augmented_covariance
+    from gpnova.gp2Scale import stack_augmented_covariance
 
     K = sparse.csr_matrix(np.array([[1.0, 2.0], [2.0, 3.0]]))
     B = sparse.coo_matrix(np.array([[4.0], [5.0]]))
@@ -4590,10 +4590,12 @@ def test_prior_default_mean_rejects_bad_y_shapes():
 
 
 def test_gp2Scale_covariance_needs_a_client():
+    from gpnova.gp2Scale import GP2Scale
     gp = _tiny_gp()
-    gp.data.gp2Scale = True
+    engine = GP2Scale(gp.prior)  # no client: nothing is scattered
+    assert engine.x_data_scatter_future is None
     try:
-        gp.prior._gp2Scale_covariance(gp.x_data, gp.x_data, gp.hyperparameters, symmetric=True)
+        engine._distributed_covariance(gp.x_data, gp.x_data, gp.hyperparameters, symmetric=True)
     except Exception as e:
         assert "needs a dask client" in str(e)
     else:
@@ -7901,7 +7903,7 @@ def test_a_reused_preconditioner_says_so_instead_of_going_quiet():
 def test_task_budget_is_per_distribution():
     """`B` is not the same physical quantity in the two modes: a B x B block against an
     N x B strip. At B=10000 and N=1e6 that is 0.8 GB against 80 GB."""
-    from gpnova.gp2Scale_covariance import task_budget
+    from gpnova.gp2Scale import task_budget
 
     assert task_budget(1_000_000, 10000, "blockwise") == 10000 * 10000
     assert task_budget(1_000_000, 10000, "rowwise") == 1_000_000 * 10000
@@ -7912,7 +7914,7 @@ def test_task_budget_is_per_distribution():
 
 
 def test_should_distribute_only_above_the_budget():
-    from gpnova.gp2Scale_covariance import should_distribute, task_budget
+    from gpnova.gp2Scale import should_distribute, task_budget
 
     B, n1 = 10, 10000
     budget = task_budget(n1, B, "rowwise")                       # 100 000 entries
@@ -7929,7 +7931,7 @@ def test_should_distribute_only_above_the_budget():
 def test_cross_covariance_strip_width_from_the_budget():
     """A strip spans the long axis, so its width is what the budget buys -- and it can
     never be narrower than 1, even when the budget cannot afford a single column."""
-    from gpnova.gp2Scale_covariance import strip_width, task_budget, ranges
+    from gpnova.gp2Scale import strip_width, task_budget, ranges
 
     # N=1e8, 8 prediction points, strip width 4 -> two tasks of 1e8 x 4
     n1, n2, B = 100_000_000, 8, 4
@@ -7946,7 +7948,7 @@ def test_cross_covariance_strip_width_from_the_budget():
 
 
 def test_column_strip_worker_and_assembly():
-    from gpnova.gp2Scale_covariance import col_strip_csc, assemble_col_strips
+    from gpnova.gp2Scale import col_strip_csc, assemble_col_strips
 
     x = np.sort(np.random.rand(40, 1), axis=0)
     xp = np.random.rand(6, 1)
@@ -7972,7 +7974,7 @@ def test_column_strip_worker_and_assembly():
 
 
 def test_empty_column_strip():
-    from gpnova.gp2Scale_covariance import col_strip_csc
+    from gpnova.gp2Scale import col_strip_csc
 
     x = np.random.rand(20, 1)
     far = np.random.rand(4, 1) + 50.0            # nothing within the Wendland support
@@ -7984,7 +7986,7 @@ def test_empty_column_strip():
 def test_wide_cross_covariance_strips_along_rows(client):
     """When the short axis is the *rows* -- k(x_pred, x_data) rather than the usual
     orientation -- the strips run the other way."""
-    from gpnova.gp2Scale_covariance import distributed_covariance
+    from gpnova.gp2Scale import distributed_covariance
 
     rng = np.random.default_rng(17)
     xp = rng.random((9, 1))
@@ -8005,7 +8007,7 @@ def test_cross_covariance_is_striped_under_both_distributions(client):
     """A cross-covariance is tall and thin, so it is always split into strips -- blocking
     it would multiply tasks without reducing per-task memory. Both settings must
     therefore agree exactly."""
-    from gpnova.gp2Scale_covariance import distributed_covariance
+    from gpnova.gp2Scale import distributed_covariance
 
     rng = np.random.default_rng(5)
     x = np.sort(rng.random((60, 1)), axis=0)
@@ -8030,7 +8032,7 @@ def test_small_cross_covariances_never_reach_the_cluster(client, monkeypatch):
     """The reported pathology: a 10 000 x 2 posterior and a 5-point append used to become
     1000 dask tasks of 20 entries. Neither may touch the cluster now."""
     import gc
-    import gpnova.gp_prior as prior_module
+    import gpnova.gp2Scale as gp2Scale_module
 
     def must_not_be_called(*a, **k):     # pragma: no cover - the point is that it is not
         raise AssertionError("this shape must not be distributed")
@@ -8041,7 +8043,7 @@ def test_small_cross_covariances_never_reach_the_cluster(client, monkeypatch):
     gp = GP(x, y, np.array([1.0, 0.5]), gp2Scale=True, gp2Scale_batch_size=10,
             gp2Scale_distribution="rowwise", dask_client=client, linalg_mode="Chol")
 
-    monkeypatch.setattr(prior_module, "distributed_covariance", must_not_be_called)
+    monkeypatch.setattr(gp2Scale_module, "distributed_covariance", must_not_be_called)
 
     k = gp.prior.compute_data_cross_covariance(rng.random((2, 1)), gp.hyperparameters)
     assert sparse.issparse(k) and k.shape == (2000, 2)
@@ -8966,7 +8968,7 @@ def test_low_rank_kernel_rejections():
     from gpnova import LowRank
     from gpnova.kernels import FourierKernel
     from gpnova.gp_lin_alg import calculate_low_rank_factorization, LowRankPlusDiagonal
-    from gpnova.gp2Scale_covariance import block_to_coo, _as_csr
+    from gpnova.gp2Scale import block_to_coo, _as_csr
     x, y, _ = _low_rank_problem(n=60)
     k = FourierKernel(2, 10, seed=5)
     h = np.array([1.0, 0.3, 0.3])
@@ -9119,7 +9121,8 @@ def test_sparse_lu_factor_needs_and_checks_positive_definiteness():
 
 # ---------------------------------------------------------------- gp2Scale_mask and SparseKernel
 from gpnova import SparseKernel, distance_support
-from gpnova.sparse_kernel import Mask, wendland_anisotropic_paired, wendland_sparse_kernel, PAIR_CHUNK
+from gpnova.kernels import wendland_anisotropic_paired, wendland_sparse_kernel, PAIR_CHUNK
+from gpnova.gp2Scale import Mask
 from gpnova.gp_prior import GPprior
 
 
@@ -9264,9 +9267,9 @@ def test_gp2scale_mask_default_kernel_equals_the_sparse_gp():
                 hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
         gs = GP(x, y, h, noise_variances=nv, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse,
                 linalg_mode="sparseLU")
-    assert gm.dask_client is None and gm.prior.mask is not None
+    assert gm.dask_client is None and gm.prior.gp2Scale_engine.mask is not None
     # the mask holds the worst case (radii 0.2, 0.3), the values the current support (0.1, 0.15)
-    assert gm.prior.K.nnz == gm.prior.mask.nnz > gs.prior.K.nnz
+    assert gm.prior.K.nnz == gm.prior.gp2Scale_engine.mask.nnz > gs.prior.K.nnz
     assert abs(gm.prior.K - gs.prior.K).max() < 1e-14
     assert np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
     xp = np.random.default_rng(5).random((40, 2))
@@ -9275,10 +9278,10 @@ def test_gp2scale_mask_default_kernel_equals_the_sparse_gp():
     xn, yn, nn = _mask_data(20, seed=3)
     gm.update_gp_data(xn, yn, noise_variances_new=nn)
     gs.update_gp_data(xn, yn, noise_variances_new=nn)
-    assert gm.prior.mask.n == 320 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
+    assert gm.prior.gp2Scale_engine.mask.n == 320 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
     gm.update_gp_data(xn, yn, noise_variances_new=nn, append=False)  # replaced data: a new mask
     gs.update_gp_data(xn, yn, noise_variances_new=nn, append=False)
-    assert gm.prior.mask.n == 20 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
+    assert gm.prior.gp2Scale_engine.mask.n == 20 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
 
 
 def test_gp2scale_mask_follows_the_bounds_and_hyperparameters_beyond_them():
@@ -9289,9 +9292,9 @@ def test_gp2scale_mask_follows_the_bounds_and_hyperparameters_beyond_them():
                 hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
     # the default hyperparameters (ones) are clipped into the bounds, so into the radius
     assert np.array_equal(gp.hyperparameters, [1.0, 0.2, 0.3])
-    mask = gp.prior.mask
+    mask = gp.prior.gp2Scale_engine.mask
     gp.prior.update_mask_bounds(_MASK_BOUNDS)  # the same bounds keep the mask
-    assert gp.prior.mask is mask
+    assert gp.prior.gp2Scale_engine.mask is mask
     # training without bounds uses the GP's own; other bounds rebuild the mask for their radius
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -9300,7 +9303,7 @@ def test_gp2scale_mask_follows_the_bounds_and_hyperparameters_beyond_them():
     narrow = np.array([[0.1, 10.], [0.01, 0.12], [0.01, 0.12]])
     gp.train(hyperparameter_bounds=narrow, method="mcmc", max_iter=20, mcmc_args={"seed": 0})
     assert np.array_equal(gp.prior.kernel.support_radius, [0.12, 0.12])
-    assert gp.prior.mask.nnz < mask.nnz and np.all(gp.hyperparameters[1:] <= 0.12)
+    assert gp.prior.gp2Scale_engine.mask.nnz < mask.nnz and np.all(gp.hyperparameters[1:] <= 0.12)
     # hyperparameters beyond the radius would drop covariance entries: the mask grows instead
     with pytest.warns(UserWarning, match="exceed the support radius"):
         gp.set_hyperparameters(np.array([1.0, 0.25, 0.1]))
@@ -9383,7 +9386,7 @@ def test_gp2scale_mask_arguments_are_checked():
     # without gp2Scale the mask is not active, with a warning
     with pytest.warns(UserWarning, match="needs gp2Scale=True"):
         gp = GP(x, y, h, noise_variances=nv, gp2Scale_mask=True)
-    assert not gp.prior.gp2Scale_mask and gp.prior.mask is None
+    assert gp.prior.gp2Scale_engine is None
     # a SparseKernel with a support but no mask: the support is ignored, all pairs evaluated
     with pytest.warns(UserWarning, match="support is ignored"):
         gp = GP(x, y, h, noise_variances=nv,
@@ -9406,23 +9409,13 @@ def test_gp2scale_mask_computes_on_the_host_and_pickles():
     # a mask that fits in one task's budget (gp2Scale_batch_size**2 pairs) stays on the host
     gp = GP(x, y, np.array([1.0, 0.1, 0.1]), noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
             hyperparameter_bounds=_MASK_BOUNDS, dask_client=_FakeClient(), linalg_mode="sparseLU")
-    assert gp.prior.x_data_scatter_future is None and not gp.prior.distributed
-    assert gp.prior._mask_futures is None
+    assert gp.prior.gp2Scale_engine.x_data_scatter_future is None
+    assert gp.prior.gp2Scale_engine._mask_futures is None
     copy = pickle.loads(pickle.dumps(gp))
-    assert copy.prior.mask is None and np.array_equal(copy._hyperparameter_bounds, _MASK_BOUNDS)
+    assert copy.prior.gp2Scale_engine.mask is None and np.array_equal(copy._hyperparameter_bounds, _MASK_BOUNDS)
     assert np.isclose(copy.log_likelihood(hyperparameters=gp.hyperparameters), gp.log_likelihood(), rtol=1e-12)
-    assert copy.prior.mask is not None
-    # a GPprior pickled before the mask existed
-    state = copy.prior.__getstate__()
-    del state["gp2Scale_mask"], state["mask"]
-    old = GPprior.__new__(GPprior)
-    old.__setstate__(state)
-    assert old.gp2Scale_mask is False and old.mask is None
-    state = copy.__getstate__()
-    del state["_hyperparameter_bounds"]
-    old = GP.__new__(GP)
-    old.__setstate__(state)
-    assert old._hyperparameter_bounds is None
+    assert copy.prior.gp2Scale_engine.mask is not None
+    assert copy.prior.gp2Scale_engine.prior is copy.prior and copy.prior.kernel is not gp.prior.kernel
 
 
 def test_wendland_sparse_kernel_is_the_paired_default():
@@ -9440,7 +9433,7 @@ def test_wendland_sparse_kernel_is_the_paired_default():
 
 def test_mask_part_values_is_the_kernel_at_the_part():
     """The worker function, in-process: dask workers are not measured by coverage."""
-    from gpnova.gp2Scale_covariance import mask_part_values, mask_parts
+    from gpnova.gp2Scale import mask_part_values, mask_parts
     x = np.random.default_rng(0).random((30, 2))
     i, j = distance_support(x, radius=0.3)
     part_ranges, parts = mask_parts(i, j, 5)  # 25 pairs per part
@@ -9463,20 +9456,20 @@ def test_gp2scale_mask_distributed_over_dask_equals_the_host(client):
         # 15**2 = 225 pairs per part: the mask's ~2700 pairs go out in parts
         dist = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True, dask_client=client,
                   gp2Scale_batch_size=15, hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
-    x_future, part_futures, part_ranges = dist.prior._mask_futures
-    assert len(part_futures) > 5 and part_ranges[-1][1] == len(dist.prior.mask.rows)
-    assert dist.prior.x_data_scatter_future is None  # the mask keeps its own scatter
+    x_future, part_futures, part_ranges = dist.prior.gp2Scale_engine._mask_futures
+    assert len(part_futures) > 5 and part_ranges[-1][1] == len(dist.prior.gp2Scale_engine.mask.rows)
+    assert dist.prior.gp2Scale_engine.x_data_scatter_future is None  # the mask keeps its own scatter
     assert abs(dist.prior.K - host.prior.K).max() < 1e-14
     assert np.isclose(dist.log_likelihood(), host.log_likelihood(), rtol=1e-12)
     # another evaluation reuses the scattered parts
     h2 = np.array([1.5, 0.12, 0.1])
     assert np.isclose(dist.log_likelihood(hyperparameters=h2), host.log_likelihood(hyperparameters=h2), rtol=1e-12)
-    assert dist.prior._mask_futures[1] is part_futures
+    assert dist.prior.gp2Scale_engine._mask_futures[1] is part_futures
     assert np.allclose(dist.posterior_mean(xp)["m(x)"], host.posterior_mean(xp)["m(x)"], atol=1e-12)
     # an append makes a new mask, and new parts
     dist.update_gp_data(xn, yn, noise_variances_new=nn)
     host.update_gp_data(xn, yn, noise_variances_new=nn)
-    assert dist.prior._mask_futures[1] is not part_futures
+    assert dist.prior.gp2Scale_engine._mask_futures[1] is not part_futures
     assert np.isclose(dist.log_likelihood(), host.log_likelihood(), rtol=1e-12)
 
 
@@ -9499,21 +9492,21 @@ def test_gp2scale_mask_append_computes_only_the_new_covariances():
                  gp2Scale_mask=True, kernel_function=SparseKernel(wendland_anisotropic_paired,
                                                                   support_radius=np.array([0.2, 0.3])),
                  linalg_mode="sparseLU")
-    old_pairs = len(gp.prior.mask.rows)
+    old_pairs = len(gp.prior.gp2Scale_engine.mask.rows)
     calls.clear()
     gp.update_gp_data(xn, yn, noise_variances_new=nn)
-    new_pairs = len(gp.prior.mask.rows) - old_pairs
+    new_pairs = len(gp.prior.gp2Scale_engine.mask.rows) - old_pairs
     assert sum(calls) == new_pairs < old_pairs / 5  # the old pairs were not evaluated again
-    assert gp.prior.mask.holds(gp.prior.K) and gp.prior.mask.n == 210
+    assert gp.prior.gp2Scale_engine.mask.holds(gp.prior.K) and gp.prior.gp2Scale_engine.mask.n == 210
     assert abs(gp.prior.K - ref.prior.K).max() < 1e-14
     assert np.isclose(gp.log_likelihood(), ref.log_likelihood(), rtol=1e-12)
     # K no longer on the mask (rebuilt for a new radius since): everything is recomputed
-    gp.prior.mask = Mask(*distance_support(gp.x_data, radius=np.array([0.25, 0.3])), 210)
-    assert not gp.prior.mask.holds(gp.prior.K)
+    gp.prior.gp2Scale_engine.mask = Mask(*distance_support(gp.x_data, radius=np.array([0.25, 0.3])), 210)
+    assert not gp.prior.gp2Scale_engine.mask.holds(gp.prior.K)
     calls.clear()
     gp.update_gp_data(xn[:2] + 0.01, yn[:2], noise_variances_new=nn[:2])
-    assert sum(calls) == len(gp.prior.mask.rows)
-    assert gp.prior.mask.holds(gp.prior.K)
+    assert sum(calls) == len(gp.prior.gp2Scale_engine.mask.rows)
+    assert gp.prior.gp2Scale_engine.mask.holds(gp.prior.K)
 
 
 def test_gp2scale_mask_large_append_with_a_client_is_recomputed(client):
@@ -9525,10 +9518,10 @@ def test_gp2scale_mask_large_append_with_a_client_is_recomputed(client):
                 dask_client=client, gp2Scale_batch_size=12, hyperparameter_bounds=_MASK_BOUNDS,
                 linalg_mode="sparseLU")
     gp.update_gp_data(xn[:2], yn[:2], noise_variances_new=nn[:2])  # small: extended on the host
-    assert gp.prior._mask_futures is None and gp.prior.mask.n == 102
+    assert gp.prior.gp2Scale_engine._mask_futures is None and gp.prior.gp2Scale_engine.mask.n == 102
     gp.log_likelihood(hyperparameters=gp.hyperparameters)  # the next evaluation scatters the new parts
-    assert gp.prior._mask_futures is not None
+    assert gp.prior.gp2Scale_engine._mask_futures is not None
     gp.update_gp_data(xn[2:], yn[2:], noise_variances_new=nn[2:])  # more new pairs than 12**2: distributed
-    assert gp.prior._mask_futures is not None and gp.prior.mask.n == 160
+    assert gp.prior.gp2Scale_engine._mask_futures is not None and gp.prior.gp2Scale_engine.mask.n == 160
     ref = sparse.csr_matrix(wendland_anisotropic_gp2Scale_cpu(gp.x_data, gp.x_data, gp.hyperparameters))
     assert abs(gp.prior.K - ref).max() < 1e-14

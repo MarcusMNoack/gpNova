@@ -39,6 +39,10 @@ are cut into parts of ``gp2Scale_batch_size**2`` pairs, scattered once and kept 
 sends only the hyperparameters and gets one value vector back per part. An append evaluates only the new pairs; a mask that fits in one part, or a GP
 without a client, is computed on the host. :py:func:`gpnova.distance_support` is the KD-tree search, public.
 
+Modules: ``gpnova.kernels`` holds all kernels, :py:class:`gpnova.SparseKernel` included; ``gpnova.covariances`` the
+structures a kernel returns (:py:class:`gpnova.LowRank`); ``gpnova.gp2Scale`` (was ``gpnova.gp2Scale_covariance``)
+everything about how gp2Scale computes K, including its state, which ``GPprior`` no longer holds.
+
 Noise is a vector: a ``noise_function`` returns one variance per point, shape (len(x),), and a
 ``noise_function_grad`` one derivative per hyperparameter and point, shape (len(hyperparameters), N), or (N,)
 per direction with ``gradient_per_direction=True``. Anything else, a noise matrix (dense or sparse) included,

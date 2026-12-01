@@ -9,7 +9,6 @@ options.md
 ggmp.md
 kernels.md
 covariances.md
-sparse_kernel.md
 gpMCMC.md
 logging.md
 ```

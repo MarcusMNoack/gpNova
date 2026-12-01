@@ -16,7 +16,7 @@ from .gp_mcmc import gpMCMC, ProposalDistribution
 from .options import (GPOptions, LogdetOptions, KrylovOptions, PreconditionerOptions,
                       LowRankOptions, KroneckerOptions, GPUOptions)
 from .covariances import LowRank
-from .sparse_kernel import SparseKernel, distance_support
+from .kernels import SparseKernel, distance_support
 from . import ggmp
 
 

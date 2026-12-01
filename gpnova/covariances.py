@@ -3,8 +3,12 @@
 The kernel's return type selects the linear algebra (``dev/kernel_return_types.md``): a
 dense array the dense modes, a sparse matrix the sparse modes, a list of factors the Kronecker
 mode, and a :py:class:`LowRank` the low-rank mode, which then never forms the N x N matrix.
+
+Also here: operations on these structures that the rest of gpNova shares, such as
+assembling a sparse K grown by an append (:py:func:`stack_augmented_covariance`).
 """
 import numpy as np
+import scipy.sparse as sparse
 
 __all__ = ["LowRank"]
 
@@ -118,3 +122,27 @@ class LowRank:
 
     def __repr__(self):
         return f"LowRank(shape={self.shape}, rank={self.rank})"
+
+
+def stack_augmented_covariance(K, B, D):
+    """Assemble ``[[K, B], [B.T, D]]`` the way scipy can do fastest.
+
+    ``scipy.sparse`` has a fast path for block assembly when *every* block is already
+    CSR: it concatenates along each axis instead of converting the lot to COO and
+    rebuilding.  ``B.T`` is CSC and a freshly built block is COO, so without the explicit
+    conversions here the whole augmented matrix takes the slow path.
+    """
+    K, B, D = _as_csr(K), _as_csr(B), _as_csr(D)
+    return sparse.block_array([[K, B], [_as_csr(B.transpose()), D]], format="csr")
+
+
+def _reject_low_rank(matrix):
+    if isinstance(matrix, LowRank):
+        raise ValueError("gp2Scale does not support kernels returning LowRank: gp2Scale assembles a "
+                         "sparse K. Use the kernel without gp2Scale, where it selects the exact "
+                         "low-rank mode; sparse plus low-rank kernels are planned (SPARKLE).")
+
+
+def _as_csr(matrix):
+    _reject_low_rank(matrix)
+    return matrix.tocsr() if sparse.issparse(matrix) else sparse.csr_matrix(matrix)

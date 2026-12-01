@@ -13,8 +13,7 @@ from .gp_training import GPtraining
 from .gp_posterior import GPposterior
 from .gp_kv import GPkv, sequential_linalg_state
 from .gp_mcmc import resolve_mcmc_args
-from .kernels import CoregionalizationKernel
-from .sparse_kernel import SparseKernel, wendland_sparse_kernel
+from .kernels import CoregionalizationKernel, SparseKernel, wendland_sparse_kernel
 from .options import GPOptions, check_user_args
 import importlib
 warnings.simplefilter("once", UserWarning)
@@ -2770,7 +2769,6 @@ class GP:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self.__dict__.setdefault("_hyperparameter_bounds", None)
 
 
 ####################################################################################
