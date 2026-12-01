@@ -63,7 +63,7 @@ import numpy as np
 import scipy.sparse as sparse
 from loguru import logger
 
-from .covariances import stack_augmented_covariance, _as_csr, _reject_low_rank
+from .covariances import LowRank, SparsePlusLowRank, stack_augmented_covariance, _as_csr, _reject_low_rank
 
 _DISTRIBUTIONS = ("blockwise", "rowwise")
 
@@ -661,7 +661,8 @@ class GP2Scale:
         self._check_mask_radius(hyperparameters)
         i, j = self.kernel.pairs(x1, x2)
         v = self.kernel.evaluate(x1, x2, i, j, hyperparameters, self.args)
-        return sparse.csr_matrix((v, (i, j)), shape=(len(x1), len(x2)))
+        S = sparse.csr_matrix((v, (i, j)), shape=(len(x1), len(x2)))
+        return self.kernel.with_low_rank(S, x1, x2, hyperparameters)
 
     def append(self, x_old, x_new, hyperparameters):
         """K after x_new was appended to x_old (x_data is already both)."""
@@ -741,7 +742,8 @@ class GP2Scale:
                                         args=self.args)
         else:
             v = self.kernel.evaluate(x, x, rows, cols, hyperparameters, self.args)
-        return self.mask.assemble(v)
+        # with features, the far field is added: SparsePlusLowRank (SPARKLE), the mask its sparse part
+        return self.kernel.with_low_rank(self.mask.assemble(v), x, x, hyperparameters)
 
     def _append_to_mask(self, x_old, x_new, hyperparameters):
         """K after an append: only the new covariances are computed, those between old and new
@@ -753,7 +755,8 @@ class GP2Scale:
         with a client, so that a large append is distributed like a new mask."""
         self._check_mask_radius(hyperparameters)
         mask, n_old = self.mask, len(x_old)
-        if mask is None or mask.n != n_old or not mask.holds(self.K):
+        K = self.K.sparse if isinstance(self.K, SparsePlusLowRank) else self.K
+        if mask is None or mask.n != n_old or not mask.holds(K):
             self.mask = None
             return self._mask_covariance(self.x_data, hyperparameters)
         i1, j1 = self.kernel.pairs(x_old, x_new)
@@ -761,14 +764,18 @@ class GP2Scale:
         if self.client is not None and len(i1) + len(i2) > self.batch_size ** 2:
             self.mask = None
             return self._mask_covariance(self.x_data, hyperparameters)
-        values = np.concatenate([mask.upper_values(self.K),
+        values = np.concatenate([mask.upper_values(K),
                                  self.kernel.evaluate(x_old, x_new, i1, j1, hyperparameters, self.args),
                                  self.kernel.evaluate(x_new, x_new, i2, j2, hyperparameters, self.args)])
         self.mask = mask.extended(np.concatenate([i1, i2 + n_old]), np.concatenate([j1, j2]) + n_old,
                                   n_old + len(x_new))
         self._mask_futures = None  # the parts are cut from the new pair list when next distributed
         logger.debug("gp2Scale mask extended by {} pairs for {} new points", len(i1) + len(i2), len(x_new))
-        return self.mask.assemble(values)
+        S = self.mask.assemble(values)
+        if not isinstance(self.K, SparsePlusLowRank): return S
+        # the far field's factor for the old points is unchanged: append the new points' features
+        return SparsePlusLowRank(S, LowRank(np.vstack([self.K.low_rank.left,
+                                                       self.kernel._factor(x_new, hyperparameters)])))
 
     def _scatter(self, x):
         """Broadcast a point set to the compute workers, under a key of its own.

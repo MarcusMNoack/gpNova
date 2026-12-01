@@ -9525,3 +9525,180 @@ def test_gp2scale_mask_large_append_with_a_client_is_recomputed(client):
     assert gp.prior.gp2Scale_engine._mask_futures is not None and gp.prior.gp2Scale_engine.mask.n == 160
     ref = sparse.csr_matrix(wendland_anisotropic_gp2Scale_cpu(gp.x_data, gp.x_data, gp.hyperparameters))
     assert abs(gp.prior.K - ref).max() < 1e-14
+
+
+# ---------------------------------------------------------------- SPARKLE: SparsePlusLowRank
+from gpnova.covariances import SparsePlusLowRank
+from gpnova.gp_lin_alg import SparsePlusLowRankFactorization
+
+_SPARKLE_FEATURES = FourierKernel(2, n_frequencies=10)
+
+
+def _sparkle_kernel(x1, x2, h):
+    """A Wendland near field (h[:3]) plus a Fourier far field (h[3:])."""
+    S = wendland_anisotropic_gp2Scale_cpu_sparse(x1, x2, h[:3])
+    return SparsePlusLowRank(S, LowRank(_SPARKLE_FEATURES.features(x1, h[3:]), _SPARKLE_FEATURES.features(x2, h[3:])))
+
+
+def _sparkle_dense(x1, x2, h):
+    return _sparkle_kernel(x1, x2, h).toarray()
+
+
+def _sparkle_paired(x1, x2, h):
+    return wendland_anisotropic_paired(x1, x2, h[:3])
+
+
+def _sparkle_phi(x, h):
+    return _SPARKLE_FEATURES.features(x, h[3:])
+
+
+_SPARKLE_H = np.array([0.5, 0.08, 0.08, 1.0, 0.5, 0.5])
+
+
+def _sparkle_data(n=250, seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.random((n, 2))
+    return x, np.sin(5 * x[:, 0]) + np.cos(3 * x[:, 1]) + 0.05 * rng.standard_normal(n), np.full(n, 0.01)
+
+
+def test_sparse_plus_low_rank_is_a_sparse_and_a_low_rank_term():
+    rng = np.random.default_rng(0)
+    S = sparse.random(6, 5, density=0.3, random_state=0, format="coo")
+    U, W = rng.random((6, 2)), rng.random((5, 2))
+    k = SparsePlusLowRank(S, LowRank(U, W))
+    D = S.toarray() + U @ W.T
+    assert k.shape == (6, 5) and k.rank == 2 and k.sparse.format == "csr" and not k.is_symmetric()
+    assert np.allclose(k.toarray(), D) and np.allclose(k.T.toarray(), D.T)
+    b, c = rng.random((5, 3)), rng.random((4, 6))
+    assert np.allclose(k @ b, D @ b) and np.allclose(c @ k, c @ D)
+    assert np.allclose(k[:, 1:3].toarray(), D[:, 1:3]) and np.allclose(k[np.array([0, 2]), :].toarray(), D[[0, 2]])
+    sym = SparsePlusLowRank(S.T @ S, LowRank(W))
+    assert sym.is_symmetric() and np.allclose(sym.diagonal(), np.diag(sym.toarray()))
+    assert "rank=2" in repr(k)
+    with pytest.raises(TypeError, match="scipy sparse"):
+        SparsePlusLowRank(D, LowRank(U, W))
+    with pytest.raises(TypeError, match="LowRank"):
+        SparsePlusLowRank(S, U @ W.T)
+    with pytest.raises(ValueError, match="shapes"):
+        SparsePlusLowRank(S, LowRank(U, U))
+    with pytest.raises(IndexError, match=r"K\[rows, cols\]"):
+        k[0]
+    with pytest.raises(TypeError, match="not converted to an array"):
+        np.asarray(k)
+
+
+def test_sparse_plus_low_rank_factorization_is_woodbury_over_the_sparse_solver():
+    rng = np.random.default_rng(1)
+    A = sparse.random(40, 40, density=0.05, random_state=1)
+    A = (A @ A.T + sparse.identity(40)).tocsr()
+    U = rng.random((40, 3))
+    lu = calculate_sparse_LU_factor(A)
+    f = SparsePlusLowRankFactorization(lambda b: calculate_LU_solve(lu, b), lambda: calculate_LU_logdet(lu), U)
+    dense = A.toarray() + U @ U.T
+    b = rng.random((40, 2))
+    assert f.rank == 3
+    assert np.allclose(f.solve(b), np.linalg.solve(dense, b)) and np.allclose(f.solve(sparse.csr_matrix(b)), np.linalg.solve(dense, b))
+    assert np.isclose(f.logdet(), np.linalg.slogdet(dense)[1]) and f.logdet() == f.logdet()
+    with pytest.raises(NonPositiveDefiniteError, match="low-rank correction"):
+        SparsePlusLowRankFactorization(lambda b: -b, lambda: 0.0, 3.0 * U)
+
+
+def test_sparkle_gp_equals_the_dense_gp():
+    """K = S + phi phi^T through SPARKLE equals the same kernel evaluated dense: likelihood,
+    posterior, likelihood at other hyperparameters, an append, and a pickle round trip."""
+    import pickle
+    x, y, nv = _sparkle_data()
+    xp = np.random.default_rng(3).random((25, 2))
+    xn, yn, nn = _sparkle_data(15, seed=4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        dense = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_dense)
+        for mode in ("sparseLU", "Chol", "Inv", "sparseCG", "sparseMINRES", "sparseMINRESpre", "sparseSolve",
+                     (lambda A: calculate_sparse_LU_factor(A), lambda F, b: calculate_LU_solve(F, b),
+                      lambda F: calculate_LU_logdet(F))):
+            gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode=mode,
+                    options={"krylov": {"minres_tol": 1e-12, "cg_tol": 1e-12}})
+            assert gp.kv.mode == "sparse_plus_low_rank"
+            if mode in ("sparseLU", "Chol", "Inv") or isinstance(mode, tuple):  # exact log-determinants
+                assert np.isclose(gp.log_likelihood(), dense.log_likelihood(), rtol=1e-11)
+            assert np.allclose(gp.posterior_mean(xp)["m(x)"], dense.posterior_mean(xp)["m(x)"], atol=1e-8)
+            assert np.allclose(gp.posterior_covariance(xp, variance_only=True)["v(x)"],
+                               dense.posterior_covariance(xp, variance_only=True)["v(x)"], atol=1e-8)
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseLU")
+    assert np.allclose(gp.posterior_covariance(xp)["S"], dense.posterior_covariance(xp)["S"], atol=1e-12)
+    h2 = 1.1 * _SPARKLE_H
+    assert np.isclose(gp.log_likelihood(hyperparameters=h2), dense.log_likelihood(hyperparameters=h2), rtol=1e-11)
+    assert np.allclose(gp.posterior_mean(xp, hyperparameters=h2)["m(x)"],
+                       dense.posterior_mean(xp, hyperparameters=h2)["m(x)"], atol=1e-10)
+    copy = pickle.loads(pickle.dumps(gp))
+    assert copy.kv.sparse_plus_low_rank_factor is None
+    assert np.allclose(copy.posterior_mean(xp)["m(x)"], gp.posterior_mean(xp)["m(x)"], atol=1e-12)
+    assert np.allclose(copy.posterior_covariance(xp, variance_only=True)["v(x)"],  # a solve: refactored
+                       gp.posterior_covariance(xp, variance_only=True)["v(x)"], atol=1e-12)
+    assert copy.kv.sparse_plus_low_rank_factor is not None
+    gp.update_gp_data(xn, yn, noise_variances_new=nn)
+    dense.update_gp_data(xn, yn, noise_variances_new=nn)
+    assert isinstance(gp.prior.K, SparsePlusLowRank) and gp.prior.K.shape == (265, 265)
+    assert np.isclose(gp.log_likelihood(), dense.log_likelihood(), rtol=1e-11)
+    with pytest.raises(Exception, match="SparsePlusLowRank"):
+        gp.marginal_likelihood.neg_log_likelihood_gradient()
+
+
+def test_sparkle_trains_derivative_free_and_keeps_its_structure():
+    x, y, nv = _sparkle_data(120)
+    bounds = np.array([[0.1, 2.], [0.02, 0.15], [0.02, 0.15], [0.1, 5.], [0.1, 2.], [0.1, 2.]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseLU")
+        gp.train(hyperparameter_bounds=bounds, max_iter=20, mcmc_args={"seed": 0})
+    assert gp.mcmc_info is not None
+    kv = gp.kv
+    with pytest.raises(ValueError, match="same structure every time"):
+        kv.sparse_plus_low_rank_factorization(gp.prior.K.sparse, gp.V)
+    with pytest.raises(ValueError, match="same factor on both sides"):
+        kv.sparse_plus_low_rank_factorization(gp.prior.K[:, np.arange(120)[::-1]], gp.V)
+    with pytest.raises(ValueError, match="separately"):
+        kv.compute_new_KVinvY(None, gp.prior.m)
+    with pytest.raises(Exception, match="No mode"):
+        kv._sparse_operations(gp.prior.K.sparse, "bogus")
+    # a kernel that changes its structure on an append
+    gp.prior.kernel = lambda a, b, h: wendland_anisotropic_gp2Scale_cpu_sparse(a, b, h[:3])
+    gp.prior.k_n_params = 3
+    with pytest.raises(ValueError, match="same structure every time"):
+        gp.update_gp_data(x[:2] + 0.01, y[:2], noise_variances_new=nv[:2])
+
+
+def test_sparkle_on_the_mask_equals_the_dense_gp():
+    x, y, nv = _sparkle_data()
+    xp = np.random.default_rng(3).random((25, 2))
+    xn, yn, nn = _sparkle_data(15, seed=4)
+    kernel = SparseKernel(_sparkle_paired, support_radius=np.array([0.1, 0.1]), features=_sparkle_phi)
+    assert "features" in repr(kernel) and kernel.with_radius(np.array([0.2, 0.2])).features is _sparkle_phi
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gm = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=kernel, gp2Scale=True, gp2Scale_mask=True,
+                linalg_mode="sparseLU")
+        dense = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_dense)
+    assert isinstance(gm.prior.K, SparsePlusLowRank) and gm.prior.gp2Scale_engine.mask.holds(gm.prior.K.sparse)
+    assert np.isclose(gm.log_likelihood(), dense.log_likelihood(), rtol=1e-11)
+    assert np.allclose(gm.posterior_covariance(xp)["S"], dense.posterior_covariance(xp)["S"], atol=1e-12)
+    gm.update_gp_data(xn, yn, noise_variances_new=nn)  # only the new covariances, and the new points' features
+    dense.update_gp_data(xn, yn, noise_variances_new=nn)
+    assert gm.prior.K.rank == 2 * _SPARKLE_FEATURES.n_frequencies and gm.prior.K.shape == (265, 265)
+    assert np.isclose(gm.log_likelihood(), dense.log_likelihood(), rtol=1e-11)
+    # without the mask: all pairs, and the far field
+    with pytest.warns(UserWarning, match="support is ignored"):
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=kernel, linalg_mode="sparseLU")
+    fresh = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_dense)
+    assert gp.kv.mode == "sparse_plus_low_rank" and np.isclose(gp.log_likelihood(), fresh.log_likelihood(), rtol=1e-11)
+    with pytest.raises(TypeError, match="features must be a function"):
+        SparseKernel(_sparkle_paired, features=1.0)
+    with pytest.raises(ValueError, match=r"\(len\(x\), r\)"):
+        SparseKernel(_sparkle_paired, features=lambda p, h: np.ones(len(p))).low_rank(x, x, _SPARKLE_H)
+
+
+def test_gp2scale_without_the_mask_rejects_sparse_plus_low_rank_blocks():
+    from gpnova.gp2Scale import block_to_coo
+    x = np.random.default_rng(0).random((10, 2))
+    with pytest.raises(ValueError, match="gp2Scale_mask=True"):
+        block_to_coo(_sparkle_kernel(x, x, _SPARKLE_H), np.int32)

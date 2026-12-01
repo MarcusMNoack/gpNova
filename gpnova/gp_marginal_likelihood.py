@@ -1,7 +1,7 @@
 import numpy as np
 import time
 from .gp_lin_alg import *
-from .covariances import LowRank
+from .covariances import LowRank, SparsePlusLowRank
 from loguru import logger
 
 
@@ -279,9 +279,10 @@ class GPMarginalLikelihood:
         Gradient of the negative log marginal likelihood : np.ndarray
         """
         if self.kronecker: return self._kronecker_neg_log_likelihood_gradient(hyperparameters)
-        if sparse.issparse(self.K):
+        if sparse.issparse(self.K) or isinstance(self.K, SparsePlusLowRank):
             raise Exception("The likelihood gradient is not available for a sparse K (gp2Scale, or a kernel "
-                            "returning a sparse matrix): train with method='mcmc' or 'bo', which need none.")
+                            "returning a sparse matrix or SparsePlusLowRank): train with method='mcmc' or "
+                            "'bo', which need none.")
         if isinstance(self.K, LowRank): return self._low_rank_neg_log_likelihood_gradient(hyperparameters, component)
         dK_dH = None
         # "low_rank": every solve below goes through the Woodbury factorization, O(N^2 r) per

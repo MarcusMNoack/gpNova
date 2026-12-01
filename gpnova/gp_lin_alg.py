@@ -573,6 +573,54 @@ class LowRankPlusDiagonal:
         return out
 
 
+class SparsePlusLowRankFactorization:
+    """A + U U^T with A = S + V sparse, solved and log-determined over A's own solver (SPARKLE).
+
+    With C = I_r + U^T A^-1 U (r x r, eigenvalues >= 1):
+
+    * solve: (A + U U^T)^-1 b = z - A^-1 U C^-1 U^T z, z = A^-1 b   (Woodbury)
+    * log|A + U U^T| = log|A| + log|C|                            (matrix determinant lemma)
+
+    ``solve_A`` and ``logdet_A`` are whatever the sparse mode for A provides -- an exact LU, or
+    MINRES/CG and a stochastic log-determinant -- so the low-rank term adds r solves with A
+    once per factorization and r x r work per solve, and the result is exactly as exact as
+    A's own linear algebra. ``logdet_A`` is a function, called only when a log-determinant
+    is asked for, since a solve-only evaluation (the posterior) need not pay for it.
+    """
+
+    def __init__(self, solve_A, logdet_A, U):
+        self.U = np.asarray(U, dtype=float)
+        self._solve_A = solve_A
+        self._logdet_A = logdet_A
+        self._logdet = None
+        r = self.U.shape[1]
+        self.AinvU = np.asarray(solve_A(self.U), dtype=float).reshape(self.U.shape)
+        C = np.eye(r) + self.U.T @ self.AinvU
+        try:
+            self._C_factor = cho_factor((C + C.T) / 2.0, lower=True)
+        except np.linalg.LinAlgError as e:
+            raise NonPositiveDefiniteError(
+                f"The low-rank correction I + U^T (S+V)^-1 U is not positive definite ({e}): S + V is "
+                f"not positive definite, or its solves are too inaccurate.") from e
+
+    @property
+    def rank(self):
+        return self.U.shape[1]
+
+    def solve(self, b):
+        if sparse.issparse(b): b = b.toarray()
+        b = np.asarray(b, dtype=float)
+        B = b.reshape(len(b), -1)
+        Z = np.asarray(self._solve_A(B), dtype=float).reshape(B.shape)
+        Z = Z - self.AinvU @ cho_solve(self._C_factor, self.U.T @ Z)
+        return Z.reshape(b.shape)
+
+    def logdet(self):
+        if self._logdet is None:
+            self._logdet = float(self._logdet_A() + 2.0 * np.sum(np.log(np.diag(self._C_factor[0]))))
+        return self._logdet
+
+
 def _pivoted_cholesky(K, rank, tol):
     """At most ``rank`` steps of a diagonally pivoted Cholesky factorization of the PSD ``K``.
 

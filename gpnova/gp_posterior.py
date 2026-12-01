@@ -4,7 +4,7 @@ from loguru import logger
 from scipy.sparse import issparse
 from .gp_lin_alg import *
 from .gp_lin_alg import _outer
-from .covariances import LowRank
+from .covariances import LowRank, SparsePlusLowRank
 
 
 class GPposterior:
@@ -46,7 +46,8 @@ class GPposterior:
 
     def _new_KVinvY(self, K, V, m):
         """KVinvY for explicit hyperparameters; ``"low_rank"`` keeps K and the noise vector apart."""
-        if self.kv_mode in ("low_rank", "kronecker"): return self.compute_new_KVinvY(None, m, K=K, V=V)
+        if self.kv_mode in ("low_rank", "kronecker", "sparse_plus_low_rank"):
+            return self.compute_new_KVinvY(None, m, K=K, V=V)
         return self.compute_new_KVinvY(self.addKV(K, V), m)
 
     def compute_prior_covariance_matrix(self, x_data, hyperparameters):
@@ -140,9 +141,14 @@ class GPposterior:
 
     @staticmethod
     def _dense(matrix):
-        """A dense covariance block, from one that may have arrived sparse (gp2Scale) or as a
-        LowRank factor pair (a kernel of finite rank)."""
-        return matrix.toarray() if issparse(matrix) or isinstance(matrix, LowRank) else matrix
+        """A dense covariance block, from one that may have arrived sparse (gp2Scale), as a
+        LowRank factor pair (a kernel of finite rank), or as both (SparsePlusLowRank)."""
+        return matrix.toarray() if issparse(matrix) or isinstance(matrix, (LowRank, SparsePlusLowRank)) else matrix
+
+    @property
+    def _compact_K(self):
+        """Whether K is sparse, or sparse plus low-rank: the posterior then chunks over prediction points."""
+        return issparse(self.K) or isinstance(self.K, SparsePlusLowRank)
 
     def _dense_K(self):
         """K as a dense array, for the methods that build a joint (N + n_pred)^2 matrix.
@@ -151,7 +157,7 @@ class GPposterior:
         K they are only usable on small problems, and the user should know that the compact
         form they chose is being thrown away here.
         """
-        if not (issparse(self.K) or isinstance(self.K, LowRank)): return self.K
+        if not (issparse(self.K) or isinstance(self.K, (LowRank, SparsePlusLowRank))): return self.K
         warnings.warn(
             "This method assembles a joint covariance over data and prediction points, "
             "which is dense in the number of data points. With a sparse (gp2Scale) or "
@@ -168,7 +174,7 @@ class GPposterior:
         sparse matrix) stays sparse throughout; only the chunk handed to the solver is densified.
         """
         n_pred = k.shape[1]
-        if chunk_size is None: chunk_size = self.batch_size if issparse(self.K) else n_pred
+        if chunk_size is None: chunk_size = self.batch_size if self._compact_K else n_pred
         chunk_size = max(1, min(int(chunk_size), n_pred))
         product = np.empty((n_pred, n_pred))
         for start in range(0, n_pred, chunk_size):
@@ -186,7 +192,7 @@ class GPposterior:
             k_dense = self._dense(k)
             return np.einsum('ij,jk,ki->i', k_dense.T, self.KVinv, k_dense, optimize=True)
         n_pred = k.shape[1]
-        if chunk_size is None: chunk_size = self.batch_size if issparse(self.K) else n_pred
+        if chunk_size is None: chunk_size = self.batch_size if self._compact_K else n_pred
         chunk_size = max(1, min(int(chunk_size), n_pred))
         diagonal = np.empty(n_pred)
         for start in range(0, n_pred, chunk_size):
@@ -340,7 +346,7 @@ class GPposterior:
                 v = np.array(np.diag(S))
         elif variance_only:
             S = None
-            v = (kk.diagonal() if issparse(kk) else np.diag(kk)) - self._cross_solve_diagonal(k)
+            v = kk.diagonal() - self._cross_solve_diagonal(k)  # dense, sparse or structured alike
         else:
             S = self._dense(kk) - self._cross_solve_product(k)
             v = np.array(np.diag(S))

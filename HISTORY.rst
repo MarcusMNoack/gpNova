@@ -39,6 +39,12 @@ are cut into parts of ``gp2Scale_batch_size**2`` pairs, scattered once and kept 
 sends only the hyperparameters and gets one value vector back per part. An append evaluates only the new pairs; a mask that fits in one part, or a GP
 without a client, is computed on the host. :py:func:`gpnova.distance_support` is the KD-tree search, public.
 
+SPARKLE: a kernel may return :py:class:`gpnova.SparsePlusLowRank`, a sparse near field plus a low-rank
+far field, ``SparsePlusLowRank(S, LowRank(phi(x1), phi(x2)))``. gpNova then solves with S + V in the sparse mode
+``linalg_mode`` or the size heuristic picks for it and corrects for the low-rank term by the Woodbury identity and
+the determinant lemma, exact whenever the sparse solver is. A :py:class:`gpnova.SparseKernel` takes the far field as
+``features(x, hps)``, with and without ``gp2Scale_mask``. Training is derivative-free, as for any sparse K.
+
 Modules: ``gpnova.kernels`` holds all kernels, :py:class:`gpnova.SparseKernel` included; ``gpnova.covariances`` the
 structures a kernel returns (:py:class:`gpnova.LowRank`); ``gpnova.gp2Scale`` (was ``gpnova.gp2Scale_covariance``)
 everything about how gp2Scale computes K, including its state, which ``GPprior`` no longer holds.

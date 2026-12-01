@@ -13,7 +13,7 @@ from scipy.spatial.distance import cdist
 from .gp_lin_alg import (get_gpu_engine as _get_gpu_engine,
                          _torch_gpu_device as _get_torch_gpu_device)
 from .options import KroneckerOptions as _KroneckerOptions
-from .covariances import LowRank
+from .covariances import LowRank, SparsePlusLowRank
 
 
 def squared_exponential_kernel(distance, length):
@@ -1358,6 +1358,12 @@ class SparseKernel:
         indices that can be nonzero, for supports that are not balls (landmark overlap,
         non-Euclidean inputs). It is called for the data with itself and for the data with
         prediction points. Give ``support_radius`` or ``support``, not both.
+    features : callable, optional
+        A low-rank far field (SPARKLE): ``features(x, hps)`` returns the (len(x), r) factor phi,
+        and the covariance becomes the sparse part plus phi(x1) phi(x2)^T, a
+        :py:class:`gpnova.covariances.SparsePlusLowRank`. gpNova then solves with the sparse
+        part plus the noise and corrects for the low-rank term by the Woodbury identity. The
+        far field is what lets the sparse part keep a short support.
 
     Notes
     -----
@@ -1372,13 +1378,15 @@ class SparseKernel:
     actually sparse becomes a dense matrix stored as CSR.
     """
 
-    def __init__(self, kernel, support_radius=None, support=None):
+    def __init__(self, kernel, support_radius=None, support=None, features=None):
         if not callable(kernel):
             raise TypeError("SparseKernel needs a callable kernel(x1, x2, hps), paired: one value per row.")
         if support_radius is not None and support is not None:
             raise ValueError("Give a SparseKernel support_radius or support, not both.")
         if support is not None and not callable(support):
             raise TypeError("support must be a function support(x1, x2) -> (i, j).")
+        if features is not None and not callable(features):
+            raise TypeError("features must be a function features(x, hps) -> (len(x), r).")
         if support_radius is not None and not callable(support_radius):
             r = np.asarray(support_radius, dtype=float)
             if r.ndim > 1 or not np.all(np.isfinite(r)) or np.any(r <= 0):
@@ -1388,6 +1396,7 @@ class SparseKernel:
         self.kernel = kernel
         self.support_radius = support_radius
         self.support = support
+        self.features = features
         self._n_params = len(inspect.signature(kernel).parameters)
         if self._n_params not in (3, 4):
             raise TypeError("The kernel of a SparseKernel takes (x1, x2, hps) or (x1, x2, hps, args).")
@@ -1402,7 +1411,7 @@ class SparseKernel:
 
     def with_radius(self, support_radius):
         """A copy with another support radius (the same kernel)."""
-        k = SparseKernel(self.kernel, support_radius=support_radius)
+        k = SparseKernel(self.kernel, support_radius=support_radius, features=self.features)
         k.radius_hyperparameters = self.radius_hyperparameters
         return k
 
@@ -1435,6 +1444,24 @@ class SparseKernel:
                              f"return {len(x1)} values, shape ({len(x1)},); got shape {v.shape}.")
         return v
 
+    def low_rank(self, x1, x2, hps):
+        """The far field phi(x1) phi(x2)^T as a LowRank, from ``features``; the same factor
+        object on both sides when x2 is x1."""
+        phi1 = self._factor(x1, hps)
+        return LowRank(phi1, phi1 if x2 is x1 else self._factor(x2, hps))
+
+    def with_low_rank(self, S, x1, x2, hps):
+        """The covariance from its sparse part S: S itself, or S plus the far field (SPARKLE)."""
+        if self.features is None: return S
+        return SparsePlusLowRank(S, self.low_rank(x1, x2, hps))
+
+    def _factor(self, x, hps):
+        phi = np.asarray(self.features(x, hps), dtype=float)
+        if phi.ndim != 2 or len(phi) != len(x):
+            raise ValueError(f"features(x, hps) must return the factor of shape (len(x), r), "
+                             f"here ({len(x)}, r); got shape {phi.shape}.")
+        return phi
+
     def evaluate(self, x1, x2, i, j, hps, args=None, chunk=PAIR_CHUNK):
         """k(x1[i[k]], x2[j[k]]) for every pair, in chunks of pairs; a 1-D array."""
         out = np.empty(len(i))
@@ -1455,15 +1482,17 @@ class SparseKernel:
             v = self.values(_take(x1, i), _take(x2, j), hps, args)
             keep = v != 0.0
             vals.append(v[keep]); ii.append(i[keep]); jj.append(j[keep])
-        if not vals: return sparse.csr_matrix((n1, n2))
-        return sparse.csr_matrix((np.concatenate(vals), (np.concatenate(ii), np.concatenate(jj))), shape=(n1, n2))
+        if not vals: S = sparse.csr_matrix((n1, n2))
+        else: S = sparse.csr_matrix((np.concatenate(vals), (np.concatenate(ii), np.concatenate(jj))), shape=(n1, n2))
+        return self.with_low_rank(S, x1, x2, hps)
 
     def __repr__(self):
         if self.support is not None: support = f"support={getattr(self.support, '__name__', self.support)}"
         elif callable(self.support_radius): support = "support_radius=<function>"
         elif self.support_radius is not None: support = f"support_radius={self.support_radius}"
         else: support = "no support"
-        return f"SparseKernel({getattr(self.kernel, '__name__', self.kernel)}, {support})"
+        far = ", features" if self.features is not None else ""
+        return f"SparseKernel({getattr(self.kernel, '__name__', self.kernel)}, {support}{far})"
 
 
 def wendland_anisotropic_paired(x1, x2, hps):

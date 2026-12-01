@@ -126,7 +126,11 @@ An operator-like interface does fit the other half of §3.2.1: kernels that are 
 
 ## 6. SPARKLE
 
+*Implemented 2026-12-01* (`gpnova.covariances.SparsePlusLowRank`, `GPkv` mode `"sparse_plus_low_rank"`, `gp_lin_alg.SparsePlusLowRankFactorization`). "SPARKLE" here means this mode; the name may later go to a class upstream.
+
 `SparsePlusLowRank(S, LowRank(U, U))`, with S a CSR matrix on the mask (§4) and U the far-field factor. For SLE, `dev/sle_gp2scale_plan_rev2.md` gives both terms (Theorem 1, §3.3) and the algebra (§3.4). A SPARKLE kernel is a `SparseKernel` for S with a `features(x, hps)` method for U, computed once for all points rather than per chunk of the mask; for SLE the paired values must be exactly the sparse term of the separation; the linear algebra is a `GPkv` mode set by the return type, with `LowRankPlusDiagonal` as the template for the Woodbury part (§5.9 of the SLE plan).
+
+As built: with A = S + V, the solve is z − A⁻¹U C⁻¹ Uᵀz with z = A⁻¹b and C = I + UᵀA⁻¹U, and log|K + V| = log|A| + log|C|. A is solved in whatever sparse mode `linalg_mode` or the size heuristic picks for it (`GPkv._sparse_operations`: LU, Cholesky, CG, MINRES, preconditioned, a custom triple), so SPARKLE is exactly as exact as A's own linear algebra: exact with LU, a stochastic log-determinant with MINRES (whose variance reaches BO's noise model as before). The factorization costs r solves with A; each further solve one, plus O(N r). The log-determinant of A is computed only when asked for. Two ways in: any kernel returning `SparsePlusLowRank` (`S` in any sparse format), and a `SparseKernel` with `features(x, hps)` under `gp2Scale_mask`, where S is the mask's matrix. An append computes only the new covariances: the sparse blocks are stacked (or the mask extended), and the new points' features are appended to the factor. Training is derivative-free, as for any sparse K. gp2Scale without the mask rejects it (its block assembly is sparse only). Not done: warm starts and the preconditioner cache across evaluations (the solver for A is built per factorization), and the posterior's low-rank shortcut (`LowRank` uses the r × r projected inverse; SPARKLE goes through the chunked sparse path).
 
 ## 7. Open questions
 
@@ -142,4 +146,4 @@ Settled (2026-12-01): the mask is built and kept by gpNova, not by the kernel (r
 2. *Done (2026-11-30).* A kernel returning a scipy sparse matrix selects the sparse linear algebra without gp2Scale (roadmap §3.3.2).
 3. *Done (2026-12-01).* The `SparseKernel` class and `gp2Scale_mask` on the host (§4.1–4.3, §4.5): the KD-tree mask (`gpnova.distance_support`), the data vector, upper-triangle evaluation, the Wendland default with its radius from the new `GP(hyperparameter_bounds=...)`. Tested against the sparse GP with the same kernel, at the worst case and inside it.
 4. *Done (2026-12-01).* The mask path on Dask (§4.4): parts of `gp2Scale_batch_size**2` pairs, scattered once per mask and kept on the workers (`gp2Scale.distributed_mask_values`); a mask that fits in one part runs on the host. Not done: the memory check before allocating (§4.4, second paragraph).
-5. `SparsePlusLowRank` and the SPARKLE `GPkv` mode (§6). SLE is tabled until these exist (roadmap §3.3.4).
+5. *Done (2026-12-01).* `SparsePlusLowRank` and the SPARKLE `GPkv` mode (§6), with and without the mask. SLE is next (roadmap §3.3.4).

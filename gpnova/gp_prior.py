@@ -5,7 +5,7 @@ from .kernels import *
 from .gp2Scale import GP2Scale
 from loguru import logger
 from scipy.sparse import issparse
-from .covariances import LowRank, stack_augmented_covariance
+from .covariances import LowRank, SparsePlusLowRank, stack_augmented_covariance
 warnings.simplefilter("once", UserWarning)
 
 
@@ -406,6 +406,16 @@ class GPprior:
         elif issparse(self.K):
             K = stack_augmented_covariance(self.K, self.compute_covariances(x_old, x_new, hyperparameters),
                                            self.compute_covariances(x_new, x_new, hyperparameters))
+        elif isinstance(self.K, SparsePlusLowRank):
+            # only the new covariances: the sparse blocks are stacked, and the far field's factor
+            # for the old points is unchanged, so the new points' features are appended to it
+            B = self.compute_covariances(x_old, x_new, hyperparameters)
+            D = self.compute_covariances(x_new, x_new, hyperparameters)
+            if not isinstance(B, SparsePlusLowRank) or not isinstance(D, SparsePlusLowRank):
+                raise ValueError("The kernel returned a SparsePlusLowRank covariance at first and another "
+                                 "structure now; it has to return the same structure every time.")
+            K = SparsePlusLowRank(stack_augmented_covariance(self.K.sparse, B.sparse, D.sparse),
+                                  LowRank(np.vstack([self.K.low_rank.left, D.low_rank.left])))
         elif isinstance(self.K, LowRank):
             # the kernel's factor for all points: O(N r), less than the refactorization that follows
             K = self.compute_covariances(self.x_data, self.x_data, hyperparameters)

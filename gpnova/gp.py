@@ -5,6 +5,7 @@ from loguru import logger
 from distributed import Client
 from scipy.stats import norm
 from scipy.sparse import issparse
+from .covariances import SparsePlusLowRank
 from .gp_prior import GPprior
 from .gp_data import GPdata
 from .gp_marginal_likelihood import GPMarginalLikelihood
@@ -1351,7 +1352,7 @@ class GP:
         # held-out data and 2-4x faster -- synchronous or asynchronous, except for a sparse K
         # (gp2Scale, or a kernel returning a sparse matrix): training is then derivative-free,
         # and its stochastic log-determinant needs a method that tolerates noise.
-        sparse_K = issparse(self.K)
+        sparse_K = issparse(self.K) or isinstance(self.K, SparsePlusLowRank)
         if method is None:
             method = "mcmc" if sparse_K else "local"
 
