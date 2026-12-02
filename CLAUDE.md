@@ -44,6 +44,8 @@ There is no `conftest.py`: [tests/test_gpnova.py](tests/test_gpnova.py) imports 
 
 **Python 3.10–3.14** are supported and all five are in CI. Dependencies are declared as ranges, not `~=` pins, because no single scipy/numpy release spans that range; pip resolves per interpreter. hgdl (since 2.4) declares the same ranges, so it no longer decides the stack. gpNova pins **hgdl `~= 2.4.2`** (≥ 2.4.2, < 2.5) because `GPtraining` passes HGDL's `info` argument, which 2.4.2 introduced.
 
+**Documentation rule:** the `GP` class docstring is the central documentation (readthedocs renders it from `docs/source/api/GP.md`). Everything a user hands to a GP must be explained there or reachable from there: the "Where to read on" list at the top of the class docstring links every other public page, and how-tos that span classes go into its Notes (e.g. "Sparse kernels and the mask"). Cross-references to `gpnova.kernels` objects need the module path (`` :py:class:`SparseKernel <gpnova.kernels.SparseKernel>` ``); `gpnova.SparseKernel` does not resolve. A property without a docstring is missing from the API page unless it is listed under the class's Attributes. Notebooks are rendered with their stored outputs (`nb_execution_mode = 'off'`), so a changed notebook must be executed and saved.
+
 ## Architecture
 
 gpNova is a Gaussian Process library optimized for large-scale and multi-task settings. The public-facing class is:

@@ -71,6 +71,29 @@ class GP:
     missing outputs. In the other modes they are stored as given. The examples will provide
     deeper insights.
 
+    **Where to read on.** This page is gpNova's central documentation: every argument is
+    described below, and the Notes explain the posterior results and how to set up sparse
+    kernels and the mask. The classes and functions you hand to a GP are documented on their
+    own pages:
+
+    * **Kernels**: :py:mod:`gpnova.kernels`, all built-in kernels -- Matern, squared
+      exponential, the Wendland kernels for gp2Scale (dense, sparse, paired, GPU),
+      :py:class:`gpnova.kernels.FourierKernel` (low rank) and
+      :py:class:`gpnova.kernels.CoregionalizationKernel` (Kronecker mode). What a kernel may
+      return is described with ``kernel_function``, its gradient with ``kernel_function_grad``.
+    * **Sparse kernels and the mask**: :py:class:`SparseKernel <gpnova.kernels.SparseKernel>`,
+      a paired kernel with its support, and the support searches
+      :py:func:`distance_support <gpnova.kernels.distance_support>` and
+      :py:func:`support_tree <gpnova.kernels.support_tree>`; how to set them up is in the
+      Notes below, "Sparse kernels and the mask".
+    * **Covariance structures** a kernel may return: :py:class:`gpnova.LowRank` and
+      :py:class:`gpnova.SparsePlusLowRank`.
+    * **Settings**: :py:class:`gpnova.GPOptions` and its groups, passed as ``options``.
+    * **MCMC**: :py:class:`gpnova.gpMCMC` and :py:class:`gpnova.ProposalDistribution`, the
+      sampler behind ``train(method='mcmc')``, usable on its own.
+    * **Examples**: :doc:`the example notebooks </examples/index>`; the gp2Scale notebook
+      shows the mask and every way to give a support.
+
 
     Parameters
     ----------
@@ -123,66 +146,101 @@ class GP:
         the cpu or the gpu which will significantly change the compute time depending on the compute
         architecture.
     kernel_function : Callable, optional
-        A symmetric positive definite covariance function (a kernel)
-        that calculates the covariance between
-        data points. It is a function of the form k(x1,x2,hyperparameters, [args]).
-        ``args`` is optional and is used to make :py:attr:`gpnova.GP.args` available.
-        The input ``x1`` is a N1 x D array of positions, ``x2`` is a N2 x D
-        array of positions (N1 x D+1 and N2 x D+1 with ``multi_task_mode='cartesian'``, the
-        output index last), the hyperparameters argument
-        is a 1d array of length D+1 for the default kernel and of a different
-        length for user-defined kernels.
-        The default is a stationary anisotropic Matern kernel of first-order
-        differentiability, which performs automatic relevance determination (ARD)
-        through one length scale per input dimension. With ``multi_task_mode='cartesian'`` the
-        output direction is simply considered an additional dimension; this kernel should then
-        only be used for tests and in the simplest of cases.
-        If ``gp2Scale`` is enabled, the default changes to a compactly supported anisotropic
-        Wendland kernel instead -- compact support is what makes the covariance matrix sparse.
-        Without ``gp2Scale_mask`` it is evaluated on whole blocks, and which kernel is used depends
-        on ``compute_device``: :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu` or
-        :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_gpu`. With ``gp2Scale_mask`` it is
-        the paired :py:func:`gpnova.kernels.wendland_anisotropic_paired` in a
-        :py:class:`gpnova.SparseKernel`, evaluated only on the mask (see ``gp2Scale_mask``).
-        See :py:mod:`gpnova.kernels` for those, their support-aware sparse variants, and the
-        other built-in kernels.
-        The output is a matrix, an N1 x N2 numpy array, or a structure that selects the linear
-        algebra: a scipy sparse matrix or array, in any format, a list of factors
-        (``multi_task_mode='kronecker'``, see there), or a :py:class:`gpnova.LowRank`.
-        A kernel of finite rank r that returns ``LowRank(phi(x1), phi(x2))``, with phi its
-        (len(x), r) features, puts the GP in the low-rank mode by itself: K is never formed,
-        K + V is factored from phi by the Woodbury identity and the determinant lemma, exactly,
-        at O(N r^2) per likelihood evaluation and O(N r) memory, and the gradient and the
-        posterior stay in factor form too. No ``linalg_mode`` is needed; one naming another
-        structure is ignored with a warning. :py:class:`gpnova.kernels.FourierKernel` is such a
-        kernel. The kernel must return the same structure every time, and phi(x) phi(x)^T for
-        the data (the same factor on both sides). Not with gp2Scale.
-        A kernel returning a sparse matrix gets the sparse linear algebra of gp2Scale on one
-        node, without ``gp2Scale``: K stays sparse (stored as CSR), the solver is chosen from N
-        and the density unless ``linalg_mode`` names one (``"sparseLU"``, ``"sparseMINRES"``,
-        ...), and training is derivative-free, as under gp2Scale (``method`` ``'mcmc'``, the
-        default then, or ``'bo'``). ``gp2Scale`` adds the distributed computation of K.
-        A :py:class:`gpnova.SparseKernel` is a paired kernel (one value per pair of points)
-        with its worst-case support; with ``gp2Scale_mask`` K is computed only on that support
-        (see there), without it on all pairs, zeros dropped.
-        This callable receives the full hyperparameter vector but must only use
-        the indices reserved for the kernel (disjoint from mean and noise indices).
+        The covariance function, ``k(x1, x2, hyperparameters)`` or
+        ``k(x1, x2, hyperparameters, args)``. What it returns selects the linear algebra: a dense
+        array, a scipy sparse matrix, a :py:class:`gpnova.LowRank`, a
+        :py:class:`gpnova.SparsePlusLowRank`, or, with ``multi_task_mode='kronecker'``, a list of
+        Kronecker factors. A :py:class:`SparseKernel <gpnova.kernels.SparseKernel>` object, a paired kernel with its
+        support, is accepted as well. One by one:
+
+        * **A dense array**, (N1, N2): the general case, solved as ``linalg_mode`` says.
+        * **A scipy sparse matrix or array**, in any format: K is kept sparse (CSR), the solver is
+          chosen from N and the density unless ``linalg_mode`` names one (``"sparseLU"``,
+          ``"sparseMINRES"``, ...), and training is derivative-free (``method='mcmc'``, the
+          default then, or ``'bo'``). No ``gp2Scale`` is needed; ``gp2Scale`` adds the
+          distributed computation of K. Example:
+          :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu_sparse`.
+        * **A** :py:class:`gpnova.LowRank`, ``LowRank(phi(x1), phi(x2))`` with phi the (len(x), r)
+          features of a kernel of finite rank r: the low-rank mode, by itself. K is never formed;
+          K + V is factored from phi by the Woodbury identity and the determinant lemma, exactly,
+          and the gradient and the posterior stay in factor form. A ``linalg_mode`` naming another
+          structure is ignored with a warning. For the data, both factors must be the same
+          (phi(x) phi(x)^T). Not with ``gp2Scale``. Example: :py:class:`gpnova.kernels.FourierKernel`.
+        * **A** :py:class:`gpnova.SparsePlusLowRank`, ``SparsePlusLowRank(S, LowRank(phi(x1),
+          phi(x2)))``, a sparse near field plus a low-rank far field (SPARKLE): gpNova solves with
+          S + V and corrects for the far field exactly by the Woodbury identity and the
+          determinant lemma; ``linalg_mode`` names the solver for S + V. Training is
+          derivative-free, as for a sparse K. With ``gp2Scale`` only through the mask (a
+          ``SparseKernel`` with ``features``).
+        * **A list of factors** ``[K_x(x1, x2), F_1, ..., F_m]``, with ``multi_task_mode='kronecker'``
+          only (and required there): K = K_x ⊗ F_1 ⊗ ... ⊗ F_m is never formed. See
+          ``multi_task_mode``.
+        * **A** :py:class:`SparseKernel <gpnova.kernels.SparseKernel>`, an object, not a return type: a paired kernel,
+          one value per pair of points ``k(x1[k], x2[k])``, with its worst-case support (a
+          ``support_radius`` or a ``support`` function). With ``gp2Scale=True,
+          gp2Scale_mask=True`` it is evaluated only within the support (see ``gp2Scale_mask``);
+          otherwise on all pairs, zeros dropped, returning a sparse matrix. Given ``features``,
+          it returns a ``SparsePlusLowRank``. How to write one: Notes, "Sparse kernels and
+          the mask".
+
+        The input ``x1`` is an N1 x D array of positions and ``x2`` an N2 x D array (N x D+1 with
+        ``multi_task_mode='cartesian'``, the output index last; lists of objects on a
+        non-Euclidean input space). The hyperparameters are the full vector, shared with the
+        mean and noise functions; the kernel must only read the indices reserved for it.
+        ``args`` makes :py:attr:`gpnova.GP.args` available.
+
+        The default depends on the mode: a stationary anisotropic Matern kernel of first-order
+        differentiability with one length scale per dimension (ARD), D + 1 hyperparameters; with
+        ``'cartesian'`` the output index is simply one more dimension, fit only for tests and the
+        simplest cases; with ``'kronecker'`` the coregionalization kernel
+        :py:class:`gpnova.kernels.CoregionalizationKernel` (see ``multi_task_mode``). With
+        ``gp2Scale`` it is the compactly supported anisotropic Wendland kernel, which makes K
+        sparse: without ``gp2Scale_mask``
+        :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu` or
+        :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_gpu`, following
+        ``compute_device``; with it the paired :py:func:`gpnova.kernels.wendland_anisotropic_paired`
+        in a ``SparseKernel``. All built-in kernels are in :py:mod:`gpnova.kernels`.
     kernel_function_grad : Callable, optional
-        A function that calculates the derivative of the ``kernel_function`` with respect to the hyperparameters.
-        If provided, it will be used for local training (optimization) and can speed up the calculations.
-        It accepts as input ``x1`` (a N1 x D array of positions),
-        ``x2`` (a N2 x D array of positions; D+1 with ``multi_task_mode='cartesian'``) and
-        ``hyperparameters`` (a 1d array of length D+1 for the default kernel).
-        The default is an analytical gradient for the default kernel or a finite difference calculation otherwise.
-        If ``gradient_per_direction`` is True, the function's input is x1, x2, hyperparameters (numpy array), and a direction (int).
-        The output is a numpy array of shape (len(hps) x N).
-        If ``gradient_per_direction`` is ``False``, the function's input is x1, x2, and hyperparameters.
-        The output is a numpy array of shape (len(hyperparameters) x N1 x N2). See ``gradient_per_direction``.
-        For a kernel returning :py:class:`gpnova.LowRank`, each derivative may be a ``LowRank`` itself
-        (a list of them, or one per direction), or None for a hyperparameter the kernel does not use;
-        dense and sparse arrays are accepted too, at their own cost. Without this function such a
-        kernel's own ``gradient`` method is used if it has one (:py:class:`gpnova.kernels.FourierKernel`
-        does), otherwise central differences of its factors, both without forming any N x N matrix.
+        The derivative of ``kernel_function`` with respect to the hyperparameters, for the
+        likelihood gradient (:py:meth:`neg_log_likelihood_gradient`) and so for gradient-based
+        training (``method='local'``, ``'hgdl'``, ``'adam'``). Its form is set by
+        ``gradient_per_direction``:
+
+        * ``f(x1, x2, hyperparameters)`` returns the derivatives with respect to all H
+          hyperparameters at once (``gradient_per_direction=False``, the default);
+        * ``f(x1, x2, hyperparameters, direction)`` returns the derivative with respect to
+          hyperparameter ``direction`` alone (``gradient_per_direction=True``), one call per
+          hyperparameter, which needs less memory.
+
+        It is called with the data on both sides (``x1`` and ``x2`` are ``x_data``) and the full
+        hyperparameter vector, and is asked about every hyperparameter, the mean's and the
+        noise's included; it receives no ``args``. The noise has its own
+        ``noise_function_grad``. What it returns follows what ``kernel_function`` returns:
+
+        * **A dense array**: all at once, an (H, N1, N2) array; per direction, an (N1, N2)
+          array. A hyperparameter the kernel does not use gets zeros. The same for
+          ``linalg_mode="low_rank_<r>"``, whose K is dense.
+        * **A** :py:class:`gpnova.LowRank`: per hyperparameter, dK in factor form as a
+          ``LowRank``, or None for a hyperparameter the kernel does not use. For K = phi phi^T,
+          dK = dphi phi^T + phi dphi^T is ``LowRank(np.hstack([dphi, phi]), np.hstack([phi, dphi]))``.
+          All at once, a list of H of them; per direction, one. Dense and sparse arrays are
+          accepted too, but then the gradient costs what a dense one does.
+        * **A list of Kronecker factors** (``multi_task_mode='kronecker'``): per hyperparameter a
+          list ``[dK_x, dF_1, ..., dF_m]``, the derivative of each factor, with None (or zeros)
+          for a factor that does not depend on it. All at once, a list of H such lists; per
+          direction, one. The likelihood gradient applies the product rule itself.
+        * **A sparse matrix, a** :py:class:`gpnova.SparsePlusLowRank` **or a**
+          :py:class:`SparseKernel <gpnova.kernels.SparseKernel>`: no gradient is used. A sparse K
+          is trained derivative-free (``method='mcmc'``, the default then, or ``'bo'``), and
+          :py:meth:`neg_log_likelihood_gradient` raises.
+
+        Without ``kernel_function_grad``: the default kernel's gradient is analytic; a kernel
+        object with a ``gradient(x1, x2, hyperparameters, direction=None)`` method returning
+        ``LowRank`` derivatives (:py:class:`gpnova.kernels.FourierKernel`) or a
+        ``chain_rule`` method for its Kronecker factors
+        (:py:class:`gpnova.kernels.CoregionalizationKernel`) has it used; any other kernel is
+        differentiated by finite differences, in factor form for ``LowRank`` and per factor in
+        Kronecker mode, so no N x N matrix is formed there.
     prior_mean_function : Callable, optional
         A function f(x, hyperparameters, [args]) that evaluates the prior mean at a set of input position.
         It accepts as input
@@ -228,21 +286,20 @@ class GP:
     noise_function_grad : Callable, optional
         A function that evaluates the gradient of the ``noise_function``
         at an input position with respect to the hyperparameters.
-        It accepts as input an array of positions (of size N x D) and
-        hyperparameters (a 1d array of length D+1 for the default kernel).
+        It is ``f(x, hyperparameters)``, or ``f(x, hyperparameters, direction)`` with
+        ``gradient_per_direction=True``, x an array of positions (N x D).
         The return value is a np.ndarray of shape (len(hyperparameters), N), the derivatives
-        of the noise variances; with ``gradient_per_direction=True`` one of shape (N,) per
-        direction. Any other shape raises a ``ValueError``.
+        of the noise variances; with ``gradient_per_direction=True`` one of shape (N,) for
+        that direction. Any other shape raises a ``ValueError``.
         If None is provided, either
         zeros are returned since the default noise function does not depend on
         hyperparameters, or, if ``noise_function`` is provided but no noise function gradient,
         a finite-difference approximation will be used.
-        The same rules regarding ``gradient_per_direction`` as for the kernel definition apply here.
         That means the function will have an additional ``direction`` parameter.
     gp2Scale: bool, optional
         Turns on gp2Scale: sparse covariances from compactly supported kernels, optionally on a
         mask (``gp2Scale_mask``), computed across the workers of a ``dask_client``. This is an
-        advanced feature for HPC GPs up to 10 million data points. The default kernel is then
+        advanced feature for HPC GPs up to 10 million data points (tested). The default kernel is then
         an anisotropic Wendland kernel, which is compactly supported: signal variance first, then
         one length scale per dimension, which is also the semi-axis of its support. Without the
         mask it is :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu` or ``_gpu``,
@@ -313,13 +370,13 @@ class GP:
         covary at all, built once from the kernel's worst-case support with a KD-tree. The
         kernel is then evaluated at the mask's entries only (the upper triangle, mirrored),
         and never on the full Gram matrix. The kernel must be a
-        :py:class:`gpnova.SparseKernel` with a support (a support radius or a support
+        :py:class:`SparseKernel <gpnova.kernels.SparseKernel>` with a support (a support radius or a support
         function), or None for the default: the paired anisotropic Wendland kernel, whose
         support is an axis-aligned ellipsoid around each point with the length scales as
         semi-axes. Its mask is built at the upper bounds of the length scales, so
         ``hyperparameter_bounds`` are required then: the coordinates are divided by those
         bounds, which turns every ellipsoid into a unit ball, and a KD-tree finds every pair
-        within distance 1 (:py:func:`gpnova.distance_support`) -- no kernel value is computed.
+        within distance 1 (:py:func:`distance_support <gpnova.kernels.distance_support>`) -- no kernel value is computed.
         Training with other bounds rebuilds the mask, and length scales beyond them (for
         example through ``set_hyperparameters``) grow it, with a warning. A custom kernel's
         support is the user's responsibility and must be the worst case: the kernel must be
@@ -328,7 +385,8 @@ class GP:
         scattered once and kept on the workers, so each evaluation sends only the
         hyperparameters; a mask that fits in one part, or a GP without a client, is computed on
         the host (no local client is created for the mask). Without ``gp2Scale`` it warns and
-        is inactive. The default is False.
+        is inactive. The default is False. How to set up a mask, with the default kernel or
+        your own and each way to give its support: Notes, "Sparse kernels and the mask".
     hyperparameter_bounds : np.ndarray, optional
         Bounds (H x 2) on the hyperparameters, the default for :py:meth:`train` when it gets
         none. Required for ``gp2Scale_mask`` with the default kernel, whose support radius
@@ -422,18 +480,14 @@ class GP:
         * ``f_solve(obj, b)`` — solves the linear system and returns the solution vector.
         * ``f_logdet(obj)`` — returns the log-determinant as a scalar.
     gradient_per_direction : bool, optional
-        Only of interest if the gradient and/or Hessian of the log marginal likelihood is/are used for the training.
-        If True, components of the derivative of the log marginal likelihood are
-        calculated sequentially, leading to a slow-down
-        but much less RAM usage. If the derivative of the kernel (and noise function) with
-        respect to the hyperparameters (kernel_function_grad) is
-        going to be provided, it has to be tailored: for ``gradient_per_direction=True`` it should be
-        of the form f(x, hyperparameters, direction)
-        and return a 2d numpy array of shape len(x1) x len(x2).
-        If ``gradient_per_direction=False``, the function should be of the form f(x, hyperparameters)
-        and return a numpy array of shape
-        H x len(x1) x len(x2), where H is the number of hyperparameters.
-        CAUTION: This array will be stored and is very large.
+        Only of interest if the gradient of the log marginal likelihood is used for training.
+        If True, its components are computed one hyperparameter at a time, slower but with
+        much less memory, and a user-supplied ``kernel_function_grad`` or
+        ``noise_function_grad`` is called once per hyperparameter, with a fourth (kernel) or
+        third (noise) argument ``direction``. If False (the default), they are called once and
+        return the derivatives for all H hyperparameters, for a dense kernel an
+        (H, N1, N2) array, which is stored and can be very large. The return types for each
+        are described with ``kernel_function_grad`` and ``noise_function_grad``.
     args : dict, optional
         User data, handed unchanged to kernel, mean and noise functions that take a fourth
         (kernel) or third (mean, noise) argument, and available as :py:attr:`GP.args`.
@@ -568,18 +622,30 @@ class GP:
         The number of outputs, No; 1 for a single-task GP.
     multi_task_mode : str or None
         The multi-task mode in use; None for a single-task GP.
-    options : gpnova.options.GPOptions
-        gpNova's settings, frozen.
+    input_set_dim : int
+        D, the dimension of the input points; 1 on a non-Euclidean input space.
+    index_set_dim : int
+        The dimension of the points the GP computes on: D + 1 with ``'cartesian'`` (the
+        points [x, output]), D otherwise.
     args : dict
         The user data handed to the kernel, mean and noise functions.
     hyperparameters : np.ndarray
         Current hyperparameters in use.
-    K : np.ndarray
-        Current prior covariance matrix of the GP.
+    K : np.ndarray, scipy.sparse.csr_matrix, LowRank, SparsePlusLowRank or list
+        Current prior covariance of the data, as the kernel returned it (see
+        ``kernel_function``): a dense array, a CSR matrix, a :py:class:`gpnova.LowRank`, a
+        :py:class:`gpnova.SparsePlusLowRank`, or the Kronecker factors.
     m : np.ndarray
         Current prior mean vector.
     V : np.ndarray
         Current noise variances, one per point (gpNova has no noise covariance matrix).
+    mcmc_info : dict or None
+        Diagnostics of the last ``train(method='mcmc')`` run (the chain, acceptance rate,
+        convergence summaries); None before one.
+    gp2Scale : bool
+        Whether gp2Scale is on.
+    dask_client : dask.distributed.Client or None
+        The dask client in use.
 
     Notes
     -----
@@ -605,6 +671,72 @@ class GP:
     ``'independent'`` outputs give exactly the results of a ``'cartesian'`` GP whose kernel
     is zero between different outputs: ``S`` is block-diagonal in the outputs, and the
     entropy, mutual information and total correlation add up over them.
+
+    **Sparse kernels and the mask.** A compactly supported kernel is zero for most pairs of
+    points. With ``gp2Scale=True, gp2Scale_mask=True`` the GP computes, once, the *mask*:
+    every pair of data points that can covary at all, from the kernel's worst-case support,
+    with a KD-tree and without evaluating the kernel. From then on the kernel is evaluated
+    only on the mask, for the likelihood in training as for the posterior; appended points
+    extend it. There are two ways in.
+
+    *The default kernel.* Pass no ``kernel_function`` and give ``hyperparameter_bounds``:
+    the anisotropic Wendland kernel, hyperparameters [signal variance, one length scale per
+    dimension], whose support around each point is the ellipsoid with the length scales as
+    semi-axes. Its mask is built for the upper bounds of the length scales; training with
+    other bounds rebuilds it, and length scales beyond them grow it, with a warning::
+
+        gp = GP(x, y, init_hyperparameters=np.array([1.0, 0.05, 0.05]),
+                hyperparameter_bounds=np.array([[0.01, 10.], [0.001, 0.1], [0.001, 0.1]]),
+                gp2Scale=True, gp2Scale_mask=True)
+
+    *Your own kernel.* Pass a :py:class:`SparseKernel <gpnova.kernels.SparseKernel>` as
+    ``kernel_function``: a **paired** kernel together with its worst-case support. Paired
+    means ``kernel(x1, x2, hyperparameters)`` (or with ``args`` fourth) gets two arrays of
+    equal length and returns one value per row, k(x1[k], x2[k]), never a matrix. It is called
+    from several threads at once, so it must not keep state between calls. The support is
+    given in one of four ways:
+
+    * ``support_radius=r``, a number: the pairs within distance r.
+    * ``support_radius=[r_1, ..., r_D]``, one radius per dimension: the pairs within the
+      axis-aligned ellipsoid with these semi-axes, for anisotropic kernels; usually the upper
+      bounds of the length scales.
+    * ``support_radius=r_fun``, a function ``r_fun(x)`` returning one radius per point, for
+      non-stationary kernels whose support changes over the domain: a pair is in the support
+      when its distance is at most the larger of its two radii.
+    * ``support=s_fun``, a function ``s_fun(x1, x2)`` returning two integer arrays ``(i, j)``,
+      every pair of rows of x1 and x2 that can covary, for supports that are not balls
+      (periodic domains, landmarks, graphs) and for non-Euclidean inputs. It is called with
+      the data on both sides (each pair may come once, in either order; the diagonal is
+      added), and with the data and prediction or appended points (all pairs).
+      :py:func:`distance_support <gpnova.kernels.distance_support>` is the radius search,
+      usable inside it.
+
+    Given ``features``, a function ``phi(x, hyperparameters)`` returning an (len(x), r)
+    array, the kernel adds a low-rank far field, k = k_near + phi(x1) phi(x2)^T (SPARKLE, see
+    ``kernel_function``); the near field can then keep a much shorter support. ::
+
+        from gpnova import SparseKernel
+        from gpnova.kernels import wendland_anisotropic_paired
+
+        def kernel(x1, x2, hps):          # paired: one value per row
+            return wendland_anisotropic_paired(x1, x2, hps)
+
+        sk = SparseKernel(kernel, support_radius=np.array([0.1, 0.1]))   # the length-scale bounds
+        gp = GP(x, y, init_hyperparameters=np.array([1.0, 0.05, 0.05]), kernel_function=sk,
+                gp2Scale=True, gp2Scale_mask=True)
+
+    The support must be the **worst case**, the largest at any hyperparameters the GP will
+    see, and it is your responsibility: the kernel is never evaluated outside it, so a support
+    too small drops covariances silently. A kernel whose support grows monotonically with its
+    hyperparameters has such a worst case; it may be non-stationary.
+
+    Training on the mask is derivative-free (``method='mcmc'``, the default then, or
+    ``'bo'``) and synchronous. With a ``dask_client`` the mask's pairs are distributed in parts
+    of ``gp2Scale_batch_size``; without one, or for a small mask, the host computes them, in
+    threads. ``compute_device='gpu'`` moves the MINRES solves and the stochastic
+    log-determinant (imate built with CUDA) to the GPU. Without ``gp2Scale_mask``, a ``SparseKernel`` is evaluated on all pairs of points and
+    returns a sparse matrix; any kernel returning a sparse matrix gets the sparse linear
+    algebra, with or without ``gp2Scale``.
     """
 
     def __init__(

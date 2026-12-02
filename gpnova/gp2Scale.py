@@ -474,7 +474,7 @@ def distributed_mask_values(client, kernel, hyperparameters, x_future, part_futu
     ``part_futures`` are the scattered parts of :py:func:`mask_parts`, which stay on their
     workers across evaluations, and ``part_ranges`` their slices of the pair arrays.
     ``x_future`` is the scattered point set. ``kernel`` is a
-    :py:class:`gpnova.SparseKernel`.
+    :py:class:`SparseKernel <gpnova.kernels.SparseKernel>`.
     """
     st = time.time()
     worker = partial(mask_part_values, hyperparameters=hyperparameters, kernel=kernel, args=args)

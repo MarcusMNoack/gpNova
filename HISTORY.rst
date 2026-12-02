@@ -71,6 +71,16 @@ on slabs of the points in threads, and :py:meth:`gpnova.SparseKernel.evaluate` r
 kernel must therefore not keep state between calls). Measured at 18.8 million points: the mask 134 s -> 79 s,
 the kernel 38 s -> 8 s, peak memory 27.1 GB -> 22.1 GB.
 
+Documentation: the :py:class:`gpnova.GP` docstring is the central page and links to the other classes' pages. New
+Notes there, "Sparse kernels and the mask", explain how to set up a mask with the default kernel or a
+:py:class:`gpnova.SparseKernel`, and each way to give its support (a radius, one per dimension, a radius function, a
+support function), with examples in the ``SparseKernel`` docstring and a new section of the gp2Scale notebook.
+``kernel_function`` lists what a kernel may return and treats each in turn; ``kernel_function_grad`` says how to
+pass a gradient for each of them (dense, ``LowRank``, Kronecker factors; none for sparse K). The signatures given
+for gradients with ``gradient_per_direction`` were wrong (``f(x, hyperparameters, direction)``; it is
+``f(x1, x2, hyperparameters, direction)`` for the kernel). ``index_set_dim``, ``input_set_dim``, ``mcmc_info``,
+``gp2Scale`` and ``dask_client`` appear in the API reference now.
+
 :py:attr:`gpnova.GP.index_set_dim` is D in ``multi_task_mode='kronecker'`` (was D + 1): it is the dimension of the
 points the GP computes on, and only the Cartesian points [x, output] carry the output index as a coordinate. The
 default Kronecker kernel above the coregionalization threshold still has D + 2 hyperparameters. A non-Euclidean GP

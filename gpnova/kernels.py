@@ -1431,7 +1431,7 @@ class SparseKernel:
 
     Pass it as ``kernel_function`` with ``GP(..., gp2Scale=True, gp2Scale_mask=True)``:
     gpNova then builds the mask once from the support and calls the kernel only at the
-    mask's entries (:py:mod:`gpnova.gp2Scale`; ``dev/kernel_return_types.md`` §4).
+    mask's entries (:py:class:`gpnova.GP`, Notes, "Sparse kernels and the mask").
 
     Parameters
     ----------
@@ -1444,10 +1444,13 @@ class SparseKernel:
         ``support_radius(x)`` returning one radius per point (see :py:func:`distance_support`).
         gpNova builds the mask from it with a KD-tree. Needs Euclidean inputs.
     support : callable, optional
-        The worst-case support as a function ``support(x1, x2) -> (i, j)``, every pair of
-        indices that can be nonzero, for supports that are not balls (landmark overlap,
-        non-Euclidean inputs). It is called for the data with itself and for the data with
-        prediction points. Give ``support_radius`` or ``support``, not both.
+        The worst-case support as a function ``support(x1, x2) -> (i, j)``: two 1-d integer
+        arrays, every pair of rows ``(x1[i[k]], x2[j[k]])`` that can be nonzero, for supports
+        that are not balls (periodic domains, landmark overlap, graphs) and for non-Euclidean
+        inputs. It is called with the data on both sides, where each pair may come once, in
+        either order, and the diagonal is added; and with the data and prediction points, or
+        old and appended points, where it must return all pairs. Duplicates are removed.
+        Give ``support_radius`` or ``support``, not both.
     features : callable, optional
         A low-rank far field (SPARKLE): ``features(x, hps)`` returns the (len(x), r) factor phi,
         and the covariance becomes the sparse part plus phi(x1) phi(x2)^T, a
@@ -1466,6 +1469,56 @@ class SparseKernel:
     ordinary kernel: it evaluates **all** pairs, row block by row block, drops the zeros and
     returns a CSR matrix. That costs N1 x N2 kernel evaluations, and a kernel that is not
     actually sparse becomes a dense matrix stored as CSR.
+
+    The kernel is called from several threads at once, so it must not keep state between
+    calls. How the GP uses the object: :py:class:`gpnova.GP`, Notes, "Sparse kernels and the
+    mask".
+
+    Examples
+    --------
+    A radius per dimension, for an anisotropic kernel: the upper bounds of its length scales.
+
+    >>> from gpnova import GP, SparseKernel
+    >>> from gpnova.kernels import wendland_anisotropic_paired
+    >>> sk = SparseKernel(wendland_anisotropic_paired, support_radius=np.array([0.1, 0.02]))
+    >>> gp = GP(x, y, init_hyperparameters=np.array([1.0, 0.05, 0.01]), kernel_function=sk,
+    ...         gp2Scale=True, gp2Scale_mask=True)
+
+    A radius function, for a non-stationary kernel: a Wendland kernel in the warped coordinate
+    g(x) = x + 2 x^2 on [0, 1], whose range shrinks fivefold from x = 0 to x = 1. Since
+    g'(x) = 1 + 4x grows, two points within reach are at most 0.04 / g'(x) apart, for the
+    larger of their two radii (0.04 is the upper bound of the length scale).
+
+    >>> def warped(x1, x2, hps):
+    ...     g = lambda x: x[:, :1] + 2.0 * x[:, :1] ** 2
+    ...     return wendland_anisotropic_paired(g(x1), g(x2), hps)
+    >>> sk = SparseKernel(warped, support_radius=lambda x: 0.04 / (1.0 + 4.0 * x[:, 0]))
+
+    A support function, for a support that is not a ball: points on a circle of circumference
+    1, where x = 0.99 and x = 0.01 are neighbors. The radius search
+    :py:func:`distance_support` does the work, on three copies of the circle. (The Wendland
+    kernel of the distance along a circle stays positive definite while its support is
+    shorter than half the circumference.)
+
+    >>> from gpnova import distance_support
+    >>> def periodic_wendland(x1, x2, hps):   # of the distance along the circle
+    ...     d = np.abs(x1[:, :1] - x2[:, :1])
+    ...     return wendland_anisotropic_paired(np.minimum(d, 1.0 - d), np.zeros_like(d), hps)
+    >>> def on_circle(x1, x2):
+    ...     pairs = [distance_support(x1, x2 + shift, 0.04) for shift in (-1.0, 0.0, 1.0)]
+    ...     return np.concatenate([i for i, _ in pairs]), np.concatenate([j for _, j in pairs])
+    >>> sk = SparseKernel(periodic_wendland, support=on_circle)
+
+    A support function on a non-Euclidean input space: words covary only when they start with
+    the same letter (fine for small sets; group by letter for large ones).
+
+    >>> def word_kernel(x1, x2, hps):   # paired, on lists of words
+    ...     same = np.array([a[0] == b[0] for a, b in zip(x1, x2)])
+    ...     dlen = np.array([len(a) - len(b) for a, b in zip(x1, x2)], dtype=float)
+    ...     return hps[0] * same * np.exp(-dlen ** 2 / hps[1])
+    >>> def same_first_letter(x1, x2):
+    ...     return np.nonzero(np.equal.outer([w[0] for w in x1], [w[0] for w in x2]))
+    >>> sk = SparseKernel(word_kernel, support=same_first_letter)
     """
 
     def __init__(self, kernel, support_radius=None, support=None, features=None):
