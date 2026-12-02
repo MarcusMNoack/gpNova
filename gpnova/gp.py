@@ -549,8 +549,7 @@ class GP:
           one independent process per output (kappa). Its D + No * (rank + 1) hyperparameters
           are ``[length scales, W (row-major), kappa]``; their defaults and bounds come from the
           data, and its likelihood gradient is exact. ``options.kronecker.coregionalization_rank``
-          sets the rank (default 1). Measured with 500 inputs, a likelihood evaluation plus
-          its gradient takes 0.1 s at No = 100 and 1.2 s at No = 1000.
+          sets the rank (default 1).
         * Above ``options.kronecker.coregionalization_max_outputs`` outputs (default 500),
           where B and the No * (rank + 1) hyperparameters cost more than they are worth, the
           default is instead a Matern kernel on the inputs times a Matern kernel on the flat
@@ -573,7 +572,8 @@ class GP:
         A :py:class:`gpnova.options.GPOptions` or the same structure as a nested dict, e.g.
         ``GPOptions(preconditioner=PreconditionerOptions(type="amg"))`` or
         ``{"preconditioner": {"type": "amg"}}``. An unknown group or field raises, as does
-        an invalid value, when the GP is created. Each group documents its fields:
+        an invalid value, when the GP is created. All settings, each with its type, default
+        and meaning, are listed on the :doc:`Options page </api/options>`, one class per group:
 
         * ``logdet`` (:py:class:`gpnova.options.LogdetOptions`) -- the stochastic
           log-determinant of the sparse modes: Lanczos degree, accuracy targets, probe counts.
