@@ -5934,6 +5934,7 @@ def test_kronecker_mode_flat_default_kernel_training_data_and_pickling():
                in str(w.message) for w in caught)
     hps = gp.hyperparameters
     assert len(hps) == 4    # D + 2, the Cartesian GP default's layout
+    assert gp.index_set_dim == gp.input_set_dim == 2    # the kernel sees x; the output factor is its own
 
     def cartesian_default(x1, x2, h):
         """np.kron of the two default factors; the Cartesian default itself is not separable."""
@@ -6271,6 +6272,49 @@ def test_non_euclidean_single_task_end_to_end():
     # and overwriting, too
     gp.update_gp_data(['a', 'bb'], np.array([1.0, 2.0]), append=False)
     assert len(gp.x_data) == 2
+
+
+def _word_length_kernel(x1, x2, h):
+    a = np.array([len(w) for w in x1], dtype=float)
+    b = np.array([len(w) for w in x2], dtype=float)
+    return h[0] * np.exp(-np.subtract.outer(a, b) ** 2 / h[1])
+
+
+def test_non_euclidean_independent_outputs_equal_single_task_gps():
+    """Independent outputs on a non-Euclidean input space: one K over the objects, every output
+    the single-task GP of its column; training, appends, information methods and scores run."""
+    words = ["a", "ab", "abc", "abcd", "b", "bc", "bcd", "abcde"]
+    rng = np.random.default_rng(0)
+    y, noise, h = rng.random((8, 3)), np.full(8, 0.01), np.array([1., 2.])
+    gp = GP(words, y, h, noise_variances=noise, kernel_function=_word_length_kernel)
+    assert gp.data.multi_task == "independent" and gp.index_set_dim == gp.input_set_dim == 1
+    singles = [GP(words, y[:, c], h, noise_variances=noise, kernel_function=_word_length_kernel) for c in range(3)]
+    assert np.isclose(gp.log_likelihood(), np.mean([s.log_likelihood() for s in singles]), rtol=1e-12)
+    x_pred = ["xyz", "q"]
+    assert np.allclose(gp.posterior_mean(x_pred)["m(x)"],
+                       np.column_stack([s.posterior_mean(x_pred)["m(x)"] for s in singles]), atol=1e-12)
+    assert np.allclose(gp.posterior_covariance(x_pred)["v(x)"],
+                       np.column_stack([s.posterior_covariance(x_pred)["v(x)"] for s in singles]), atol=1e-12)
+    assert gp.posterior_covariance(x_pred, x_out=np.array([1]))["S"].shape == (2, 2, 1, 1)
+    gp.train(hyperparameter_bounds=np.array([[0.1, 10.], [0.1, 10.]]), max_iter=20, n_restarts=1)
+    gp.update_gp_data(["zz", "zzz"], rng.random((2, 3)), noise_variances_new=np.full(2, 0.01))
+    assert gp.x_data == words + ["zz", "zzz"] and gp.prior.K.shape == (10, 10)
+    assert np.isfinite(gp.gp_mutual_information(x_pred)["mutual information"])
+    assert np.isfinite(gp.rmse(x_pred, rng.random((2, 3))))
+
+
+def test_non_euclidean_gps_need_a_kernel_and_hyperparameters_in_every_mode():
+    words = ["a", "ab", "abc", "abcd"]
+    for mode, y, noise in [(None, np.random.rand(4), np.full(4, .01)),
+                           ("independent", np.random.rand(4, 2), np.full(4, .01)),
+                           ("cartesian", np.random.rand(4, 2), np.full((4, 2), .01)),
+                           ("kronecker", np.random.rand(4, 2), np.full(4, .01))]:
+        kw = {} if mode is None else {"multi_task_mode": mode}
+        for hps in (None, np.ones(3)):
+            with pytest.raises(Exception, match="non-Euclidean input spaces you need a user-defined kernel_function and init_hyperparameters"):
+                GP(words, y, hps, noise_variances=noise, **kw)
+    with pytest.raises(Exception, match="non-Euclidean input spaces you need a user-defined kernel_function and init_hyperparameters"):
+        GP(words, np.random.rand(4), noise_variances=np.full(4, .01), kernel_function=_word_length_kernel)
 
 
 def test_non_euclidean_multi_task_end_to_end():

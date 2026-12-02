@@ -35,10 +35,6 @@ class GPprior:
         assert isinstance(self.hyperparameters, np.ndarray), "hyperparameters must be np.ndarray"
         assert np.ndim(self.hyperparameters) == 1, "hyperparameters must be 1-d"
 
-        if not self.Euclidean and not callable(kernel):
-            raise Exception(
-                "For GPs on non-Euclidean input spaces you need a user-defined kernel and initial hyperparameters.")
-
         if self.gp2Scale:
             if not callable(kernel):
                 warnings.warn("You have chosen to activate gp2Scale. A powerful tool! "

@@ -71,6 +71,14 @@ on slabs of the points in threads, and :py:meth:`gpnova.SparseKernel.evaluate` r
 kernel must therefore not keep state between calls). Measured at 18.8 million points: the mask 134 s -> 79 s,
 the kernel 38 s -> 8 s, peak memory 27.1 GB -> 22.1 GB.
 
+:py:attr:`gpnova.GP.index_set_dim` is D in ``multi_task_mode='kronecker'`` (was D + 1): it is the dimension of the
+points the GP computes on, and only the Cartesian points [x, output] carry the output index as a coordinate. The
+default Kronecker kernel above the coregionalization threshold still has D + 2 hyperparameters. A non-Euclidean GP
+without a kernel or initial hyperparameters now says so in every mode (was a generic message without
+``init_hyperparameters``). Independent outputs on a non-Euclidean input space are tested against single-task GPs.
+The ``noise_variances`` docstring no longer points to the ``noise_function`` for correlated noise (that belongs in
+the kernel) and states the default noise correctly, ``(mean(|y_data|) / 100) ** 2``.
+
 The posterior of a masked gp2Scale GP no longer builds a KD-tree of all the data on every call. The tree is
 built on the first call and kept with the mask (``Mask.support_tree``; it goes when the mask does: an append, new
 data, a new radius), and the prediction points are searched in it in threads. Measured at 18.8 million points and

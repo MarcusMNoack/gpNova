@@ -43,10 +43,10 @@ class GPdata:
         if isinstance(x_data, list):
             self.input_set_dim = 1
             self.Euclidean = False
-        # the output index is one more index dimension: a coordinate of the Cartesian points,
-        # and the flat output index of the Kronecker default kernel
+        # the dimension of the points the GP computes on: the Cartesian points [x, task] have the
+        # output index as one more coordinate; Kronecker and independent outputs keep x as it is
         self.index_set_dim = self.input_set_dim
-        if self.Euclidean and multi_task in ("cartesian", "kronecker"): self.index_set_dim += 1
+        if self.Euclidean and multi_task == "cartesian": self.index_set_dim += 1
         # the Cartesian posterior predicts at (x_pred, task) pairs; the other modes select columns
         self.x_out = np.arange(self.output_num) if multi_task == "cartesian" else None
         if multi_task == "cartesian":

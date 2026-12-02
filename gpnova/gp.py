@@ -76,9 +76,11 @@ class GP:
     ----------
     x_data : np.ndarray or list
         The input point positions. Shape (V x D), where D is the :py:attr:`gpnova.GP.input_set_dim`.
-        The index set dimension, :py:attr:`gpnova.GP.index_set_dim`, is D for a single-task GP
-        and with ``multi_task_mode='independent'``, and D + 1 with ``'cartesian'`` and
-        ``'kronecker'``: the output index is one more dimension.
+        The index set dimension, :py:attr:`gpnova.GP.index_set_dim`, is the dimension of the
+        points the GP computes on: D + 1 with ``multi_task_mode='cartesian'``, whose points
+        [x, output] carry the output index as one more coordinate, and D otherwise (a single
+        task, ``'independent'``, and ``'kronecker'``, whose kernel sees x and returns the
+        output factors itself).
         If dealing with non-Euclidean inputs
         x_data should be a list, not a numpy array.
         In this case, both the index set and the input space dim are set to 1.
@@ -105,8 +107,8 @@ class GP:
         ``y_data`` in form of a point-wise variance. Shape (V).
         Note: if no noise_variances are provided here, the noise_function
         callable will be used; if the callable is not provided, the noise variances
-        will be set to ``abs(np.mean(y_data)) / 100.0``. If
-        noise covariances are required (correlated noise), make use of the ``noise_function``.
+        will be set to ``(np.mean(np.abs(y_data)) / 100.0) ** 2``. The noise is independent per
+        point; correlated noise belongs in ``kernel_function``.
         Only provide a noise function OR ``noise_variances``, not both.
         With ``multi_task_mode='cartesian'`` the shape is (V, No), one variance per observation,
         with np.nan where ``y_data`` has np.nan. With ``'independent'`` and ``'kronecker'`` it
@@ -115,8 +117,7 @@ class GP:
         One of ``cpu`` or ``gpu``, determines how linear algebra computations are executed. The default is ``cpu``.
         For ``gpu``, pytorch or cupy has to be installed manually. GPU engine and device: ``options.gpu``.
         With a sparse K, ``gpu`` moves the MINRES solves (pytorch or cupy) and the stochastic
-        log-determinant to the GPU; the latter needs imate built with CUDA (``USE_CUDA=1``, from
-        source: the PyPI wheels are CPU-only), and warns and computes on the CPU otherwise.
+        log-determinant to the GPU; the latter needs imate built with CUDA, and warns and computes on the CPU otherwise.
         If ``gp2Scale`` is enabled but no kernel is provided, the choice of the ``compute_device``
         will be particularly important. In that case, the default Wendland kernel will be computed on
         the cpu or the gpu which will significantly change the compute time depending on the compute
@@ -138,7 +139,7 @@ class GP:
         only be used for tests and in the simplest of cases.
         If ``gp2Scale`` is enabled, the default changes to a compactly supported anisotropic
         Wendland kernel instead -- compact support is what makes the covariance matrix sparse.
-        Without ``gp2Scale_mask`` it is evaluated on whole blocks, and which one is used depends
+        Without ``gp2Scale_mask`` it is evaluated on whole blocks, and which kernel is used depends
         on ``compute_device``: :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu` or
         :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_gpu`. With ``gp2Scale_mask`` it is
         the paired :py:func:`gpnova.kernels.wendland_anisotropic_paired` in a
@@ -578,7 +579,7 @@ class GP:
     m : np.ndarray
         Current prior mean vector.
     V : np.ndarray
-        the noise covariance matrix or a vector.
+        Current noise variances, one per point (gpNova has no noise covariance matrix).
 
     Notes
     -----
@@ -738,17 +739,16 @@ class GP:
                     "initial hyperparameters.")
             else:
                 if init_hyperparameters is None:
-                    hyperparameters = np.ones((self.index_set_dim + 1))
+                    hyperparameters = np.ones(self._default_hyperparameter_count)
                     if mask_default_kernel:  # inside the bounds, so inside the mask's radius
                         hyperparameters = np.clip(hyperparameters, hyperparameter_bounds[:len(hyperparameters), 0],
                                                   hyperparameter_bounds[:len(hyperparameters), 1])
                     warnings.warn("Hyperparameters initialized to a vector of ones.")
         else:
+            if not callable(kernel_function) or init_hyperparameters is None:
+                raise Exception("For GPs on non-Euclidean input spaces you need a user-defined kernel_function "
+                                "and init_hyperparameters.")
             hyperparameters = init_hyperparameters
-
-        # warn if they could not be prepared
-        if hyperparameters is None:
-            raise Exception("'init_hyperparameters' not provided and could not be calculated. Please provide them ")
 
         if compute_device == 'gpu':
             # A blanket check only: whether a *specific* engine request can be honored is
@@ -1001,7 +1001,7 @@ class GP:
             Shape (V); (V, No) with ``multi_task_mode='cartesian'``, np.nan where ``y_new`` is.
             Note: if no variances are provided here, the noise_covariance
             callable will be used; if the callable is not provided the noise variances
-            will be set to ``abs(np.mean(y_data)) / 100.0``. If you provided a noise function at initialization,
+            will be set to ``(np.mean(np.abs(y_data)) / 100.0) ** 2``. If you provided a noise function at initialization,
             the ``noise_variances_new`` will be ignored.
         append : bool, optional
             Indication whether to append to or overwrite the existing dataset. Default=True.
@@ -1058,6 +1058,13 @@ class GP:
             raise ValueError("The upper bounds of the length scales must be positive: they are the support radius.")
         return wendland_sparse_kernel(bounds[1:dim + 1, 1])
 
+    @property
+    def _default_hyperparameter_count(self):
+        """The default Matern kernel's hyperparameters: a signal variance and one length scale
+        per index dimension; in Kronecker mode (above the coregionalization threshold) one more,
+        for the flat output index of its output factor (GPprior._default_kronecker_kernel)."""
+        return self.index_set_dim + 1 + int(self._kronecker)
+
     def _get_default_hyperparameter_bounds(self):
         """
         This function will create hyperparameter bounds for the default kernel based
@@ -1075,13 +1082,14 @@ class GP:
         if isinstance(kernel, CoregionalizationKernel) and \
                 len(self.hyperparameters) == kernel.n_hyperparameters(self.input_set_dim):
             return kernel.default_bounds(self.x_data, self.y_data)
-        if len(self.hyperparameters) != self.index_set_dim + 1:
+        n = self._default_hyperparameter_count
+        if len(self.hyperparameters) != n:
             raise Exception("Please provide custom hyperparameter_bounds when kernel, mean or noise"
                             " functions are customized")
-        hyperparameter_bounds = np.zeros((self.index_set_dim + 1, 2))
+        hyperparameter_bounds = np.zeros((n, 2))
         hyperparameter_bounds[0] = np.array([np.var(self.y_data) / 100., np.var(self.y_data) * 10.])
-        for i in range(self.index_set_dim):
-            # Kronecker mode: the last index dimension is the flat output index, not a column of x_data
+        for i in range(n - 1):
+            # Kronecker mode: the last length scale is the flat output index's, not a column of x_data
             if self._kronecker and i == self.input_set_dim: range_xi = self.y_data.shape[1] - 1
             else: range_xi = np.max(self.x_data[:, i]) - np.min(self.x_data[:, i])
             hyperparameter_bounds[i + 1] = np.array([range_xi / 100., range_xi * 10.])
