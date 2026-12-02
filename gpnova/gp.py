@@ -304,9 +304,11 @@ class GP:
         one length scale per dimension, which is also the semi-axis of its support. Without the
         mask it is :py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu` or ``_gpu``,
         following ``compute_device``; with the mask the paired version (see ``gp2Scale_mask``).
-        Without the mask, a local client is created when none is given. The linear algebra
-        follows K's structure, not this flag: a sparse K is solved sparsely with or without it.
-        The default is False.
+        Without the mask, a local client is created when none is given, and the kernel must
+        return a dense or sparse matrix (a ``LowRank`` or ``SparsePlusLowRank`` raises); with the
+        mask it is a ``SparseKernel``, which may add a low-rank far field (see
+        ``gp2Scale_mask``). The linear algebra follows K's structure, not this flag: a sparse K
+        is solved sparsely with or without it. The default is False.
     gp2Scale_batch_size : int, optional
         How finely the covariance is cut up for distributed computing in gp2Scale.
         The default is 10000. It is a **maximum, not a target**: every chunk is exactly
@@ -322,6 +324,15 @@ class GP:
         in float64. Compactly supported kernels that return a sparse block
         (:py:func:`gpnova.kernels.wendland_anisotropic_gp2Scale_cpu_sparse`) never
         materialize it.
+
+        **With** ``gp2Scale_mask`` it means something simpler: the **length of the value vector
+        one worker computes**. The mask's upper-triangle pairs are one long array, cut into
+        contiguous parts of ``gp2Scale_batch_size`` pairs; each part is a task, scattered once
+        with the mask and kept on its worker. A mask of at most ``gp2Scale_batch_size`` pairs,
+        and an append adding at most that many, are computed on the host. The default of 10 000
+        is small for this meaning: at N = 1e6 and 25 upper-triangle pairs per point it makes
+        2 500 tasks; parts of 1e6 to 1e7 pairs (8 to 80 MB of values) are a better start.
+        ``gp2Scale_distribution`` does not apply to the mask.
 
         Row-wise also produces far fewer tasks -- ``N / gp2Scale_batch_size`` against
         roughly ``(N / gp2Scale_batch_size)^2 / 2`` for block-wise -- so on a large
@@ -345,15 +356,6 @@ class GP:
         ``gp2Scale_distribution`` says, with the strip width taken from the budget above.
         Blocking a tall thin matrix multiplies the task count without reducing per-task
         memory, since the long axis has to be traversed either way.
-
-        **With** ``gp2Scale_mask`` it means something simpler: the **length of the value vector
-        one worker computes**. The mask's upper-triangle pairs are one long array, cut into
-        contiguous parts of ``gp2Scale_batch_size`` pairs; each part is a task, scattered once
-        with the mask and kept on its worker. A mask of at most ``gp2Scale_batch_size`` pairs,
-        and an append adding at most that many, are computed on the host. The default of 10 000
-        is small for this meaning: at N = 1e6 and 25 upper-triangle pairs per point it makes
-        2 500 tasks; parts of 1e6 to 1e7 pairs (8 to 80 MB of values) are a better start.
-        ``gp2Scale_distribution`` does not apply to the mask.
     gp2Scale_distribution : str, optional
         How the covariance computation is cut across the workers in gp2Scale.
         ``"blockwise"`` (default) sends (row block, column block) pairs and, for the
@@ -369,9 +371,14 @@ class GP:
         With ``gp2Scale=True``: compute K only on the mask, the pairs of data points that can
         covary at all, built once from the kernel's worst-case support with a KD-tree. The
         kernel is then evaluated at the mask's entries only (the upper triangle, mirrored),
-        and never on the full Gram matrix. The kernel must be a
-        :py:class:`SparseKernel <gpnova.kernels.SparseKernel>` with a support (a support radius or a support
-        function), or None for the default: the paired anisotropic Wendland kernel, whose
+        and never on the full Gram matrix. The kernel object must be a
+        :py:class:`SparseKernel <gpnova.kernels.SparseKernel>` with a support (a support radius or
+        a support function), since the mask needs a paired kernel and its support; a plain kernel
+        function raises, whatever it returns. What a ``SparseKernel`` returns is a sparse matrix,
+        or, given ``features``, a :py:class:`gpnova.SparsePlusLowRank` (SPARKLE): the mask then
+        holds the sparse near field, and the low-rank far field is added on top of it. This is
+        the way to combine gp2Scale with a sparse-plus-low-rank kernel. Or the kernel is None for
+        the default: the paired anisotropic Wendland kernel, whose
         support is an axis-aligned ellipsoid around each point with the length scales as
         semi-axes. Its mask is built at the upper bounds of the length scales, so
         ``hyperparameter_bounds`` are required then: the coordinates are divided by those

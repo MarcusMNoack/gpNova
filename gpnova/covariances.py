@@ -231,7 +231,8 @@ def _reject_low_rank(matrix):
     if isinstance(matrix, LowRank):
         raise ValueError("gp2Scale does not support kernels returning LowRank: gp2Scale assembles a "
                          "sparse K. Use the kernel without gp2Scale, where it selects the exact "
-                         "low-rank mode; sparse plus low-rank kernels are planned (SPARKLE).")
+                         "low-rank mode, or, for a sparse near field plus a low-rank far field, "
+                         "gp2Scale_mask=True with a gpnova.SparseKernel that has features.")
 
 
 def _as_csr(matrix):
