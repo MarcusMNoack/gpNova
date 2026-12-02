@@ -247,7 +247,7 @@ def col_strip_csc(range_j, x1, x2, hyperparameters, kernel,
 ##########################################################################
 def mask_part_values(part, x, hyperparameters, kernel, args):
     """The kernel at one part of a mask: ``part`` is a (2, m) array of index pairs into x."""
-    return kernel.evaluate(x, x, part[0], part[1], hyperparameters, args)
+    return kernel.evaluate(x, x, part[0], part[1], hyperparameters, args, threads=1)
 
 
 def _harvest(future_result):
@@ -499,6 +499,10 @@ class Mask:
     at. ``indptr``/``indices`` are the CSR structure of the full symmetric matrix, and
     ``mirror`` maps each entry of its ``data`` to the upper-triangle value it copies, so
     that ``assemble`` is one gather.
+
+    ``support_tree`` is the KD-tree of the data the posterior searches for its pairs with
+    prediction points, set by :py:class:`GP2Scale` on first use. It is kept here because it
+    is for the same points and support radius as the mask, so it goes whenever the mask does.
     """
 
     def __init__(self, rows, cols, n):
@@ -509,17 +513,52 @@ class Mask:
             raise ValueError("A mask must contain the whole diagonal.")
         self.n = n
         nu = len(rows)
-        strict = np.flatnonzero(rows != cols)
-        r = np.concatenate([rows, cols[strict]])
-        c = np.concatenate([cols, rows[strict]])
-        source = np.concatenate([np.arange(nu, dtype=np.int64), strict])
-        order = np.lexsort((c, r))
-        index = np.int32 if max(len(r), n) < np.iinfo(np.int32).max else np.int64
+        index = np.int32 if max(2 * nu - n, n) < np.iinfo(np.int32).max else np.int64
         self.rows, self.cols = rows.astype(index), cols.astype(index)
-        self.indices = c[order].astype(index)
-        self.indptr = np.zeros(n + 1, dtype=index)
-        np.cumsum(np.bincount(r, minlength=n), out=self.indptr[1:])
-        self.mirror = source[order].astype(index)
+        self.indptr, self.indices, self.mirror = self._full_structure(rows, cols, n, index)
+        self.support_tree = None
+
+    @staticmethod
+    def _full_structure(rows, cols, n, index):
+        """The CSR structure of the full symmetric matrix and its mirror, in linear time.
+
+        The upper pairs, sorted by (row, column), are the upper triangle as a CSR matrix U
+        whose data is each pair's position in the pair list. U's transpose, which scipy
+        forms by a counting sort, holds the lower triangle with each row sorted by column
+        and the diagonal last. Row r of the full matrix is row r of the strict lower part
+        followed by row r of U, so both are scattered into place. A lexsort of the full
+        index set did the same at about 3x the time and memory (measured: 22.7 s against
+        4.6 s at 6.7 million points), and was the peak of a gp2Scale run.
+        """
+        nu = len(rows)
+        source = np.arange(nu, dtype=index)
+        key = rows * n + cols
+        if np.any(key[1:] < key[:-1]):  # an extended mask: its new pairs come after the old ones
+            order = np.argsort(key, kind="stable")
+            rows, cols, source = rows[order], cols[order], source[order]
+            del order
+        del key
+        upper_ptr = np.zeros(n + 1, dtype=np.int64)
+        np.cumsum(np.bincount(rows, minlength=n), out=upper_ptr[1:])
+        U = sparse.csr_matrix((source, cols.astype(index), upper_ptr.astype(index)), shape=(n, n))
+        L = U.T.tocsr()
+        lower_rows = np.repeat(np.arange(n, dtype=index), np.diff(L.indptr))
+        strict = L.indices != lower_rows  # the diagonal is U's
+        lower_rows = lower_rows[strict]
+        lower_cols, lower_source = L.indices[strict], L.data[strict]
+        del L, strict
+        lower_ptr = np.zeros(n + 1, dtype=np.int64)
+        np.cumsum(np.bincount(lower_rows, minlength=n), out=lower_ptr[1:])
+        indptr = lower_ptr + upper_ptr
+        indices = np.empty(indptr[-1], dtype=index)
+        mirror = np.empty(indptr[-1], dtype=index)
+        position = indptr[lower_rows] + (np.arange(len(lower_rows)) - lower_ptr[lower_rows])
+        indices[position], mirror[position] = lower_cols, lower_source
+        del position, lower_rows, lower_cols, lower_source
+        lower_count = np.diff(lower_ptr)
+        position = indptr[rows] + lower_count[rows] + (np.arange(nu) - upper_ptr[rows])
+        indices[position], mirror[position] = cols, source
+        return indptr.astype(index), indices, mirror
 
     @property
     def nnz(self):
@@ -651,7 +690,9 @@ class GP2Scale:
         decides for itself whether the shape is worth distributing (it was once gated on
         len(x_data) > batch_size, a row count, true for any real dataset however few columns
         are asked for)."""
-        if self.uses_mask: return self.covariances(self.x_data, x_pred, hyperparameters)
+        if self.uses_mask:
+            self._check_mask_radius(hyperparameters)
+            return self._support_covariances(self.x_data, x_pred, hyperparameters, tree1=self._data_support_tree())
         return self._distributed_covariance(self.x_data, x_pred, hyperparameters,
                                             x1_future=self.x_data_scatter_future)
 
@@ -659,7 +700,10 @@ class GP2Scale:
         """With the mask, k(x1, x2) for any other point sets (prediction points, an append's
         blocks): the pairs from the support, then the paired kernel. A one-off; nothing is cached."""
         self._check_mask_radius(hyperparameters)
-        i, j = self.kernel.pairs(x1, x2)
+        return self._support_covariances(x1, x2, hyperparameters)
+
+    def _support_covariances(self, x1, x2, hyperparameters, tree1=None):
+        i, j = self.kernel.pairs(x1, x2, tree1=tree1)
         v = self.kernel.evaluate(x1, x2, i, j, hyperparameters, self.args)
         S = sparse.csr_matrix((v, (i, j)), shape=(len(x1), len(x2)))
         return self.kernel.with_low_rank(S, x1, x2, hyperparameters)
@@ -712,6 +756,16 @@ class GP2Scale:
             warnings.warn(f"The length scales {h} exceed the support radius {radius} the gp2Scale mask was built "
                           f"for (the upper hyperparameter bounds). The mask is rebuilt for the larger radius.")
             self._set_mask_radius(np.maximum(h, radius))
+
+    def _data_support_tree(self):
+        """The KD-tree of x_data for the posterior's pairs, kept on the mask (see Mask), or None
+        without a mask for the current data (it is rebuilt with the next K) or without a radius.
+        Without it every posterior call built a tree of all the data: the posterior mean at 2000
+        points took 10-14 s at 18.8 million data points, now 0.09 s after the first call."""
+        mask = self.mask
+        if mask is None or mask.n != len(self.x_data): return None
+        if mask.support_tree is None: mask.support_tree = self.kernel.support_tree(self.x_data)
+        return mask.support_tree
 
     def _set_mask_radius(self, radius):
         logger.debug("gp2Scale mask: new support radius {}, mask rebuilt", radius)
@@ -847,7 +901,8 @@ class GP2Scale:
             if own2: x2_future.release()
 
     def __getstate__(self):
-        # no futures (they belong to a client) and no mask (as large as K; rebuilt on first use)
+        # no futures (they belong to a client) and no mask (as large as K; rebuilt on first use,
+        # and with it its support tree)
         state = dict(self.__dict__)
         state.update(mask=None, _mask_futures=None, x_data_scatter_future=None)
         return state

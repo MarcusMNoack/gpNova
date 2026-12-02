@@ -186,19 +186,31 @@ def get_gpu_engine(options):
     return None
 
 
-def _imate_gpu_enabled():
-    """Whether imate can use a GPU for the stochastic log-determinant.
+def _imate_gpu_unavailable_reason():
+    """Why imate cannot use a GPU for the stochastic log-determinant, or None if it can.
 
     imate ships its own CUDA backend. It does not go through pytorch or cupy, so neither
     ``options.gpu.engine`` nor whether those packages are installed has any bearing here
     -- gating on them would disable imate's GPU on a machine that has a perfectly good
-    one. Ask imate itself.
+    one. Ask imate itself, and ask the right question: ``imate.device`` counts the
+    machine's GPUs whether or not imate was compiled for them, and the PyPI wheels are
+    CPU-only, so a device count alone sent such an imate into ``gpu=True`` and an
+    ImportError. Only a CUDA build has the compiled ``imate._cu_trace_estimator``.
     """
     try:
+        if importlib.util.find_spec("imate._cu_trace_estimator") is None:
+            return "imate was built without CUDA support (rebuild it from source with USE_CUDA=1)"
         from imate.device import get_num_gpu_devices
-        return int(get_num_gpu_devices()) > 0
-    except Exception:  # pragma: no cover - imate without a CUDA build
-        return False
+        if int(get_num_gpu_devices()) > 0:  # pragma: no cover - needs a CUDA build of imate and a GPU
+            return None
+    except Exception:  # pragma: no cover - a broken imate installation
+        pass
+    return "imate reports no usable GPU device"  # pragma: no cover - needs a CUDA build of imate
+
+
+def _imate_gpu_enabled():
+    """Whether imate can use a GPU for the stochastic log-determinant."""
+    return _imate_gpu_unavailable_reason() is None
 
 
 # --------------------------------------------------------------------------
@@ -1487,12 +1499,11 @@ def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
     logger.debug("calculate_random_logdet")
     imate_logdet = _import_imate_logdet()
     st = time.time()
-    gpu = compute_device == "gpu" and _imate_gpu_enabled()
+    reason = _imate_gpu_unavailable_reason() if compute_device == "gpu" else None
+    gpu = compute_device == "gpu" and reason is None
     if compute_device == "gpu" and not gpu:
-        warnings.warn(
-            "A GPU was requested for the stochastic log-determinant, but imate reports "
-            "no usable GPU device. Computing on the CPU.",
-            stacklevel=2)
+        warnings.warn(f"A GPU was requested for the stochastic log-determinant, but {reason}. "
+                      f"Computing on the CPU.", stacklevel=2)
 
     settings = options.logdet
     lanczos_degree = settings.lanczos_degree
@@ -1561,29 +1572,194 @@ def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
     return logdet
 
 
-def calculate_sparse_minres(KV, vec, x0=None, M=None, options=None):
+def calculate_sparse_minres(KV, vec, x0=None, M=None, options=None, compute_device="cpu"):
     """Solve the sparse symmetric system ``KV x = vec`` with MINRES.
 
     Honors ``options.krylov.minres_tol`` and ``options.krylov.minres_maxiter``.  ``x0`` is reshaped /
     zero-padded to match ``vec`` before each per-column solve.
+
+    With ``compute_device="gpu"`` and no preconditioner, the solve runs on the GPU engine
+    :py:func:`get_gpu_engine` selects (pytorch or cupy): KV is copied to the device once for
+    all columns and released afterwards, so the device memory is free again for the next
+    user (imate's log-determinant copies the matrix to every GPU). Both engines run
+    :py:func:`_minres`, scipy's algorithm written with array operators only. A
+    preconditioner is a CPU object, so with ``M`` the solve stays on the CPU; so does a
+    matrix that does not fit on the device (a warning says so).
     """
     options = _options(options)
     assert sparse.issparse(KV), "KV must be sparse for MINRES"
     st = time.time()
-    logger.debug("MINRES solve in progress ({}) ...", "cold start" if x0 is None else "warm start")
     minres_tol = options.krylov.minres_tol
     maxiter = options.krylov.minres_maxiter
 
     vec = _normalize_rhs(vec)
     x0 = _normalize_initial_guess(x0, vec.shape)
-    res = np.zeros(vec.shape)
-    for i in range(vec.shape[1]):
-        initial_guess = _column_initial_guess(x0, i)
-        res[:, i], exit_code = minres(KV, vec[:, i], M=M, rtol=minres_tol, x0=initial_guess, maxiter=maxiter)
-        if exit_code != 0: warnings.warn(f"MINRES not successful (exit_code={exit_code})")
+    res = None
+    if compute_device == "gpu" and M is None:
+        engine = get_gpu_engine(options)  # warns itself when no engine is usable
+        if engine is not None:  # pragma: no cover - needs a GPU
+            logger.debug("MINRES solve in progress on the GPU ({}, {}) ...", engine,
+                         "cold start" if x0 is None else "warm start")
+            res = _gpu_minres(KV, vec, x0, minres_tol, maxiter, engine, options)
+    if res is None:
+        logger.debug("MINRES solve in progress ({}) ...", "cold start" if x0 is None else "warm start")
+        res = np.zeros(vec.shape)
+        for i in range(vec.shape[1]):
+            initial_guess = _column_initial_guess(x0, i)
+            res[:, i], exit_code = minres(KV, vec[:, i], M=M, rtol=minres_tol, x0=initial_guess, maxiter=maxiter)
+            if exit_code != 0: warnings.warn(f"MINRES not successful (exit_code={exit_code})")
     logger.debug("MINRES compute time: {} seconds.", time.time() - st)
     assert np.ndim(res) == 2, "MINRES result must be 2-d"
     return res
+
+
+def _minres(matvec, inner, b, x=None, rtol=1e-5, maxiter=None):
+    """MINRES for a symmetric A, without preconditioner or shift: scipy's
+    ``scipy.sparse.linalg.minres`` (Paige and Saunders), step for step, written with array
+    operators and the two callables only, so that numpy, cupy and torch vectors all run it.
+
+    ``matvec(v)`` is A v, ``inner(a, b)`` the dot product as a Python float. ``x`` is the
+    initial guess (None: zero). Returns ``(x, info)``, info 0 on success and ``maxiter``
+    when the iteration limit was reached, as scipy's.
+    """
+    n = b.shape[0]
+    if maxiter is None: maxiter = 5 * n
+    eps = float(np.finfo(np.float64).eps)
+    r1 = b if x is None else b - matvec(x)
+    x = 0.0 * b if x is None else x
+    beta1 = inner(r1, r1)
+    if beta1 == 0: return x, 0
+    if inner(b, b) == 0: return b, 0
+    beta1 = np.sqrt(beta1)
+    y = r1
+    oldb, beta, dbar, epsln, phibar, rhs1, rhs2 = 0.0, beta1, 0.0, 0.0, beta1, beta1, 0.0
+    tnorm2, gmax, gmin, cs, sn = 0.0, 0.0, float(np.finfo(np.float64).max), -1.0, 0.0
+    w = 0.0 * b
+    w2 = w
+    r2 = r1
+    istop, itn = 0, 0
+    while itn < maxiter:
+        itn += 1
+        v = (1.0 / beta) * y
+        y = matvec(v)
+        if itn >= 2: y = y - (beta / oldb) * r1
+        alfa = inner(v, y)
+        y = y - (alfa / beta) * r2
+        r1, r2 = r2, y
+        oldb = beta
+        beta = inner(r2, y)
+        if beta < 0: raise ValueError("non-symmetric matrix")  # pragma: no cover - A^T A has no negative norm
+        beta = np.sqrt(beta)
+        tnorm2 += alfa ** 2 + oldb ** 2 + beta ** 2
+        if itn == 1 and beta / beta1 <= 10 * eps: istop = -1  # b is an eigenvector; terminate later
+        oldeps = epsln
+        delta = cs * dbar + sn * alfa
+        gbar = sn * dbar - cs * alfa
+        epsln = sn * beta
+        dbar = -cs * beta
+        root = np.hypot(gbar, dbar)
+        gamma = max(np.hypot(gbar, beta), eps)
+        cs, sn = gbar / gamma, beta / gamma
+        phi = cs * phibar
+        phibar = sn * phibar
+        w1, w2 = w2, w
+        w = (v - oldeps * w1 - delta * w2) * (1.0 / gamma)
+        x = x + phi * w
+        gmax, gmin = max(gmax, gamma), min(gmin, gamma)
+        z = rhs1 / gamma
+        rhs1, rhs2 = rhs2 - delta * z, -epsln * z
+        Anorm = np.sqrt(tnorm2)
+        ynorm = np.sqrt(inner(x, x))
+        epsx = Anorm * ynorm * eps
+        rnorm = phibar
+        test1 = np.inf if ynorm == 0 or Anorm == 0 else rnorm / (Anorm * ynorm)
+        test2 = np.inf if Anorm == 0 else root / Anorm
+        Acond = gmax / gmin
+        if istop == 0:
+            if 1 + test2 <= 1: istop = 2
+            if 1 + test1 <= 1: istop = 1
+            if itn >= maxiter: istop = 6
+            if Acond >= 0.1 / eps: istop = 4
+            if epsx >= beta1: istop = 3
+            if test2 <= rtol: istop = 2
+            if test1 <= rtol: istop = 1
+        if istop != 0: break
+    return x, (maxiter if istop == 6 else 0)
+
+
+def _gpu_minres(KV, vec, x0, rtol, maxiter, engine, options):  # pragma: no cover - needs a GPU
+    """The columns of ``KV x = vec`` by :py:func:`_minres` on the GPU; None when KV does not
+    fit on the device (warned), so that the caller solves on the CPU."""
+    if engine == "torch" and _torch_gpu_device(options).type != "cuda":
+        warnings.warn("GPU MINRES needs float64, which pytorch supports on CUDA devices only; solving on the CPU.")
+        return None
+    try:
+        with _gpu_csr(KV, engine, options) as (matvec, inner, to_device, to_host):
+            res = np.zeros(vec.shape)
+            for i in range(vec.shape[1]):
+                guess = _column_initial_guess(x0, i)
+                x, exit_code = _minres(matvec, inner, to_device(vec[:, i]),
+                                       None if guess is None else to_device(guess), rtol=rtol, maxiter=maxiter)
+                res[:, i], x = to_host(x), None  # no device vector left when the memory is released
+                if exit_code != 0: warnings.warn(f"MINRES not successful (exit_code={exit_code})")
+            return res
+    except (MemoryError, RuntimeError) as error:  # cupy's OutOfMemoryError, torch's
+        if "out of memory" not in str(error).lower(): raise
+        warnings.warn(f"K+V ({KV.nnz} stored entries) does not fit on the GPU for MINRES ({error}); "
+                      f"solving on the CPU.")
+        return None
+
+
+class _gpu_csr:  # pragma: no cover - needs a GPU
+    """A context manager: KV on the GPU as a CSR matrix, for pytorch or cupy, with the
+    matrix-vector product, the dot product and the transfers :py:func:`_minres` needs.
+    On exit the device memory is released, not only dereferenced: both engines keep
+    freed blocks in a cache that another library (imate) cannot use."""
+
+    def __init__(self, KV, engine, options):
+        self.KV, self.engine, self.options = KV, engine, _options(options)
+
+    def __enter__(self):
+        try:
+            return self._to_device()
+        except BaseException:  # an allocation that failed half-way: release what was allocated
+            self.__exit__(None, None, None)
+            raise
+
+    def _to_device(self):
+        KV = self.KV
+        self.device = None
+        if self.engine == "torch":
+            import torch
+            device = _torch_gpu_device(self.options)
+            self.A = torch.sparse_csr_tensor(torch.from_numpy(KV.indptr), torch.from_numpy(KV.indices),
+                                             torch.from_numpy(np.asarray(KV.data, dtype=np.float64)),
+                                             size=KV.shape, device=device)
+            # through self.A, never a captured A: __exit__ must drop the last reference
+            return (lambda v: self.A @ v, lambda a, b: float(torch.dot(a, b)),
+                    lambda x: torch.as_tensor(np.asarray(x, dtype=np.float64), device=device),
+                    lambda t: t.cpu().numpy())
+        import cupy as cp
+        import cupyx.scipy.sparse as cusparse
+        index = self.options.gpu.device_index
+        device = cp.cuda.Device(cp.cuda.runtime.getDevice() if index is None else index)
+        device.__enter__()
+        self.device = device
+        self.A = cusparse.csr_matrix((cp.asarray(KV.data, dtype=cp.float64), cp.asarray(KV.indices),
+                                      cp.asarray(KV.indptr)), shape=KV.shape)
+        return (lambda v: self.A @ v, lambda a, b: float(cp.dot(a, b)),
+                lambda x: cp.asarray(x, dtype=cp.float64), cp.asnumpy)
+
+    def __exit__(self, *exc):
+        self.A = None
+        if self.engine == "torch":
+            import torch
+            torch.cuda.empty_cache()
+        else:
+            import cupy as cp
+            cp.get_default_memory_pool().free_all_blocks()
+            if self.device is not None: self.device.__exit__(*exc)
+        return False
 
 
 #: CG iteration caps for ``options.krylov.cg_maxiter="auto"``, the default (scipy's
@@ -1742,7 +1918,7 @@ def cholesky_update_rank_1(L, b, c, compute_device="cpu", options=None):
             L_prime = cholesky_update_rank_1_torch(L, b, c, options=options)
         elif engine == "cupy":  # pragma: no cover
             L_prime = cholesky_update_rank_1_cupy(L, b, c)
-        else: L_prime = None
+        else: L_prime = cholesky_update_rank_1_numpy(L, b, c)  # get_gpu_engine has warned
     else: raise Exception("No valid compute device found.")
     return L_prime
 

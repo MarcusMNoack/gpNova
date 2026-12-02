@@ -382,8 +382,9 @@ class GPUOptions:
         ``"cpu"`` or ``"gpu"`` for the dense Cholesky factorization, solve and
         log-determinant, overriding ``compute_device`` for that operation. Default None.
 
-    imate's stochastic log-determinant has its own CUDA backend and follows
-    ``compute_device`` alone.
+    The engine serves the dense linear algebra, the GPU Wendland kernels and the sparse
+    MINRES solves. imate's stochastic log-determinant has its own CUDA backend and
+    follows ``compute_device`` alone.
     """
     engine: Optional[str] = None
     device: Optional[str] = None

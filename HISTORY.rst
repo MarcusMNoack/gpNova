@@ -57,6 +57,33 @@ case measured, at 50 within one.
 ``method='bo'`` returns hyperparameters within the bounds: mapping a result on the upper bound back from the log scale
 could round past it (exp(log(0.04)) = 0.04000000000000001) and set off the out-of-bounds warning.
 
+``compute_device="gpu"`` now also moves the sparse MINRES solves to the GPU, on pytorch or cupy, whichever
+``options.gpu.engine`` selects (one implementation, scipy's MINRES written with array operators, runs on both). K+V
+is copied to the device for each solve and its memory released afterwards, for imate's log-determinant, which
+copies the matrix to every GPU; a matrix that does not fit is solved on the CPU with a warning, and a preconditioned
+MINRES stays on the CPU. Measured on 18.8 million points of climate data (436 million mask entries), with a GTX 1080 Ti
+and a 1660 Ti: building the GP took 93 s instead of 1137 s, MINRES 4.6 s instead of 24 s, the stochastic
+log-determinant 24 s instead of 960 s (imate built with CUDA), with the mask changes below.
+
+The mask is built in linear time and in less memory: its full CSR structure comes from the sorted upper pairs
+through scipy's transpose (a counting sort) instead of a lexsort of the full index set, the KD-tree pair search runs
+on slabs of the points in threads, and :py:meth:`gpnova.SparseKernel.evaluate` runs its chunks in threads (the
+kernel must therefore not keep state between calls). Measured at 18.8 million points: the mask 134 s -> 79 s,
+the kernel 38 s -> 8 s, peak memory 27.1 GB -> 22.1 GB.
+
+The posterior of a masked gp2Scale GP no longer builds a KD-tree of all the data on every call. The tree is
+built on the first call and kept with the mask (``Mask.support_tree``; it goes when the mask does: an append, new
+data, a new radius), and the prediction points are searched in it in threads. Measured at 18.8 million points and
+2000 prediction points: the posterior mean took 10-14 s per call, now 4.7 s for the first and 0.09 s after it; the
+tree holds 0.8 GB. :py:func:`gpnova.support_tree` builds such a tree for :py:func:`gpnova.distance_support`
+(new ``tree1`` argument), whose search between two point sets now puts one tree on the larger set and queries the
+other's points in it instead of a dual-tree search (1.7 s -> 7 ms for the same search, tree aside).
+
+``compute_device="gpu"`` with imate from PyPI, whose wheels are CPU-only, now computes the log-determinant on the
+CPU with a warning saying so; it raised an ImportError inside imate (gpNova asked imate for its GPU count, which
+counts the machine's GPUs, not the ones imate was compiled for). ``cholesky_update_rank_1`` with
+``compute_device="gpu"`` and no usable GPU engine falls back to the CPU like every other function; it returned None.
+
 Modules: ``gpnova.kernels`` holds all kernels, :py:class:`gpnova.SparseKernel` included; ``gpnova.covariances`` the
 structures a kernel returns (:py:class:`gpnova.LowRank`); ``gpnova.gp2Scale`` (was ``gpnova.gp2Scale_covariance``)
 everything about how gp2Scale computes K, including its state, which ``GPprior`` no longer holds.

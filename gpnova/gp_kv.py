@@ -703,14 +703,14 @@ class GPkv:
         if mode == "sparseCG":
             return lambda b, x0=None: calculate_sparse_conj_grad(A, b, x0=x0, options=o), logdet
         if mode == "sparseMINRES":
-            return lambda b, x0=None: calculate_sparse_minres(A, b, x0=x0, options=o), logdet
+            return lambda b, x0=None: calculate_sparse_minres(A, b, x0=x0, options=o, compute_device=device), logdet
         if mode in self._PRECONDITIONED_MODES:
             # once per factorization, from the cache, as for KV in the sparse modes: CG only with
             # a preconditioner, MINRES without one (skipped by the lazy rule, or failed to build)
             M = self._training_preconditioner(A) if training else self._get_or_refresh_preconditioner(A, force_refresh)
             if mode == "sparseCGpre" and M is not None:
                 return lambda b, x0=None: calculate_sparse_conj_grad(A, b, M=M, x0=x0, options=o), logdet
-            return lambda b, x0=None: calculate_sparse_minres(A, b, M=M, x0=x0, options=o), logdet
+            return lambda b, x0=None: calculate_sparse_minres(A, b, M=M, x0=x0, options=o, compute_device=device), logdet
         if mode == "sparseSolve":
             return lambda b, x0=None: calculate_sparse_solve(A, b, options=o), logdet
         if isinstance(mode, tuple) and len(mode) == 3 and all(callable(f) for f in mode):
@@ -784,7 +784,8 @@ class GPkv:
             KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, options=self.options)
         elif mode == "sparseMINRES":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, options=self.options)
+            KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, options=self.options,
+                                             compute_device=self.compute_device)
         elif mode in self._PRECONDITIONED_MODES:
             KVinvY = self._preconditioned_training_solve(KV, y_mean, x0)
         elif mode == "sparseSolve":
@@ -808,7 +809,8 @@ class GPkv:
         M = self._training_preconditioner(KV)
         if self.mode == "sparseCGpre" and M is not None:
             return calculate_sparse_conj_grad(KV, y_mean, M=M, x0=x0, options=self.options)
-        return calculate_sparse_minres(KV, y_mean, M=M, x0=x0, options=self.options)
+        return calculate_sparse_minres(KV, y_mean, M=M, x0=x0, options=self.options,
+                                       compute_device=self.compute_device)
 
     def _random_logdet(self, KV):
         """Stochastic-Lanczos log-determinant, recording the estimator's own variance.
@@ -869,7 +871,8 @@ class GPkv:
             KVlogdet = self._random_logdet(KV)
         elif mode == "sparseMINRES":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, options=self.options)
+            KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, options=self.options,
+                                             compute_device=self.compute_device)
             KVlogdet = self._random_logdet(KV)
         elif mode in self._PRECONDITIONED_MODES:
             if not issparse(KV): KV = sparse.csr_matrix(KV)
@@ -931,16 +934,19 @@ class GPkv:
         elif self.mode == "sparseCG":
             return calculate_sparse_conj_grad(self.KV, b, x0=x0, options=self.options)
         elif self.mode == "sparseMINRES":
-            return calculate_sparse_minres(self.KV, b, x0=x0, options=self.options)
+            return calculate_sparse_minres(self.KV, b, x0=x0, options=self.options,
+                                           compute_device=self.compute_device)
         elif self.mode == "sparseLU":
             return calculate_LU_solve(self.LU_factor, b, options=self.options)
         elif self.mode == "sparseMINRESpre":
             M = self._get_or_refresh_preconditioner(self.KV)
-            return calculate_sparse_minres(self.KV, b, M=M, x0=x0, options=self.options)
+            return calculate_sparse_minres(self.KV, b, M=M, x0=x0, options=self.options,
+                                           compute_device=self.compute_device)
         elif self.mode == "sparseCGpre":
             M = self._get_or_refresh_preconditioner(self.KV)
             if M is None:   # the build failed: unpreconditioned MINRES, as in training
-                return calculate_sparse_minres(self.KV, b, x0=x0, options=self.options)
+                return calculate_sparse_minres(self.KV, b, x0=x0, options=self.options,
+                                               compute_device=self.compute_device)
             return calculate_sparse_conj_grad(self.KV, b, M=M, x0=x0, options=self.options)
         elif self.mode == "sparseSolve":
             return calculate_sparse_solve(self.KV, b, options=self.options)

@@ -114,6 +114,9 @@ class GP:
     compute_device : str, optional
         One of ``cpu`` or ``gpu``, determines how linear algebra computations are executed. The default is ``cpu``.
         For ``gpu``, pytorch or cupy has to be installed manually. GPU engine and device: ``options.gpu``.
+        With a sparse K, ``gpu`` moves the MINRES solves (pytorch or cupy) and the stochastic
+        log-determinant to the GPU; the latter needs imate built with CUDA (``USE_CUDA=1``, from
+        source: the PyPI wheels are CPU-only), and warns and computes on the CPU otherwise.
         If ``gp2Scale`` is enabled but no kernel is provided, the choice of the ``compute_device``
         will be particularly important. In that case, the default Wendland kernel will be computed on
         the cpu or the gpu which will significantly change the compute time depending on the compute

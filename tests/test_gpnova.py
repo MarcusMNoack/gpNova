@@ -6381,11 +6381,23 @@ def test_linalg_entry_points_reject_an_unknown_compute_device():
             raise AssertionError("an unknown compute device must be rejected")
 
 
-def test_gpu_requests_fall_back_to_the_cpu_without_a_backend():
-    """Asking for a GPU on a CPU-only machine must degrade, not crash."""
+def test_gpu_requests_fall_back_to_the_cpu_without_a_backend(monkeypatch):
+    """Asking for a GPU on a CPU-only machine must degrade, not crash. pytorch and cupy are
+    made to see no device, so that the test is the same on a machine that has one."""
+    import gpnova.gp_lin_alg as la
     from gpnova.gp_lin_alg import (calculate_logdet, calculate_inv, matmul, matmul3,
                                  cholesky_update_rank_1, calculate_inv_from_chol,
                                  get_gpu_engine, _cupy_gpu_available, _imate_gpu_enabled)
+    try:
+        import torch
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        if getattr(torch.backends, "mps", None) is not None:
+            monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    except ImportError:                                   # pragma: no cover
+        pass
+    monkeypatch.setattr(la, "_cupy_device_count_positive", lambda: False)
+    assert la.gpu_engine_unavailable_reason("torch") in ("pytorch is not installed",
+                                                         "pytorch is installed but exposes no usable CUDA or MPS device")
 
     A = _spd(6)
     with warnings.catch_warnings():
@@ -6398,7 +6410,9 @@ def test_gpu_requests_fall_back_to_the_cpu_without_a_backend():
         L = np.linalg.cholesky(A)
         assert np.allclose(calculate_inv_from_chol(L, compute_device="gpu"),
                            np.linalg.inv(A), atol=1e-8)
-        assert cholesky_update_rank_1(L, np.ones(6), 1.0, compute_device="gpu") is None
+        # with or without a GPU, the same factor (it once returned None without a backend)
+        assert np.allclose(cholesky_update_rank_1(L, np.full(6, 0.1), 10.0, compute_device="gpu"),
+                           cholesky_update_rank_1(L, np.full(6, 0.1), 10.0))
 
     # backend detection itself must answer rather than raise
     assert _cupy_gpu_available() in (True, False)
@@ -6750,12 +6764,14 @@ def test_unknown_preconditioner_type_is_rejected():
 ###########################################################################
 ############### gp_lin_alg + gp_kv: the last branches #####################
 ###########################################################################
-def test_torch_device_resolution_without_a_gpu():
-    """Every GPU_device request must resolve to a device or to None, never raise."""
+def test_torch_device_resolution():
+    """Every GPU_device request must resolve to a device of its kind or to None, never
+    raise -- on a machine with a GPU as without one."""
     from gpnova.gp_lin_alg import _torch_gpu_device
 
-    assert _torch_gpu_device({'gpu': {'device': "cuda"}}) is None      # no CUDA here
-    assert _torch_gpu_device({'gpu': {'device': "mps"}}) is None       # no MPS here
+    for kind in ("cuda", "mps"):
+        device = _torch_gpu_device({'gpu': {'device': kind}})
+        assert device is None or device.type == kind
     assert _torch_gpu_device({'gpu': {'device': "not-a-device"}}) is None
     cpu_device = _torch_gpu_device({'gpu': {'device': "cpu"}})
     assert cpu_device is None or str(cpu_device) == "cpu"
@@ -7752,17 +7768,19 @@ def test_imate_gpu_gate_does_not_consult_torch_or_cupy():
     """imate ships its own CUDA backend. Gating it on pytorch/cupy would switch off a
     perfectly usable GPU on a machine where neither package can see one."""
     import inspect
-    from gpnova.gp_lin_alg import _imate_gpu_enabled
+    from gpnova.gp_lin_alg import _imate_gpu_enabled, _imate_gpu_unavailable_reason
 
     assert list(inspect.signature(_imate_gpu_enabled).parameters) == []
-    source = inspect.getsource(_imate_gpu_enabled)
+    source = inspect.getsource(_imate_gpu_unavailable_reason)
     assert "torch" not in source.split('"""')[2], "must not consult torch"
     assert "_cupy_gpu_available" not in source, "must not consult cupy"
 
     enabled = _imate_gpu_enabled()
     try:
+        import importlib
         from imate.device import get_num_gpu_devices
-        assert enabled == (int(get_num_gpu_devices()) > 0)
+        cuda_build = importlib.util.find_spec("imate._cu_trace_estimator") is not None
+        assert enabled == (cuda_build and int(get_num_gpu_devices()) > 0)
     except ImportError:                                   # pragma: no cover
         assert enabled is False
 
@@ -7786,13 +7804,33 @@ def test_missing_pytorch_is_reported_as_such(monkeypatch):
 def test_stochastic_logdet_says_when_imate_cannot_use_a_gpu(monkeypatch):
     import gpnova.gp_lin_alg as la
 
-    monkeypatch.setattr(la, "_imate_gpu_enabled", lambda: False)
+    monkeypatch.setattr(la, "_imate_gpu_unavailable_reason", lambda: "imate reports no usable GPU device")
     KV = sparse.csr_matrix(_spd(20, seed=51))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         logdet = la.calculate_random_logdet(KV, "gpu")
     assert np.isfinite(logdet)
     assert any("imate reports no usable GPU device" in str(w.message) for w in caught)
+
+
+def test_imate_without_cuda_is_not_sent_to_the_gpu(monkeypatch):
+    """imate.device counts the machine's GPUs whether or not imate was compiled for them,
+    and the PyPI wheels are CPU-only: such an imate with gpu=True raised an ImportError.
+    Only a CUDA build has imate._cu_trace_estimator."""
+    import importlib
+    import gpnova.gp_lin_alg as la
+
+    la._import_imate_logdet()
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k:
+                        None if name == "imate._cu_trace_estimator" else real_find_spec(name, *a, **k))
+    assert "built without CUDA" in la._imate_gpu_unavailable_reason()
+    assert la._imate_gpu_enabled() is False
+    KV = sparse.csr_matrix(_spd(20, seed=51))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert np.isfinite(la.calculate_random_logdet(KV, "gpu"))
+    assert any("built without CUDA" in str(w.message) for w in caught)
 
 
 def test_imate_import_does_not_silence_every_later_warning():
@@ -7819,8 +7857,8 @@ def test_stochastic_logdet_warning_survives_the_imate_import():
     import gpnova.gp_lin_alg as la
 
     la._import_imate_logdet()          # flush imate's import side effects first
-    original = la._imate_gpu_enabled
-    la._imate_gpu_enabled = lambda: False
+    original = la._imate_gpu_unavailable_reason
+    la._imate_gpu_unavailable_reason = lambda: "imate reports no usable GPU device"
     try:
         KV = sparse.csr_matrix(_spd(20, seed=51))
         with warnings.catch_warnings(record=True) as caught:
@@ -7829,7 +7867,7 @@ def test_stochastic_logdet_warning_survives_the_imate_import():
         assert np.isfinite(logdet)
         assert any("imate reports no usable GPU device" in str(w.message) for w in caught)
     finally:
-        la._imate_gpu_enabled = original
+        la._imate_gpu_unavailable_reason = original
 
 
 ###########################################################################
@@ -9120,7 +9158,7 @@ def test_sparse_lu_factor_needs_and_checks_positive_definiteness():
 
 
 # ---------------------------------------------------------------- gp2Scale_mask and SparseKernel
-from gpnova import SparseKernel, distance_support
+from gpnova import SparseKernel, distance_support, support_tree
 from gpnova.kernels import wendland_anisotropic_paired, wendland_sparse_kernel, PAIR_CHUNK
 from gpnova.gp2Scale import Mask
 from gpnova.gp_prior import GPprior
@@ -9164,6 +9202,32 @@ def test_distance_support_rejects_bad_input():
             distance_support(x, radius=bad)
     with pytest.raises(ValueError, match="one positive, finite radius per point"):
         distance_support(x, radius=lambda p: np.zeros(len(p)))
+
+
+def test_distance_support_with_a_support_tree():
+    rng = np.random.default_rng(1)
+    x1, x2 = rng.random((60, 2)), rng.random((40, 2))
+    r = np.array([0.1, 0.3])
+    inside = lambda a, b: np.linalg.norm((a - b) / r) <= 1.0
+    tree = support_tree(x1, r)
+    for _ in range(2):  # the tree is reused, not consumed
+        i, j = distance_support(x1, x2, r, tree1=tree)
+        assert np.array_equal(np.column_stack([i, j]), _brute_pairs(x1, x2, inside))
+    # without a tree, the tree goes on the larger set: here x2
+    i, j = distance_support(x2, x1, r)
+    assert np.array_equal(np.column_stack([i, j]), _brute_pairs(x2, x1, inside))
+    with pytest.raises(ValueError, match=r"support_tree\(x1, radius\)"):
+        distance_support(x1, x2, r, tree1=support_tree(x2, r))
+    # a SparseKernel has a tree for a scalar or per-dimension radius only, and pairs() ignores
+    # a tree it cannot use
+    k = SparseKernel(_paired_iso_wendland, support_radius=r)
+    i, j = k.pairs(x1, x2, tree1=k.support_tree(x1))
+    assert np.array_equal(np.column_stack([i, j]), _brute_pairs(x1, x2, inside))
+    by_function = SparseKernel(_paired_iso_wendland, support_radius=lambda x: np.full(len(x), 0.2))
+    assert by_function.support_tree(x1) is None
+    assert SparseKernel(_paired_iso_wendland, support=distance_support).support_tree(x1) is None
+    i, j = by_function.pairs(x1, x2, tree1=tree)
+    assert np.array_equal(np.column_stack([i, j]), _brute_pairs(x1, x2, lambda a, b: np.linalg.norm(a - b) <= 0.2))
 
 
 def _paired_iso_wendland(x1, x2, h):
@@ -9282,6 +9346,39 @@ def test_gp2scale_mask_default_kernel_equals_the_sparse_gp():
     gm.update_gp_data(xn, yn, noise_variances_new=nn, append=False)  # replaced data: a new mask
     gs.update_gp_data(xn, yn, noise_variances_new=nn, append=False)
     assert gm.prior.gp2Scale_engine.mask.n == 20 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
+
+
+def test_gp2scale_mask_keeps_the_data_support_tree_for_the_posterior(monkeypatch):
+    """The posterior searches its pairs with the data in one KD-tree of the data, built on the
+    first call and kept on the mask; a new mask (an append, new data, a new radius) drops it."""
+    import gpnova.kernels as kernels_module
+    built = []
+    real = kernels_module.support_tree
+    monkeypatch.setattr(kernels_module, "support_tree", lambda x, r: built.append(len(x)) or real(x, r))
+    x, y, nv = _mask_data()
+    h = np.array([1.0, 0.1, 0.15])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gm = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
+                hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+        gs = GP(x, y, h, noise_variances=nv, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse,
+                linalg_mode="sparseLU")
+    engine = gm.prior.gp2Scale_engine
+    assert engine.mask.support_tree is None and built == []  # building the GP needs no tree
+    xp = np.random.default_rng(5).random((40, 2))
+    for _ in range(2):
+        assert np.allclose(gm.posterior_mean(xp)["m(x)"], gs.posterior_mean(xp)["m(x)"], atol=1e-12)
+    assert built == [300] and engine.mask.support_tree is not None
+    xn, yn, nn = _mask_data(20, seed=3)
+    gm.update_gp_data(xn, yn, noise_variances_new=nn)
+    gs.update_gp_data(xn, yn, noise_variances_new=nn)
+    assert engine.mask.support_tree is None  # the extended mask is a new one
+    assert np.allclose(gm.posterior_mean(xp)["m(x)"], gs.posterior_mean(xp)["m(x)"], atol=1e-12)
+    assert built == [300, 320]
+    # no mask for the current data (it comes with the next K): the posterior searches without a tree
+    engine.mask = None
+    assert np.allclose(gm.posterior_mean(xp)["m(x)"], gs.posterior_mean(xp)["m(x)"], atol=1e-12)
+    assert built == [300, 320]
 
 
 def test_gp2scale_mask_follows_the_bounds_and_hyperparameters_beyond_them():
@@ -9714,9 +9811,9 @@ def test_sparkle_warm_starts_the_solves_with_the_sparse_part(monkeypatch):
     real = kv_module.calculate_sparse_minres
     calls = []
 
-    def recording(A, b, x0=None, M=None, options=None):
+    def recording(A, b, x0=None, M=None, options=None, compute_device="cpu"):
         calls.append(x0 is not None)
-        return real(A, b, x0=x0, M=M, options=options)
+        return real(A, b, x0=x0, M=M, options=options, compute_device=compute_device)
 
     monkeypatch.setattr(kv_module, "calculate_sparse_minres", recording)
     x, y, nv = _sparkle_data(150)
@@ -9878,3 +9975,172 @@ def test_bo_transform_returns_the_bounds_exactly():
     assert np.all((corners >= bounds[:, 0]) & (corners <= bounds[:, 1])) and np.allclose(corners, bounds.T)
     inside = t.from_unit(np.random.default_rng(0).random((1000, 3)))
     assert np.all((inside >= bounds[:, 0]) & (inside <= bounds[:, 1]))
+
+
+# ------------------------------------------------------------- mask construction and GPU MINRES
+def test_mask_structure_from_sorted_and_shuffled_pairs():
+    """The linear-time CSR structure of Mask equals scipy's own COO -> CSR conversion of the
+    full symmetric matrix, for pairs sorted as distance_support returns them and shuffled
+    as an extended mask holds them (old pairs first, new ones after)."""
+    rng = np.random.default_rng(7)
+    x = rng.random((600, 2))
+    i, j = distance_support(x, radius=0.08)
+    for order in (np.arange(len(i)), rng.permutation(len(i))):
+        rows, cols = i[order], j[order]
+        mask = Mask(rows, cols, len(x))
+        strict = rows != cols
+        source = np.arange(len(rows))
+        full = sparse.coo_matrix((np.concatenate([source, source[strict]]) + 1,
+                                  (np.concatenate([rows, cols[strict]]), np.concatenate([cols, rows[strict]]))),
+                                 shape=(len(x), len(x))).tocsr()
+        full.sort_indices()
+        assert np.array_equal(mask.indptr, full.indptr) and np.array_equal(mask.indices, full.indices)
+        assert np.array_equal(mask.mirror, full.data - 1)
+        assert mask.indices.dtype == np.int32 and mask.rows.dtype == np.int32
+        values = rng.random(len(rows))
+        K = mask.assemble(values)
+        assert abs(K - K.T).max() == 0 and np.allclose(K[rows, cols], values)
+
+
+def test_unit_ball_pairs_in_slabs_match_one_tree(monkeypatch):
+    """The threaded slab search finds exactly the pairs of one KD-tree, each once -- with
+    tied coordinates along the slab axis (a day grid, as in climate data: edges repeat
+    and some slabs are empty) and without."""
+    import gpnova.kernels as kernels_module
+    from scipy.spatial import cKDTree
+    rng = np.random.default_rng(11)
+    monkeypatch.setattr(kernels_module, "PARALLEL_PAIRS_MIN", 10)
+    continuous = rng.random((5000, 3)) * [60.0, 3.0, 3.0]
+    gridded = continuous.copy()
+    gridded[:, 0] = np.floor(gridded[:, 0] / 3.0) * 3.0
+    for z in (continuous, gridded):
+        reference = cKDTree(z).query_pairs(1.0, output_type="ndarray")
+        found = kernels_module._unit_ball_pairs(z, threads=4)
+        assert np.all(found[:, 0] < found[:, 1])
+        key = lambda p: np.sort(p[:, 0] * len(z) + p[:, 1])  # noqa: E731
+        assert np.array_equal(key(found), key(reference))
+    # serial: one thread, or an extent too short for two slabs
+    assert len(kernels_module._unit_ball_pairs(continuous, threads=1)) == len(cKDTree(continuous).query_pairs(1.0))
+    narrow = rng.random((300, 2))
+    assert len(kernels_module._unit_ball_pairs(narrow, threads=4)) == len(cKDTree(narrow).query_pairs(1.0))
+    # and through distance_support, as the mask is built
+    i, j = distance_support(continuous, radius=np.array([2.0, 0.3, 0.3]))
+    monkeypatch.setattr(kernels_module, "PARALLEL_PAIRS_MIN", 1 << 40)
+    i0, j0 = distance_support(continuous, radius=np.array([2.0, 0.3, 0.3]))
+    assert np.array_equal(i, i0) and np.array_equal(j, j0)
+
+
+def test_sparse_kernel_evaluates_in_threads():
+    rng = np.random.default_rng(5)
+    x = rng.random((400, 2))
+    k = SparseKernel(_paired_iso_wendland, support_radius=0.2)
+    i, j = k.pairs(x)
+    hps = np.array([1.5, 0.2])
+    serial = k.evaluate(x, x, i, j, hps, chunk=97, threads=1)
+    assert np.array_equal(k.evaluate(x, x, i, j, hps, chunk=97, threads=4), serial)
+    assert np.array_equal(k.evaluate(x, x, i, j, hps, chunk=97), serial)  # one thread per CPU
+
+    def failing(x1, x2, hps):
+        raise ArithmeticError("raised inside a worker thread")
+    with pytest.raises(ArithmeticError, match="worker thread"):
+        SparseKernel(failing, support_radius=0.2).evaluate(x, x, i, j, hps, chunk=97, threads=4)
+
+
+def test_minres_port_matches_scipy():
+    """gp_lin_alg._minres is scipy's MINRES written with operators only (so that cupy and
+    torch vectors run it); with numpy vectors it must reproduce scipy."""
+    from scipy.sparse.linalg import minres
+    from gpnova.gp_lin_alg import _minres
+    rng = np.random.default_rng(3)
+    A = sparse.csr_matrix(_spd(300, seed=3))
+    matvec, inner = (lambda v: A @ v), (lambda a, b: float(a @ b))
+    b, x0 = rng.standard_normal(300), rng.standard_normal(300)
+    for guess in (None, x0):
+        expected, info = minres(A, b, x0=guess, rtol=1e-10)
+        x, code = _minres(matvec, inner, b, guess, rtol=1e-10)
+        assert code == info == 0 and np.allclose(x, expected, rtol=1e-10, atol=1e-12)
+    assert _minres(matvec, inner, b, rtol=1e-14, maxiter=2)[1] == 2        # the iteration limit
+    assert np.all(_minres(matvec, inner, 0.0 * b, x=x0)[0] == 0)            # b = 0: x = 0, whatever the start
+    scaled = sparse.identity(50, format="csr") * 3.0
+    times3 = lambda v: scaled @ v  # noqa: E731
+    assert np.array_equal(_minres(times3, inner, np.full(50, 3.0), x=np.ones(50))[0], np.ones(50))  # solved start
+    assert np.allclose(_minres(times3, inner, np.ones(50))[0], np.full(50, 1 / 3))  # b is an eigenvector
+
+
+def test_minres_on_a_gpu_request_without_an_engine_solves_on_the_cpu(monkeypatch):
+    import gpnova.gp_lin_alg as la
+    monkeypatch.setattr(la, "get_gpu_engine", lambda options: None)
+    A = sparse.csr_matrix(_spd(40, seed=4))
+    b = np.random.default_rng(4).standard_normal((40, 2))
+    assert np.array_equal(la.calculate_sparse_minres(A, b, compute_device="gpu"), la.calculate_sparse_minres(A, b))
+
+
+def test_sparse_gp_hands_its_compute_device_to_minres(monkeypatch):
+    import gpnova.gp_kv as kv_module
+    real, devices = kv_module.calculate_sparse_minres, set()
+
+    def recording(*args, compute_device="cpu", **kwargs):
+        devices.add(compute_device)
+        return real(*args, **kwargs)  # on the CPU: this test is about the hand-over
+
+    monkeypatch.setattr(kv_module, "calculate_sparse_minres", recording)
+    x = np.random.default_rng(2).random((200, 1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp = GP(x, np.sin(10 * x[:, 0]), init_hyperparameters=np.array([1.0, 0.1]), noise_variances=np.full(200, 0.01),
+                kernel_function=SparseKernel(_paired_iso_wendland), linalg_mode="sparseMINRES", compute_device="gpu")
+        gp.posterior_mean(x[:5])
+    assert devices == {"gpu"}
+
+
+def _usable_gpu_engines():
+    from gpnova.gp_lin_alg import gpu_engine_unavailable_reason, _torch_gpu_device
+    engines = []
+    if gpu_engine_unavailable_reason("torch") is None and _torch_gpu_device().type == "cuda":
+        engines.append("torch")  # pragma: no cover - needs a GPU
+    if gpu_engine_unavailable_reason("cupy") is None:
+        engines.append("cupy")  # pragma: no cover - needs a GPU
+    return engines
+
+
+@pytest.mark.skipif(not _usable_gpu_engines(), reason="needs a CUDA GPU with pytorch or cupy")
+def test_minres_on_the_gpu_matches_the_cpu(monkeypatch):  # pragma: no cover - needs a GPU
+    import gpnova.gp_lin_alg as la
+    A = sparse.csr_matrix(_spd(500, seed=8))
+    b = np.random.default_rng(8).standard_normal((500, 3))
+    options = {"krylov": {"minres_tol": 1e-12}}
+    cpu = la.calculate_sparse_minres(A, b, options=options)
+    for engine in _usable_gpu_engines():
+        o = {"krylov": {"minres_tol": 1e-12}, "gpu": {"engine": engine}}
+        assert np.allclose(la.calculate_sparse_minres(A, b, options=o, compute_device="gpu"), cpu, atol=1e-9)
+        warm = la.calculate_sparse_minres(A, b, x0=cpu, options=o, compute_device="gpu")
+        assert np.allclose(warm, cpu, atol=1e-9)
+
+    # the device memory is released after a solve, not only dereferenced: whatever the size of
+    # the matrix, nothing is left beyond the engine's own fixed workspace (torch keeps ~8 MB
+    # for cuSPARSE from the first solve on)
+    def in_use():
+        used = 0
+        if "torch" in _usable_gpu_engines():
+            import torch
+            used += torch.cuda.memory_allocated()
+        if "cupy" in _usable_gpu_engines():
+            import cupy
+            used += cupy.get_default_memory_pool().used_bytes()
+        return used
+    baseline = in_use()
+    n = 200_000
+    big = sparse.diags([np.full(n - 1, 0.5), np.full(n, 2.0), np.full(n - 1, 0.5)], [-1, 0, 1], format="csr")
+    for engine in _usable_gpu_engines():
+        la.calculate_sparse_minres(big, np.ones(n), options={"gpu": {"engine": engine}}, compute_device="gpu")
+    assert in_use() == baseline
+
+    # a matrix that does not fit: the solve moves to the CPU, and the device memory is released
+    def out_of_memory(*args, **kwargs):
+        raise RuntimeError("CUDA out of memory (simulated)")
+    monkeypatch.setattr(la, "_minres", out_of_memory)
+    for engine in _usable_gpu_engines():
+        o = {"krylov": {"minres_tol": 1e-12}, "gpu": {"engine": engine}}
+        with pytest.warns(UserWarning, match="does not fit on the GPU"):
+            assert np.allclose(la.calculate_sparse_minres(A, b, options=o, compute_device="gpu"), cpu)
+    assert in_use() == baseline

@@ -1,6 +1,8 @@
 import importlib
 import inspect
+import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 
 import numpy as np
 import scipy.sparse as sparse
@@ -1236,8 +1238,15 @@ class FourierKernel:
 # (distance_support), never through the Gram matrix.
 
 #: Pairs per kernel call. The gathered points of one call hold 2 * PAIR_CHUNK * D floats,
-#: 48 MB in 3-D, whatever the size of the mask.
+#: 48 MB in 3-D, whatever the size of the mask; on the host one call runs per thread.
 PAIR_CHUNK = 1 << 20
+
+#: Point sets at least this large get the threaded pair search (_unit_ball_pairs).
+PARALLEL_PAIRS_MIN = 1 << 17
+
+
+def _cpu_threads():
+    return os.cpu_count() or 1
 
 
 def _take(x, idx):
@@ -1278,7 +1287,77 @@ def _sorted_unique(i, j, n2):
     return key // n2, key % n2
 
 
-def distance_support(x1, x2=None, radius=1.0):
+def _unit_ball_pairs(z, threads=None):
+    """The pairs i < j with |z_i - z_j| <= 1, an (m, 2) int64 array in no particular order.
+
+    A KD-tree's pair search is serial, and at gp2Scale sizes it is most of the mask's
+    construction (measured: 15 s of 46 s at 6.7 million points). Large point sets are cut
+    into slabs along the widest coordinate, each searched with its own tree in a thread
+    (scipy releases the GIL in the search). A slab also holds the points up to 1 beyond its
+    upper edge, so every pair is found; it keeps the pairs whose lower point (along that
+    coordinate) it owns, so every pair is kept exactly once.
+    """
+    n = len(z)
+    threads = _cpu_threads() if threads is None else threads
+    if n >= PARALLEL_PAIRS_MIN and threads > 1:
+        axis = int(np.argmax(np.ptp(z, axis=0)))
+        c = z[:, axis]
+        order = np.argsort(c, kind="stable")
+        cs = c[order]
+        # equal point counts, but slabs at least 2 wide, so that the halo stays the smaller part
+        n_slabs = min(4 * threads, int((cs[-1] - cs[0]) // 2))
+    else:
+        n_slabs = 1
+    if n_slabs < 2:
+        return cKDTree(z).query_pairs(1.0, output_type="ndarray")
+    edges = np.append(cs[(np.arange(n_slabs) * n) // n_slabs], np.inf)
+
+    def slab(k):
+        a, b = np.searchsorted(cs, edges[k], "left"), np.searchsorted(cs, edges[k + 1], "left")
+        if b <= a: return np.empty((0, 2), dtype=np.int64)  # an edge repeated by tied coordinates
+        # the halo: everything within 1 of the slab, with a margin for rounding in the distances
+        h = np.searchsorted(cs, edges[k + 1] + 1.0 + 1e-9 * (1.0 + abs(edges[k + 1])), "right")
+        p = cKDTree(z[order[a:h]]).query_pairs(1.0, output_type="ndarray")
+        p = p[np.minimum(cs[a + p[:, 0]], cs[a + p[:, 1]]) < edges[k + 1]]  # the lower point is owned here
+        p = order[a + p]
+        p.sort(axis=1)  # i < j in the original numbering
+        return p
+
+    with _ThreadPoolExecutor(threads) as pool:
+        return np.concatenate(list(pool.map(slab, range(n_slabs))))
+
+
+def _radius_array(radius, dim):
+    """A scalar or per-dimension support radius as an array, validated."""
+    r = np.asarray(radius, dtype=float)
+    if r.shape not in ((), (dim,)) or not np.all(np.isfinite(r)) or np.any(r <= 0):
+        raise ValueError(f"A support radius must be one positive number or one per dimension, "
+                         f"shape ({dim},); got {radius!r}.")
+    return r
+
+
+def support_tree(x, radius):
+    """A KD-tree of the points x for repeated :py:func:`distance_support` queries against them.
+
+    Pass it as ``tree1`` with the same x and radius. gpNova keeps one for the data of a
+    masked gp2Scale GP (with the mask), so that a posterior call searches only around the
+    prediction points: at 18.8 million 3-d points the tree takes 4.4 s to build and holds
+    0.8 GB (46 bytes per point), and 2000 prediction points are searched in 7 ms.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Points, (N, D).
+    radius : float or np.ndarray
+        A scalar or one radius per dimension, as in :py:func:`distance_support`. A radius
+        function has no tree; its queries go from both sides.
+    """
+    x = _euclidean(x, "x")
+    # unbalanced: built in 60% of the time, searched as fast (measured at 18.8 million points)
+    return cKDTree(x / _radius_array(radius, x.shape[1]), balanced_tree=False)
+
+
+def distance_support(x1, x2=None, radius=1.0, tree1=None):
     """The index pairs (i, j) for which x1[i] and x2[j] lie within a support radius.
 
     This is the KD-tree search gpNova uses to build the mask of a :py:class:`SparseKernel`
@@ -1297,6 +1376,10 @@ def distance_support(x1, x2=None, radius=1.0):
         axis-aligned ellipsoid, for anisotropic kernels); or a function ``radius(x)``
         returning one radius per point, for non-stationary kernels. With radii per point, a
         pair is in the support when its distance is at most the larger of its two radii.
+    tree1 : scipy.spatial.cKDTree, optional
+        ``support_tree(x1, radius)``, reused across calls with the same x1 and radius (x2
+        given, scalar or per-dimension radius); x2's points are then searched in it, and x1
+        is not read.
 
     Returns
     -------
@@ -1322,18 +1405,25 @@ def distance_support(x1, x2=None, radius=1.0):
         jj, ii = _pairs_from_lists(cKDTree(x1).query_ball_point(x2, r2, return_sorted=False))
         return _sorted_unique(np.concatenate([i, ii]), np.concatenate([j, jj]), n2)
 
-    r = np.asarray(radius, dtype=float)
-    if r.shape not in ((), (x1.shape[1],)) or not np.all(np.isfinite(r)) or np.any(r <= 0):
-        raise ValueError(f"A support radius must be one positive number or one per dimension, "
-                         f"shape ({x1.shape[1]},); got {radius!r}.")
+    r = _radius_array(radius, x1.shape[1])
     # a radius per dimension is a unit ball after rescaling each axis by it
-    z1 = x1 / r
     if symmetric:
-        p = cKDTree(z1).query_pairs(1.0, output_type="ndarray")
+        p = _unit_ball_pairs(x1 / r)
         diagonal = np.arange(n1, dtype=np.int64)
         return _sorted_unique(np.concatenate([p[:, 0], diagonal]), np.concatenate([p[:, 1], diagonal]), n2)
-    m = cKDTree(z1).sparse_distance_matrix(cKDTree(x2 / r), 1.0, output_type="ndarray")
-    return _sorted_unique(m["i"], m["j"], n2)
+    # One tree, the other set's points searched in it, in threads; at 18.8 million points and
+    # 2000 queries 7 ms, against 1.7 s for the dual-tree search. The tree goes on the larger
+    # set, so that the neighbor lists (one per query) are the fewer.
+    if tree1 is not None and (tree1.n != n1 or tree1.m != x1.shape[1]):
+        raise ValueError(f"tree1 holds {tree1.n} points of {tree1.m} dimensions, x1 {n1} of {x1.shape[1]}: "
+                         f"it must be support_tree(x1, radius).")
+    if tree1 is not None or n1 >= n2:
+        tree = cKDTree(x1 / r, balanced_tree=False) if tree1 is None else tree1
+        j, i = _pairs_from_lists(tree.query_ball_point(x2 / r, 1.0, return_sorted=False, workers=-1))
+    else:
+        i, j = _pairs_from_lists(cKDTree(x2 / r, balanced_tree=False).query_ball_point(
+            x1 / r, 1.0, return_sorted=False, workers=-1))
+    return _sorted_unique(i, j, n2)
 
 
 class SparseKernel:
@@ -1415,12 +1505,20 @@ class SparseKernel:
         k.radius_hyperparameters = self.radius_hyperparameters
         return k
 
-    def pairs(self, x1, x2=None):
+    def support_tree(self, x):
+        """A KD-tree of x for repeated ``pairs(x, x2, tree1=...)``, or None when the support
+        is not a scalar or per-dimension radius (see :py:func:`support_tree`)."""
+        if self.support_radius is None or callable(self.support_radius): return None
+        return support_tree(x, self.support_radius)
+
+    def pairs(self, x1, x2=None, tree1=None):
         """The pairs in the support: of x1 with itself (x2=None; i <= j, diagonal included),
-        or of x1 with x2 (all pairs). int64 arrays, sorted by (i, j)."""
+        or of x1 with x2 (all pairs). int64 arrays, sorted by (i, j). ``tree1`` is
+        ``support_tree(x1)``, reused across calls (ignored without a radius)."""
         if not self.has_support:
             raise ValueError("This SparseKernel has no support: give it a support_radius or a support function.")
-        if self.support_radius is not None: return distance_support(x1, x2, self.support_radius)
+        if self.support_radius is not None:
+            return distance_support(x1, x2, self.support_radius, tree1=None if callable(self.support_radius) else tree1)
         n1, n2 = len(x1), len(x1 if x2 is None else x2)
         i, j = self.support(x1, x1 if x2 is None else x2)
         i, j = np.asarray(i), np.asarray(j)
@@ -1462,12 +1560,28 @@ class SparseKernel:
                              f"here ({len(x)}, r); got shape {phi.shape}.")
         return phi
 
-    def evaluate(self, x1, x2, i, j, hps, args=None, chunk=PAIR_CHUNK):
-        """k(x1[i[k]], x2[j[k]]) for every pair, in chunks of pairs; a 1-D array."""
+    def evaluate(self, x1, x2, i, j, hps, args=None, chunk=PAIR_CHUNK, threads=None):
+        """k(x1[i[k]], x2[j[k]]) for every pair, in chunks of pairs; a 1-D array.
+
+        The chunks run in a thread pool, one per CPU by default (numpy releases the GIL in
+        the gathers and the arithmetic; measured 3x faster on 16 cores), so the kernel is
+        called from several threads at once and must not keep state between calls.
+        ``threads=1`` evaluates serially; the dask workers do, their own threads already
+        run in parallel.
+        """
         out = np.empty(len(i))
-        for a in range(0, len(i), chunk):
+        starts = range(0, len(i), chunk)
+
+        def one(a):
             b = min(a + chunk, len(i))
             out[a:b] = self.values(_take(x1, i[a:b]), _take(x2, j[a:b]), hps, args)
+
+        threads = _cpu_threads() if threads is None else threads
+        if threads <= 1 or len(starts) <= 1:
+            for a in starts: one(a)
+        else:
+            with _ThreadPoolExecutor(min(threads, len(starts))) as pool:
+                list(pool.map(one, starts))  # list() re-raises a kernel's exception here
         return out
 
     def __call__(self, x1, x2, hps, args=None):
