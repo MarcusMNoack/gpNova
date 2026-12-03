@@ -23,7 +23,7 @@ from scipy.sparse import identity
 from scipy.sparse.linalg import cg, minres, onenormest, splu, spsolve, spsolve_triangular
 
 from .options import GPOptions, normalize_preconditioner_type
-from .covariances import LowRank
+from .covariances import LowRank, _dense, _factor
 
 warnings.simplefilter("once", UserWarning)
 
@@ -532,18 +532,24 @@ class LowRankPlusDiagonal:
     * log|K + D| = sum(log d) + log|C|                        (matrix determinant lemma)
 
     Both are exact for K = L L^T; no eigenvalues and no stochastic estimate are needed.
+    L may be a sparse matrix (localized basis functions): C then costs a sparse product, and
+    every product with L stays sparse.
     """
 
     def __init__(self, L, d, relative_residual=0.0, chunk=100000):
-        self.L = np.asarray(L, dtype=float)
+        self.L = _factor(L)
         self.d = np.asarray(d, dtype=float)
         self.relative_residual = float(relative_residual)
-        # C accumulated in row chunks, so no second N x r array (D^-1 L) is ever formed --
-        # at N = 1e6, r = 1000 that is 8 GB; solve() applies D^-1 on the fly instead
-        C = np.eye(self.L.shape[1])
-        for start in range(0, self.L.shape[0], chunk):
-            block = self.L[start:start + chunk]
-            C += block.T @ (block / self.d[start:start + chunk, None])
+        if sparse.issparse(self.L):
+            # D^-1 L has L's nonzeros only, so the product needs no chunking
+            C = np.eye(self.L.shape[1]) + _dense(self.L.T @ (sparse.diags(1.0 / self.d) @ self.L))
+        else:
+            # C accumulated in row chunks, so no second N x r array (D^-1 L) is ever formed --
+            # at N = 1e6, r = 1000 that is 8 GB; solve() applies D^-1 on the fly instead
+            C = np.eye(self.L.shape[1])
+            for start in range(0, self.L.shape[0], chunk):
+                block = self.L[start:start + chunk]
+                C += block.T @ (block / self.d[start:start + chunk, None])
         self._C_factor = cho_factor(C, lower=True)
         self._projected_inverse = None
 
@@ -556,7 +562,7 @@ class LowRankPlusDiagonal:
         b = np.asarray(b, dtype=float)
         B = b.reshape(len(b), -1)
         X = B / self.d[:, None]
-        X = X - (self.L @ cho_solve(self._C_factor, self.L.T @ X)) / self.d[:, None]
+        X = X - np.asarray(self.L @ cho_solve(self._C_factor, np.asarray(self.L.T @ X))) / self.d[:, None]
         return X.reshape(b.shape)
 
     def logdet(self):
@@ -579,7 +585,7 @@ class LowRankPlusDiagonal:
         R = self._C_factor[0]
         out = np.empty(len(self.d))
         for start in range(0, len(self.d), chunk):
-            block = self.L[start:start + chunk] / self.d[start:start + chunk, None]
+            block = _dense(self.L[start:start + chunk]) / self.d[start:start + chunk, None]
             G = solve_triangular(R, block.T, lower=True)          # R^-1 (D^-1 L)^T, (r, chunk)
             out[start:start + chunk] = 1.0 / self.d[start:start + chunk] - np.sum(G * G, axis=0)
         return out
@@ -602,17 +608,19 @@ class SparsePlusLowRankFactorization:
     ``solve_A(b, x0)`` takes an initial guess, used by the iterative solvers: ``x0`` warm-starts
     A^-1 U (typically the previous factorization's ``AinvU``), and ``solve(b, x0)`` the solve
     A^-1 b inside it, whose result is kept as ``last_A_solution`` to warm-start the next one.
+
+    U may be a sparse matrix (localized basis functions); A^-1 U is dense either way.
     """
 
     def __init__(self, solve_A, logdet_A, U, x0=None):
-        self.U = np.asarray(U, dtype=float)
+        self.U = _factor(U)
         self._solve_A = solve_A
         self._logdet_A = logdet_A
         self._logdet = None
         self.last_A_solution = None
         r = self.U.shape[1]
-        self.AinvU = np.asarray(solve_A(self.U, x0), dtype=float).reshape(self.U.shape)
-        C = np.eye(r) + self.U.T @ self.AinvU
+        self.AinvU = np.asarray(solve_A(_dense(self.U), x0), dtype=float).reshape(self.U.shape)
+        C = np.eye(r) + np.asarray(self.U.T @ self.AinvU)
         try:
             self._C_factor = cho_factor((C + C.T) / 2.0, lower=True)
         except np.linalg.LinAlgError as e:
@@ -630,7 +638,7 @@ class SparsePlusLowRankFactorization:
         B = b.reshape(len(b), -1)
         Z = np.asarray(self._solve_A(B, x0), dtype=float).reshape(B.shape)
         self.last_A_solution = Z
-        Z = Z - self.AinvU @ cho_solve(self._C_factor, self.U.T @ Z)
+        Z = Z - self.AinvU @ cho_solve(self._C_factor, np.asarray(self.U.T @ Z))
         return Z.reshape(b.shape)
 
     def logdet(self):

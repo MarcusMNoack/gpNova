@@ -4,7 +4,7 @@ from loguru import logger
 from scipy.sparse import issparse
 from .gp_lin_alg import *
 from .gp_lin_alg import _outer
-from .covariances import LowRank, SparsePlusLowRank
+from .covariances import LowRank, SparsePlusLowRank, factors_equal, row_dots
 
 
 class GPposterior:
@@ -333,16 +333,16 @@ class GPposterior:
             # then O(r^2) per prediction point -- no (N x n_pred) array
             P = k.right
             factor = self.low_rank_factor
-            if np.array_equal(k.left, factor.L):
+            if factors_equal(k.left, factor.L):
                 A = factor.projected_inverse()    # the factorization's own factor: O(r^3)
             else:
-                A = k.left.T @ self.KVsolve(k.left)
-            PA = P @ A
+                A = np.asarray(k.left.T @ self.KVsolve(k.left))
+            PA = np.asarray(P @ A)
             if variance_only:
                 S = None
-                v = kk.diagonal() - np.einsum("ij,ij->i", PA, P)
+                v = kk.diagonal() - row_dots(PA, P)
             else:
-                S = kk.toarray() - PA @ P.T
+                S = kk.toarray() - np.asarray(P @ PA.T).T
                 v = np.array(np.diag(S))
         elif variance_only:
             S = None

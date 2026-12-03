@@ -9184,6 +9184,136 @@ def test_low_rank_posterior_with_a_differently_factored_cross_covariance():
         assert np.allclose(a, ref.posterior_covariance(xp, variance_only=variance_only)["v(x)"], atol=1e-10)
 
 
+def test_low_rank_algebra_with_sparse_factors():
+    """Sparse factors (localized basis functions) give the dense factors' results and stay sparse."""
+    from gpnova import LowRank
+    from gpnova.covariances import factors_equal, row_dots, hstack_factors, vstack_factors
+    from gpnova.gp_lin_alg import LowRankPlusDiagonal, SparsePlusLowRankFactorization
+    rng = np.random.default_rng(2)
+    L = sparse.random(30, 6, density=0.3, random_state=1, format="coo")
+    R = sparse.random(20, 6, density=0.3, random_state=2, format="csc")
+    Ld, Rd = L.toarray(), R.toarray()
+    A, dense = LowRank(L, R), Ld @ Rd.T
+    assert A.sparse and sparse.isspmatrix_csr(A.left) and A.right.format == "csr" and "sparse" in repr(A)
+    # a dense factor next to a sparse one goes sparse too, on either side
+    assert LowRank(Ld, R).sparse and sparse.issparse(LowRank(Ld, R).left)
+    assert sparse.issparse(LowRank(L, Rd).right) and not LowRank(Ld, Rd).sparse
+    v = rng.random((20, 3))
+    assert np.allclose(A.toarray(), dense) and np.allclose(A @ v, dense @ v)
+    assert np.allclose(rng.random((4, 30)) @ A * 0 + np.ones((4, 30)) @ A, np.ones((4, 30)) @ dense)
+    S = LowRank(L)
+    assert S.is_symmetric() and LowRank(L, L.copy()).is_symmetric() and not LowRank(L, 2 * L).is_symmetric()
+    assert np.allclose(S.diagonal(), np.diag(Ld @ Ld.T))
+    B = LowRank(sparse.random(30, 6, density=0.3, random_state=3), R.copy())
+    C = LowRank(L.copy(), Rd + 1.0)
+    E = LowRank(sparse.random(30, 2, density=0.5, random_state=4), rng.random((20, 2)))
+    for other, rank in ((B, 6), (C, 6), (E, 8)):
+        difference = A - other
+        assert difference.rank == rank and difference.sparse and np.allclose(difference.toarray(), dense - other.toarray())
+    # the helpers, for every mix of dense and sparse operands
+    assert factors_equal(L, L) and factors_equal(L, sparse.csr_matrix(Ld)) and factors_equal(Ld, Ld.copy())
+    assert not factors_equal(L, Ld[:, :5]) and not factors_equal(L, 2 * Ld)
+    for a, b in ((L, Ld), (Ld, L), (L, L), (Ld, Ld)):
+        assert np.allclose(row_dots(a, b), np.sum(Ld * Ld, axis=1))
+    assert sparse.issparse(hstack_factors([L, Ld])) and not sparse.issparse(hstack_factors([Ld, Ld]))
+    assert sparse.issparse(vstack_factors([Ld, L])) and np.allclose(vstack_factors([Ld, Ld]), np.vstack([Ld, Ld]))
+    # Woodbury over a sparse factor equals Woodbury over the dense one
+    d = 0.1 + rng.random(30)
+    sparse_factor, dense_factor = LowRankPlusDiagonal(L, d), LowRankPlusDiagonal(Ld, d)
+    b = rng.random((30, 2))
+    inverse = np.linalg.inv(Ld @ Ld.T + np.diag(d))
+    assert sparse.issparse(sparse_factor.L)
+    assert np.allclose(sparse_factor.solve(b), inverse @ b) and np.isclose(sparse_factor.logdet(), dense_factor.logdet())
+    assert np.allclose(sparse_factor.diag_inverse(chunk=7), np.diag(inverse))
+    assert np.allclose(sparse_factor.projected_inverse(), Ld.T @ inverse @ Ld)
+    # and so does SPARKLE's, with A = I + diag(d)
+    A_inv = 1.0 / (1.0 + d)
+    sparkle = SparsePlusLowRankFactorization(lambda rhs, x0: A_inv[:, None] * rhs, lambda: np.sum(np.log(1.0 + d)), L)
+    inverse = np.linalg.inv(Ld @ Ld.T + np.diag(1.0 + d))
+    assert np.allclose(sparkle.solve(b), inverse @ b)
+    assert np.isclose(sparkle.logdet(), np.linalg.slogdet(Ld @ Ld.T + np.diag(1.0 + d))[1])
+
+
+_HAT_CENTERS = np.linspace(0.0, 1.0, 25)
+
+
+def _hats(x, h, as_sparse):
+    """Hat functions of width h[1] at fixed centers, sqrt(h[0]) high: localized, so Phi is sparse."""
+    values = np.sqrt(h[0]) * np.maximum(0.0, 1.0 - np.abs(x[:, [0]] - _HAT_CENTERS) / h[1])
+    return sparse.csr_array(values) if as_sparse else values
+
+
+def _hats_grad(x, h, direction, as_sparse):
+    a = np.abs(x[:, [0]] - _HAT_CENTERS) / h[1]
+    if direction == 0: g = np.maximum(0.0, 1.0 - a) / (2.0 * np.sqrt(h[0]))
+    elif direction == 1: g = np.sqrt(h[0]) * np.where(a < 1.0, a / h[1], 0.0)
+    else: g = np.zeros_like(a)                     # all zero: Phi does not depend on it
+    return sparse.coo_matrix(g) if as_sparse else g
+
+
+def _hat_kernel(as_sparse, with_gradient):
+    from gpnova import LowRankKernel
+
+    def basis(x, h): return _hats(x, h, as_sparse)
+
+    def basis_grad(x, h, direction): return _hats_grad(x, h, direction, as_sparse)
+    return LowRankKernel(basis, basis_grad if with_gradient else None)
+
+
+def test_sparse_basis_functions_equal_the_dense_ones():
+    """A LowRankKernel whose Phi is sparse takes the sparse path everywhere and changes no result,
+    and so does the far field of a SparsePlusLowRankKernel."""
+    from gpnova import SparseKernel, SparsePlusLowRankKernel
+    rng = np.random.default_rng(3)
+    x = rng.random((150, 1))
+    y = np.sin(6.0 * x[:, 0]) + 0.05 * rng.standard_normal(150)
+    xp, x_new = rng.random((30, 1)), np.array([[0.05], [0.55], [0.95]])
+    h = np.array([1.5, 0.1, 0.3])                    # the last hyperparameter is unused
+    bounds = np.array([[0.1, 10.0], [0.03, 0.3], [0.1, 1.0]])
+    results = {}
+    for as_sparse in (False, True):
+        for with_gradient in (False, True):
+            gp = GP(x, y, h, kernel_function=_hat_kernel(as_sparse, with_gradient), noise_variances=np.full(150, 0.01))
+            assert gp.kv.mode == "low_rank" and gp.K.sparse == as_sparse
+            assert sparse.issparse(gp.kv.low_rank_factor.L) == as_sparse
+            r = [gp.log_likelihood(), gp.log_likelihood(h * 1.1), gp.marginal_likelihood.neg_log_likelihood_gradient(),
+                 gp.posterior_mean(xp)["m(x)"], gp.posterior_covariance(xp)["S"],
+                 gp.posterior_covariance(xp, variance_only=True)["v(x)"], gp.posterior_mean_grad(xp)["dm/dx"]]
+            gp.update_gp_data(x_new, np.sin(6.0 * x_new[:, 0]), noise_variances_new=np.full(3, 0.01))
+            assert gp.K.sparse == as_sparse and gp.K.shape == (153, 153)
+            r += [gp.log_likelihood(), gp.posterior_mean(xp)["m(x)"]]
+            gp.train(hyperparameter_bounds=bounds, method="local", n_restarts=1, max_iter=20)
+            r.append(gp.hyperparameters)
+            results[as_sparse, with_gradient] = r
+    for key, r in results.items():
+        for a, b in zip(r, results[False, True]):
+            assert np.allclose(a, b, rtol=1e-5, atol=1e-6), key
+    # dK between two point sets, one of them outside every hat: dPhi there is None, zero in the factor
+    k, far = _hat_kernel(True, False), np.array([[3.0], [4.0]])
+    assert k.basis_derivative(far, h, 1) is None and k.basis_derivative(x, h, 2) is None
+    dK = k.gradient(x, far, h, 1)
+    assert dK.sparse and np.allclose(dK.toarray(), 0.0)
+    assert np.allclose(k.gradient(x, xp, h, 1).toarray(), _hat_kernel(False, True).gradient(x, xp, h, 1).toarray(),
+                       rtol=1e-5, atol=1e-6)
+
+    # SPARKLE with a sparse far field, before and after an append
+    x2 = rng.random((200, 1))
+    y2 = np.sin(6.0 * x2[:, 0])
+    near = SparseKernel(lambda a, b, hh: 0.3 * np.maximum(0.0, 1.0 - np.abs(a[:, 0] - b[:, 0]) / 0.05) ** 2,
+                        support_radius=0.05)
+    sparkle = {}
+    for as_sparse in (False, True):
+        gp = GP(x2, y2, h, kernel_function=SparsePlusLowRankKernel(near, _hat_kernel(as_sparse, False)),
+                noise_variances=np.full(200, 0.01), linalg_mode="sparseLU")
+        assert gp.kv.mode == "sparse_plus_low_rank" and gp.K.low_rank.sparse == as_sparse
+        r = [gp.log_likelihood(), gp.posterior_mean(xp)["m(x)"], gp.posterior_covariance(xp, variance_only=True)["v(x)"]]
+        gp.update_gp_data(x_new, np.zeros(3), noise_variances_new=np.full(3, 0.01))
+        assert gp.K.low_rank.sparse == as_sparse
+        sparkle[as_sparse] = r + [gp.log_likelihood()]
+    for a, b in zip(sparkle[True], sparkle[False]):
+        assert np.allclose(a, b, rtol=1e-9, atol=1e-12)
+
+
 
 # =========================================================================
 # Kernels returning sparse matrices, without gp2Scale

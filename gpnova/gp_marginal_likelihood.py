@@ -1,7 +1,7 @@
 import numpy as np
 import time
 from .gp_lin_alg import *
-from .covariances import LowRank, SparsePlusLowRank
+from .covariances import LowRank, SparsePlusLowRank, elementwise_sum
 from loguru import logger
 
 
@@ -391,8 +391,8 @@ class GPMarginalLikelihood:
                 else noise_der[i]
             quadratic, trace = 0.0, 0.0
             if dK is not None:
-                quadratic = np.sum((dK.left.T @ B) * (dK.right.T @ B)) / columns
-                trace = np.sum(factor.solve(dK.left) * dK.right)
+                quadratic = np.sum(np.asarray(dK.left.T @ B) * np.asarray(dK.right.T @ B)) / columns
+                trace = elementwise_sum(factor.solve(dK.left), dK.right)
             dV = np.asarray(dV, dtype=float)
             if np.any(dV):
                 if diag_inverse is None: diag_inverse = factor.diag_inverse()

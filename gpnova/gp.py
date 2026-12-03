@@ -174,7 +174,9 @@ class GP:
           phi(x) phi(x')^T from r basis functions phi. K is never formed: K + V is factored by
           the Woodbury identity and the determinant lemma, exactly, and the gradient and the
           posterior stay in factor form. Selects the low-rank mode by itself (another
-          ``linalg_mode`` is ignored with a warning); not with ``gp2Scale``. Example:
+          ``linalg_mode`` is ignored with a warning); not with ``gp2Scale``. Basis functions
+          returning phi as a scipy sparse matrix or array (localized bases) keep it sparse
+          throughout, here and in a ``SparsePlusLowRankKernel``'s far field. Example:
           :py:class:`gpnova.kernels.FourierKernel`.
         * :py:class:`SparsePlusLowRankKernel <gpnova.kernels.SparsePlusLowRankKernel>`
           **(sparse plus low rank, SPARKLE)**: a ``SparseKernel`` near field plus a

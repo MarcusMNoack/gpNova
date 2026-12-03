@@ -16,6 +16,7 @@ from .gp_lin_alg import (get_gpu_engine as _get_gpu_engine,
                          _torch_gpu_device as _get_torch_gpu_device)
 from .options import KroneckerOptions as _KroneckerOptions
 from .covariances import LowRank, SparsePlusLowRank
+from .covariances import _factor as _low_rank_factor, hstack_factors as _hstack_factors
 
 
 def squared_exponential_kernel(distance, length):
@@ -1298,11 +1299,14 @@ class LowRankKernel:
         functions at the points, an array of shape (len(x), r). The GP is Bayesian linear
         regression on them, with independent standard normal weights. They may depend on the
         hyperparameters (a length scale, a signal variance as a common factor sqrt(sigma^2)).
+        Localized basis functions (compactly supported bumps, B-splines, finite elements) may
+        return Phi as a scipy sparse matrix or array, in any format: the low-rank linear
+        algebra, the gradient and the posterior then keep it sparse.
     basis_functions_grad : callable, optional
         ``basis_functions_grad(x, hyperparameters, direction)``: dPhi/dh for hyperparameter
-        ``direction``, shape (len(x), r), or None if Phi does not depend on it. gpNova forms
-        dK = dPhi Phi^T + Phi dPhi^T from it, in factor form. Without it, central differences
-        of Phi.
+        ``direction``, shape (len(x), r), dense or sparse, or None if Phi does not depend on it.
+        gpNova forms dK = dPhi Phi^T + Phi dPhi^T from it, in factor form. Without it, central
+        differences of Phi.
 
     Examples
     --------
@@ -1328,17 +1332,17 @@ class LowRankKernel:
         self._basis_functions_grad = basis_functions_grad
 
     def basis(self, x, hyperparameters, args=None):
-        """Phi at the points x, (len(x), r), checked."""
+        """Phi at the points x, (len(x), r), checked: a float array, or a CSR matrix if sparse."""
         f = self._basis_functions
         phi = f(x, hyperparameters) if _n_parameters(f) == 2 else f(x, hyperparameters, args)
-        phi = np.asarray(phi, dtype=float)
-        if phi.ndim != 2 or len(phi) != len(x):
+        phi = _low_rank_factor(phi)
+        if phi.ndim != 2 or phi.shape[0] != len(x):
             raise ValueError(f"basis_functions(x, hyperparameters) must return an array of shape (len(x), r), "
                              f"here ({len(x)}, r); got shape {phi.shape}.")
         return phi
 
     def basis_derivative(self, x, hyperparameters, direction, args=None):
-        """dPhi/dh for one hyperparameter, (len(x), r), or None if Phi does not depend on it."""
+        """dPhi/dh for one hyperparameter, (len(x), r), dense or CSR, or None if Phi does not depend on it."""
         if self._basis_functions_grad is not None:
             d = self._basis_functions_grad(x, hyperparameters, direction)
         else:
@@ -1349,8 +1353,8 @@ class LowRankKernel:
             down[direction] -= epsilon
             d = (self.basis(x, up, args) - self.basis(x, down, args)) / (2.0 * epsilon)
         if d is None: return None
-        d = np.asarray(d, dtype=float)
-        return d if np.any(d) else None
+        d = _low_rank_factor(d)
+        return d if (d.count_nonzero() if sparse.issparse(d) else np.any(d)) else None
 
     def __call__(self, x1, x2, hyperparameters, args=None):
         """K = Phi(x1) Phi(x2)^T as a :py:class:`gpnova.LowRank`, never multiplied out; the same
@@ -1369,8 +1373,8 @@ class LowRankKernel:
         f1 = self.basis(x1, hyperparameters, args)
         if x2 is x1: f2, d2 = f1, d1
         else: f2, d2 = self.basis(x2, hyperparameters, args), self.basis_derivative(x2, hyperparameters, direction, args)
-        if d2 is None: d2 = np.zeros_like(f2)
-        return LowRank(np.hstack([d1, f1]), np.hstack([f2, d2]))
+        if d2 is None: d2 = sparse.csr_matrix(f2.shape) if sparse.issparse(f2) else np.zeros_like(f2)
+        return LowRank(_hstack_factors([d1, f1]), _hstack_factors([f2, d2]))
 
     def __repr__(self):
         return f"LowRankKernel({getattr(self._basis_functions, '__name__', self._basis_functions)})"

@@ -25,6 +25,10 @@ class LowRank:
     says so directly. gpNova then factors K + V by the Woodbury identity and the determinant
     lemma from ``phi`` itself, at O(N r^2), with O(N r) memory.
 
+    The factors are dense arrays or, for localized basis functions, scipy sparse matrices,
+    kept in CSR format (if one factor is sparse, both are); every product then stays sparse
+    until it meets a dense operand.
+
     The class supports what gpNova needs and no more: the shape, the transpose, products with
     arrays, the diagonal, differences of two low-rank matrices and scaling. It is converted to
     a dense array only explicitly, with :py:meth:`toarray`; ``np.asarray`` raises, so a code
@@ -32,9 +36,9 @@ class LowRank:
 
     Parameters
     ----------
-    left : np.ndarray
+    left : np.ndarray or scipy sparse matrix
         The left factor, (n1, r).
-    right : np.ndarray, optional
+    right : np.ndarray or scipy sparse matrix, optional
         The right factor, (n2, r). The default, None, is ``left``: the symmetric matrix
         ``left @ left.T``.
     """
@@ -44,8 +48,11 @@ class LowRank:
     __array_ufunc__ = None
 
     def __init__(self, left, right=None):
-        self.left = np.asarray(left, dtype=float)
-        self.right = self.left if right is None else np.asarray(right, dtype=float)
+        self.left = _factor(left)
+        self.right = self.left if right is None else _factor(right)
+        if self.sparse:  # one kind of factor: a dense one next to a sparse one goes sparse too
+            if not _sparse.issparse(self.left): self.left = _as_csr(self.left)
+            if not _sparse.issparse(self.right): self.right = _as_csr(self.right)
         if self.left.ndim != 2 or self.right.ndim != 2 or self.left.shape[1] != self.right.shape[1]:
             raise ValueError(f"LowRank needs two 2-d factors with the same number of columns, got shapes "
                              f"{self.left.shape} and {self.right.shape}.")
@@ -60,29 +67,35 @@ class LowRank:
         return self.left.shape[1]
 
     @property
+    def sparse(self):
+        """Whether the factors are sparse (localized basis functions)."""
+        return _sparse.issparse(self.left) or _sparse.issparse(self.right)
+
+    @property
     def T(self):
         return LowRank(self.right, self.left)
 
     def is_symmetric(self):
         """Whether the two factors are the same, so that the matrix is symmetric by construction."""
-        return self.right is self.left or (self.left.shape == self.right.shape
-                                            and np.array_equal(self.left, self.right))
+        return self.right is self.left or factors_equal(self.left, self.right)
 
     def toarray(self):
         """The dense matrix, (n1, n2): O(n1 n2 r) work and O(n1 n2) memory."""
-        return self.left @ self.right.T
+        return _dense(self.left @ self.right.T)
 
     def diagonal(self):
         """The diagonal of a square low-rank matrix, without forming it."""
         if self.shape[0] != self.shape[1]:
             raise ValueError(f"diagonal() needs a square matrix, got shape {self.shape}.")
-        return np.einsum("ij,ij->i", self.left, self.right)
+        return row_dots(self.left, self.right)
 
     def __matmul__(self, other):
-        return self.left @ (self.right.T @ np.asarray(other, dtype=float))
+        return np.asarray(self.left @ np.asarray(self.right.T @ np.asarray(other, dtype=float)))
 
     def __rmatmul__(self, other):
-        return (np.asarray(other, dtype=float) @ self.left) @ self.right.T
+        # as (R (L^T other^T))^T, so a sparse factor is always the left operand
+        other = np.asarray(other, dtype=float)
+        return np.asarray(self.right @ np.asarray(self.left.T @ other.T)).T
 
     def __mul__(self, scalar):
         if not np.isscalar(scalar):
@@ -111,11 +124,11 @@ class LowRank:
             return NotImplemented
         if self.shape != other.shape:
             raise ValueError(f"Cannot subtract LowRank matrices of shapes {self.shape} and {other.shape}.")
-        if self.right.shape == other.right.shape and np.array_equal(self.right, other.right):
+        if factors_equal(self.right, other.right):
             return LowRank(self.left - other.left, self.right)
-        if self.left.shape == other.left.shape and np.array_equal(self.left, other.left):
+        if factors_equal(self.left, other.left):
             return LowRank(self.left, self.right - other.right)
-        return LowRank(np.hstack([self.left, other.left]), np.hstack([self.right, -other.right]))
+        return LowRank(hstack_factors([self.left, other.left]), hstack_factors([self.right, -other.right]))
 
     def __array__(self, *args, **kwargs):
         raise TypeError(
@@ -124,7 +137,7 @@ class LowRank:
             "is really wanted. (gp2Scale does not support kernels returning LowRank.)")
 
     def __repr__(self):
-        return f"LowRank(shape={self.shape}, rank={self.rank})"
+        return f"LowRank(shape={self.shape}, rank={self.rank}{', sparse' if self.sparse else ''})"
 
 
 class SparsePlusLowRank:
@@ -237,3 +250,46 @@ def _reject_low_rank(matrix):
 def _as_csr(matrix):
     _reject_low_rank(matrix)
     return matrix.tocsr() if sparse.issparse(matrix) else sparse.csr_matrix(matrix)
+
+
+def _factor(phi):
+    """A low-rank factor as gpNova keeps it: a CSR matrix if it is sparse, else a float array."""
+    return _as_csr(phi).astype(float, copy=False) if _sparse.issparse(phi) else np.asarray(phi, dtype=float)
+
+
+def _dense(matrix):
+    return matrix.toarray() if _sparse.issparse(matrix) else np.asarray(matrix)
+
+
+def factors_equal(a, b):
+    """Whether two factors, dense or sparse, are the same matrix."""
+    if a is b: return True
+    if a.shape != b.shape: return False
+    if _sparse.issparse(a) or _sparse.issparse(b):
+        return (_as_csr(a) != _as_csr(b)).nnz == 0
+    return np.array_equal(a, b)
+
+
+def hstack_factors(blocks):
+    """Factors side by side: sparse if any of them is."""
+    if any(_sparse.issparse(b) for b in blocks): return _sparse.hstack(blocks, format="csr")
+    return np.hstack(blocks)
+
+
+def vstack_factors(blocks):
+    """Factors one above the other (more points): sparse if any of them is."""
+    if any(_sparse.issparse(b) for b in blocks): return _sparse.vstack(blocks, format="csr")
+    return np.vstack(blocks)
+
+
+def row_dots(A, B):
+    """sum_j A_ij B_ij for every row i, dense or sparse operands alike."""
+    if _sparse.issparse(A): A, B = B, A
+    if _sparse.issparse(A) or _sparse.issparse(B):
+        return np.asarray(B.multiply(A).sum(axis=1)).ravel()
+    return np.einsum("ij,ij->i", A, B)
+
+
+def elementwise_sum(A, B):
+    """sum_ij A_ij B_ij, dense or sparse operands alike."""
+    return float(np.sum(row_dots(A, B)))

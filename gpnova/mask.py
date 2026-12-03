@@ -29,7 +29,7 @@ import numpy as np
 import scipy.sparse as sparse
 from loguru import logger
 
-from .covariances import LowRank, SparsePlusLowRank
+from .covariances import LowRank, SparsePlusLowRank, vstack_factors
 from .gp2Scale import ranges, _harvest, scatter
 import warnings
 
@@ -292,7 +292,7 @@ class MaskedCovariance:
         if not isinstance(self.K, SparsePlusLowRank): return S
         # the far field's factor for the old points is unchanged: append the new points' basis functions
         phi_new = self.kernel.low_rank_kernel.basis(x_new, hyperparameters, self.args)
-        return SparsePlusLowRank(S, LowRank(np.vstack([self.K.low_rank.left, phi_new])))
+        return SparsePlusLowRank(S, LowRank(vstack_factors([self.K.low_rank.left, phi_new])))
 
     def data_replaced(self):
         """x_data was replaced, not appended to: no mask until the next K."""
