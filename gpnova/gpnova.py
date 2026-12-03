@@ -11,7 +11,8 @@ problem in exactly one class. Each class builds and holds a ``GP``; nothing here
 what ``GP`` does.
 
 Every class below is a placeholder: its docstring states the situation, and its constructor
-raises ``NotImplementedError``.
+raises ``NotImplementedError``. The open questions, and what is decided, are collected in
+``dev/frontend_design.md``.
 """
 
 __all__ = []  # nothing exported until a class is designed and implemented
@@ -97,3 +98,43 @@ class gpKRON:
 
     def __init__(self, *args, **kwargs):
         raise NotImplementedError("gpKRON is being designed.")
+
+
+class gpTASKS:
+    """Several outputs that are not on a full grid: correlated tasks with missing values.
+
+    Situation: a few to a few hundred outputs, each observed at its own inputs or with
+    gaps, whose correlations should be learned (sensors measuring related quantities,
+    properties of the same samples). The counterpart of :py:class:`gpKRON`: a full grid
+    goes there, anything else here.
+
+    Builds on: ``multi_task_mode="cartesian"`` (every observed (input, output) pair a point,
+    NaN outputs skipped), a coregionalization kernel on the task index, and per-output
+    noise through a noise function on the pairs.
+
+    To decide: the input format (a (V, No) array with NaN, or a list of per-output data sets),
+    the default task kernel and its rank, and when to suggest ``"independent"`` instead.
+    """
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError("gpTASKS is being designed.")
+
+
+class gpSTREAM:
+    """Data that keeps arriving: a GP updated as it goes.
+
+    Situation: sensors, running experiments or simulations delivering new points
+    continually, with predictions wanted between arrivals and the model kept current
+    without refitting from scratch.
+
+    Builds on: ``update_gp_data(append=True)`` with rank-n updates of the factorization,
+    warm-started iterative solves, and asynchronous training on a Dask client
+    (``train(asynchronous=True)``, ``update_hyperparameters``).
+
+    To decide: when to retrain (a schedule, or a drop in the likelihood per point), whether
+    to forget old data (a sliding window, which needs removal from the factorization), and
+    how much the GP's cost may grow per arrival.
+    """
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError("gpSTREAM is being designed.")
