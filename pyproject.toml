@@ -89,6 +89,8 @@ omit = [
     # carrying its own partial test (test_ggmp). It is not part of the GP core and
     # its coverage is tracked separately rather than diluting the package number.
     "gpnova/ggmp.py",
+    # The front-end classes being designed: placeholders, not imported anywhere yet.
+    "gpnova/gpnova.py",
 ]
 
 [tool.coverage.report]
