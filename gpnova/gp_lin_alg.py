@@ -1740,9 +1740,14 @@ class _gpu_csr:  # pragma: no cover - needs a GPU
         if self.engine == "torch":
             import torch
             device = _torch_gpu_device(self.options)
-            self.A = torch.sparse_csr_tensor(torch.from_numpy(KV.indptr), torch.from_numpy(KV.indices),
-                                             torch.from_numpy(np.asarray(KV.data, dtype=np.float64)),
-                                             size=KV.shape, device=device)
+            # torch labels its CSR tensors "beta" with a UserWarning on first use; the one operation
+            # used here, CSR @ dense vector, is mature, and the solver is checked against scipy's
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state",
+                                        category=UserWarning)
+                self.A = torch.sparse_csr_tensor(torch.from_numpy(KV.indptr), torch.from_numpy(KV.indices),
+                                                 torch.from_numpy(np.asarray(KV.data, dtype=np.float64)),
+                                                 size=KV.shape, device=device)
             # through self.A, never a captured A: __exit__ must drop the last reference
             return (lambda v: self.A @ v, lambda a, b: float(torch.dot(a, b)),
                     lambda x: torch.as_tensor(np.asarray(x, dtype=np.float64), device=device),
