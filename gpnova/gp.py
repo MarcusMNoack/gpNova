@@ -670,7 +670,10 @@ class GP:
 
     A ``SparseKernel`` is a **paired** kernel together with its worst-case support. Paired
     means ``kernel(x1, x2, hyperparameters)`` (or with ``args`` fourth) gets two arrays of
-    equal length and returns one value per row, k(x1[k], x2[k]), never a matrix. It is called
+    equal length, the rows of the pairs gpNova found in the support, and returns one value
+    per row, k(x1[k], x2[k]), never a matrix. The two point sets themselves may differ in size
+    (data and prediction points, old and appended points); gpNova finds the pairs between
+    them, evaluates the kernel only there, and assembles the sparse matrix. It is called
     from several threads at once, so it must not keep state between calls. The support is
     given in one of four ways:
 

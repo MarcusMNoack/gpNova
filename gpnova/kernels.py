@@ -1673,8 +1673,10 @@ class SparseKernel:
     ----------
     kernel : callable
         ``kernel(x1, x2, hps)``, or ``kernel(x1, x2, hps, args)`` to receive the GP's
-        ``args``. **Paired**: x1 and x2 have the same length, and the kernel returns the 1-D
-        array of k(x1[k], x2[k]), not a matrix.
+        ``args``. **Paired**: x1 and x2 have the same length, the rows of the pairs found in
+        the support, and the kernel returns the 1-D array of k(x1[k], x2[k]), not a matrix.
+        The point sets themselves may differ in size (data and prediction points); gpNova
+        gathers the pairs between them before calling the kernel.
     support_radius : float, np.ndarray or callable
         The worst-case support as a radius: a scalar, one radius per dimension, or a function
         ``support_radius(x)`` returning one radius per point (see :py:func:`distance_support`).
