@@ -989,7 +989,128 @@ def sle_kernel(x1, x2, hps, args):
 COREGIONALIZATION_MAX_OUTPUTS = _KroneckerOptions().coregionalization_max_outputs
 
 
-class CoregionalizationKernel:
+def _n_parameters(f):
+    return len(inspect.signature(f).parameters)
+
+
+class KroneckerKernel:
+    """A separable kernel for ``GP(multi_task_mode='kronecker')``: K = K_x ⊗ F_1 ⊗ ... ⊗ F_m.
+
+    The kernel of Kronecker mode, and the only one: the mode needs a ``KroneckerKernel`` and a
+    ``KroneckerKernel`` needs the mode. K is never formed; the GP works on the factors.
+
+    Parameters
+    ----------
+    input_kernel : callable
+        ``input_kernel(x1, x2, hyperparameters)``, or with ``args`` fourth: K_x, the (len(x1),
+        len(x2)) covariance of the inputs. Any kernel, on Euclidean or non-Euclidean inputs.
+    output_factors : list
+        The output factors F_1, ..., F_m, each a function ``F(hyperparameters)`` returning an
+        (n_f, n_f) covariance matrix, or a fixed such matrix. The product of their sizes is the
+        number of outputs; the outputs are ordered as ``np.kron`` orders them (the last factor
+        varies fastest). For a 100 x 100 image, two 100 x 100 factors, rows and columns.
+    input_kernel_grad : callable, optional
+        ``input_kernel_grad(x1, x2, hyperparameters, direction)``: dK_x/dh for hyperparameter
+        ``direction``, or None if K_x does not depend on it. Without it, central differences.
+    output_factor_grads : list, optional
+        One entry per output factor: a function ``dF(hyperparameters, direction)`` returning
+        dF/dh, or None if F does not depend on it; or None for central differences (a fixed
+        matrix needs none).
+
+    Notes
+    -----
+    The likelihood gradient applies the product rule: per hyperparameter, every factor's
+    derivative is contracted with the likelihood's gradient with respect to that factor
+    (:py:meth:`hyperparameter_gradient`). A subclass may replace that by an exact map, as
+    :py:class:`CoregionalizationKernel` does.
+    """
+
+    def __init__(self, input_kernel, output_factors, input_kernel_grad=None, output_factor_grads=None):
+        if not callable(input_kernel):
+            raise TypeError("KroneckerKernel needs a callable input_kernel(x1, x2, hyperparameters).")
+        if callable(output_factors) or isinstance(output_factors, np.ndarray):
+            raise TypeError("output_factors is a list of output factors, each a function of the "
+                            "hyperparameters or a fixed matrix.")
+        output_factors = list(output_factors)
+        if not output_factors:
+            raise ValueError("A KroneckerKernel needs at least one output factor.")
+        for k, F in enumerate(output_factors):
+            if callable(F): continue
+            F = np.asarray(F, dtype=float)
+            if F.ndim != 2 or F.shape[0] != F.shape[1]:
+                raise ValueError(f"Output factor {k} must be a function of the hyperparameters or a square "
+                                 f"matrix; got an array of shape {F.shape}.")
+            output_factors[k] = F
+        if input_kernel_grad is not None and not callable(input_kernel_grad):
+            raise TypeError("input_kernel_grad must be a function input_kernel_grad(x1, x2, hyperparameters, "
+                            "direction).")
+        if output_factor_grads is None: output_factor_grads = [None] * len(output_factors)
+        output_factor_grads = list(output_factor_grads)
+        if len(output_factor_grads) != len(output_factors) or \
+                any(g is not None and not callable(g) for g in output_factor_grads):
+            raise ValueError("output_factor_grads needs one entry per output factor: a function "
+                             "dF(hyperparameters, direction), or None.")
+        if _n_parameters(input_kernel) not in (3, 4):
+            raise TypeError("The input kernel of a KroneckerKernel takes (x1, x2, hyperparameters) or "
+                            "(x1, x2, hyperparameters, args).")
+        self.input_kernel = input_kernel
+        self.output_factors = output_factors
+        self.input_kernel_grad = input_kernel_grad
+        self.output_factor_grads = output_factor_grads
+
+    def input_factor(self, x1, x2, hyperparameters, args=None):
+        """K_x(x1, x2)."""
+        if _n_parameters(self.input_kernel) == 3: K = self.input_kernel(x1, x2, hyperparameters)
+        else: K = self.input_kernel(x1, x2, hyperparameters, args)
+        return np.asarray(K, dtype=float)
+
+    def output_factor(self, k, hyperparameters):
+        """F_k at the hyperparameters."""
+        F = self.output_factors[k]
+        return np.asarray(F(hyperparameters), dtype=float) if callable(F) else F
+
+    def __call__(self, x1, x2, hyperparameters, args=None):
+        """The factors [K_x(x1, x2), F_1, ..., F_m]."""
+        return [self.input_factor(x1, x2, hyperparameters, args)] + \
+               [self.output_factor(k, hyperparameters) for k in range(len(self.output_factors))]
+
+    def factor_derivatives(self, x, hyperparameters, direction, args=None):
+        """[dK_x, dF_1, ..., dF_m] with respect to one hyperparameter, None for a factor that
+        does not depend on it: from the gradient functions where given, else central differences."""
+        h = np.asarray(hyperparameters, dtype=float)
+        up, down = h.copy(), h.copy()
+        epsilon = 1e-8
+        up[direction] += epsilon
+        down[direction] -= epsilon
+
+        def nonzero(d):
+            return None if d is None or not np.any(d) else np.asarray(d, dtype=float)
+
+        if self.input_kernel_grad is not None: dK = self.input_kernel_grad(x, x, h, direction)
+        else: dK = (self.input_factor(x, x, up, args) - self.input_factor(x, x, down, args)) / (2.0 * epsilon)
+        derivatives = [nonzero(dK)]
+        for k, (F, dF) in enumerate(zip(self.output_factors, self.output_factor_grads)):
+            if dF is not None: d = dF(h, direction)
+            elif callable(F): d = (self.output_factor(k, up) - self.output_factor(k, down)) / (2.0 * epsilon)
+            else: d = None
+            derivatives.append(nonzero(d))
+        return derivatives
+
+    def hyperparameter_gradient(self, x, hyperparameters, factor_gradients, args=None):
+        """dL/dh for every hyperparameter, given G_f = dL/dF_f for every factor: the sum over
+        the factors of <G_f, dF_f/dh>, one hyperparameter at a time."""
+        gradient = np.zeros(len(hyperparameters))
+        for i in range(len(hyperparameters)):
+            derivatives = self.factor_derivatives(x, hyperparameters, i, args)
+            gradient[i] = sum(np.sum(G * d) for G, d in zip(factor_gradients, derivatives) if d is not None)
+        return gradient
+
+    def __repr__(self):
+        return f"KroneckerKernel({getattr(self.input_kernel, '__name__', self.input_kernel)}, " \
+               f"{len(self.output_factors)} output factor(s))"
+
+
+class CoregionalizationKernel(KroneckerKernel):
     """The intrinsic coregionalization model (ICM) for ``GP(multi_task_mode='kronecker')``: K = K_x kron B.
 
     K_x is the anisotropic Matern kernel (first-order differentiable, unit variance) on the
@@ -1002,29 +1123,43 @@ class CoregionalizationKernel:
 
     The default kernel of ``GP(multi_task_mode='kronecker')`` up to ``COREGIONALIZATION_MAX_OUTPUTS``
     outputs, and usable explicitly as ``kernel_function`` (e.g. with another rank). Its
-    likelihood gradient is exact and nearly free: :py:meth:`chain_rule` maps the gradient of
-    the likelihood with respect to K_x and B to the hyperparameters directly.
+    likelihood gradient is exact and nearly free: :py:meth:`hyperparameter_gradient` maps the
+    gradient of the likelihood with respect to K_x and B to the hyperparameters directly.
+
+    Parameters
+    ----------
+    n_out : int
+        The number of outputs.
+    input_dim : int
+        D, the input dimension.
+    rank : int, optional
+        The number of shared latent processes, the columns of W. Default 1.
     """
 
-    def __init__(self, n_out, rank=1):
+    def __init__(self, n_out, input_dim, rank=1):
         self.n_out = int(n_out)
+        self.input_dim = int(input_dim)
         self.rank = int(rank)
+        super().__init__(self._input_matern, [self._coregionalization_matrix])
 
-    def n_hyperparameters(self, input_dim):
-        return input_dim + self.n_out * (self.rank + 1)
+    @property
+    def n_hyperparameters(self):
+        return self.input_dim + self.n_out * (self.rank + 1)
 
-    def _split(self, hyperparameters, input_dim):
-        n, r = self.n_out, self.rank
-        return (hyperparameters[:input_dim],
-                np.reshape(hyperparameters[input_dim:input_dim + n * r], (n, r)),
-                hyperparameters[input_dim + n * r:input_dim + n * (r + 1)])
+    def _split(self, hyperparameters):
+        D, n, r = self.input_dim, self.n_out, self.rank
+        return (hyperparameters[:D], np.reshape(hyperparameters[D:D + n * r], (n, r)),
+                hyperparameters[D + n * r:D + n * (r + 1)])
 
-    def __call__(self, x1, x2, hyperparameters):
-        lengths, W, kappa = self._split(hyperparameters, x1.shape[1])
-        K_x = matern_kernel_diff1(get_anisotropic_distance_matrix(x1, x2, lengths), 1)
-        return [K_x, W @ W.T + np.diag(kappa)]
+    def _input_matern(self, x1, x2, hyperparameters):
+        lengths, _, _ = self._split(hyperparameters)
+        return matern_kernel_diff1(get_anisotropic_distance_matrix(x1, x2, lengths), 1)
 
-    def chain_rule(self, x, hyperparameters, factor_gradients):
+    def _coregionalization_matrix(self, hyperparameters):
+        _, W, kappa = self._split(hyperparameters)
+        return W @ W.T + np.diag(kappa)
+
+    def hyperparameter_gradient(self, x, hyperparameters, factor_gradients, args=None):
         """dL/dh for every hyperparameter, given G_x = dL/dK_x and G_B = dL/dB.
 
         Exact: d<G_B, W W^T>/dW = (G_B + G_B^T) W and d<G_B, diag(kappa)>/dkappa = diag(G_B);
@@ -1032,8 +1167,8 @@ class CoregionalizationKernel:
         Indices outside this kernel's range (mean or noise hyperparameters) get zero.
         """
         G_x, G_B = factor_gradients
-        D, n, r = x.shape[1], self.n_out, self.rank
-        lengths, W, _ = self._split(hyperparameters, D)
+        D, n, r = self.input_dim, self.n_out, self.rank
+        lengths, W, _ = self._split(hyperparameters)
         gradient = np.zeros(len(hyperparameters))
         distance = get_anisotropic_distance_matrix(x, x, lengths)
         nonzero = distance != 0.0
@@ -1077,6 +1212,26 @@ class CoregionalizationKernel:
         return np.vstack([np.column_stack([ranges / 100.0, ranges * 10.0]),
                           np.column_stack([-w, w]),
                           np.column_stack([variances / 1000.0, variances * 10.0])])
+
+
+class FlatOutputKernel(KroneckerKernel):
+    """The Kronecker default above ``options.kronecker.coregionalization_max_outputs`` outputs:
+    an anisotropic Matern kernel on the inputs times a Matern kernel on the flat output index
+    0 ... n_out-1, with the D + 2 hyperparameters ``[signal variance, l_1, ..., l_D, l_out]``.
+    It treats the outputs as a 1-d sequence and respects no other output geometry."""
+
+    def __init__(self, n_out, input_dim):
+        self.n_out, self.input_dim = int(n_out), int(input_dim)
+        super().__init__(self._input_matern, [self._output_matern])
+
+    def _input_matern(self, x1, x2, hyperparameters):
+        D = self.input_dim
+        return hyperparameters[0] * matern_kernel_diff1(
+            get_anisotropic_distance_matrix(x1, x2, hyperparameters[1:D + 1]), 1)
+
+    def _output_matern(self, hyperparameters):
+        outputs = np.arange(self.n_out, dtype=float)
+        return matern_kernel_diff1(abs(np.subtract.outer(outputs, outputs)) / hyperparameters[self.input_dim + 1], 1)
 
 
 #: the samplers :py:func:`fourier_directions` accepts
@@ -1128,7 +1283,100 @@ def fourier_directions(n_frequencies, input_dim, method="orthogonal", nu=None, s
     return Z
 
 
-class FourierKernel:
+class LowRankKernel:
+    """A kernel of finite rank r, given by its basis functions: k(x, x') = phi(x) phi(x')^T.
+
+    Pass it as ``kernel_function``, and the GP uses the exact low-rank linear algebra by
+    itself: K is never formed, K + V is factored by the Woodbury identity and the determinant
+    lemma, and the gradient and the posterior stay in factor form. K = Phi Phi^T is positive
+    semi-definite for any basis functions.
+
+    Parameters
+    ----------
+    basis_functions : callable
+        ``basis_functions(x, hyperparameters)``, or with ``args`` third: Phi, the r basis
+        functions at the points, an array of shape (len(x), r). The GP is Bayesian linear
+        regression on them, with independent standard normal weights. They may depend on the
+        hyperparameters (a length scale, a signal variance as a common factor sqrt(sigma^2)).
+    basis_functions_grad : callable, optional
+        ``basis_functions_grad(x, hyperparameters, direction)``: dPhi/dh for hyperparameter
+        ``direction``, shape (len(x), r), or None if Phi does not depend on it. gpNova forms
+        dK = dPhi Phi^T + Phi dPhi^T from it, in factor form. Without it, central differences
+        of Phi.
+
+    Examples
+    --------
+    A polynomial basis of degree 3 with a signal variance:
+
+    >>> def basis(x, hps):
+    ...     return np.sqrt(hps[0]) * np.column_stack([x[:, 0] ** p for p in range(4)])
+    >>> kernel = LowRankKernel(basis)
+
+    :py:class:`FourierKernel` is a ``LowRankKernel`` of random Fourier features.
+    """
+
+    def __init__(self, basis_functions, basis_functions_grad=None):
+        if not callable(basis_functions):
+            raise TypeError("LowRankKernel needs a callable basis_functions(x, hyperparameters) returning "
+                            "an array of shape (len(x), r).")
+        if _n_parameters(basis_functions) not in (2, 3):
+            raise TypeError("basis_functions takes (x, hyperparameters) or (x, hyperparameters, args).")
+        if basis_functions_grad is not None and not callable(basis_functions_grad):
+            raise TypeError("basis_functions_grad must be a function basis_functions_grad(x, hyperparameters, "
+                            "direction) returning dPhi/dh, (len(x), r), or None.")
+        self._basis_functions = basis_functions
+        self._basis_functions_grad = basis_functions_grad
+
+    def basis(self, x, hyperparameters, args=None):
+        """Phi at the points x, (len(x), r), checked."""
+        f = self._basis_functions
+        phi = f(x, hyperparameters) if _n_parameters(f) == 2 else f(x, hyperparameters, args)
+        phi = np.asarray(phi, dtype=float)
+        if phi.ndim != 2 or len(phi) != len(x):
+            raise ValueError(f"basis_functions(x, hyperparameters) must return an array of shape (len(x), r), "
+                             f"here ({len(x)}, r); got shape {phi.shape}.")
+        return phi
+
+    def basis_derivative(self, x, hyperparameters, direction, args=None):
+        """dPhi/dh for one hyperparameter, (len(x), r), or None if Phi does not depend on it."""
+        if self._basis_functions_grad is not None:
+            d = self._basis_functions_grad(x, hyperparameters, direction)
+        else:
+            h = np.asarray(hyperparameters, dtype=float)
+            up, down = h.copy(), h.copy()
+            epsilon = 1e-8
+            up[direction] += epsilon
+            down[direction] -= epsilon
+            d = (self.basis(x, up, args) - self.basis(x, down, args)) / (2.0 * epsilon)
+        if d is None: return None
+        d = np.asarray(d, dtype=float)
+        return d if np.any(d) else None
+
+    def __call__(self, x1, x2, hyperparameters, args=None):
+        """K = Phi(x1) Phi(x2)^T as a :py:class:`gpnova.LowRank`, never multiplied out; the same
+        factor on both sides when x2 is x1."""
+        phi1 = self.basis(x1, hyperparameters, args)
+        return LowRank(phi1, phi1 if x2 is x1 else self.basis(x2, hyperparameters, args))
+
+    def gradient(self, x1, x2, hyperparameters, direction=None, args=None):
+        """dK/dh in factor form, dPhi(x1) Phi(x2)^T + Phi(x1) dPhi(x2)^T as a LowRank of rank 2r,
+        or None for a hyperparameter Phi does not depend on; for all hyperparameters as a list
+        (``direction=None``)."""
+        if direction is None:
+            return [self.gradient(x1, x2, hyperparameters, i, args) for i in range(len(hyperparameters))]
+        d1 = self.basis_derivative(x1, hyperparameters, direction, args)
+        if d1 is None: return None
+        f1 = self.basis(x1, hyperparameters, args)
+        if x2 is x1: f2, d2 = f1, d1
+        else: f2, d2 = self.basis(x2, hyperparameters, args), self.basis_derivative(x2, hyperparameters, direction, args)
+        if d2 is None: d2 = np.zeros_like(f2)
+        return LowRank(np.hstack([d1, f1]), np.hstack([f2, d2]))
+
+    def __repr__(self):
+        return f"LowRankKernel({getattr(self._basis_functions, '__name__', self._basis_functions)})"
+
+
+class FourierKernel(LowRankKernel):
     """A stationary kernel of fixed, finite rank: random Fourier features with ARD length scales.
 
         k(x, x') = sigma^2 / M  sum_j cos(w_j^T (x - x')),   w_j = z_j / l  (elementwise),
@@ -1136,23 +1384,21 @@ class FourierKernel:
     with M fixed directions z_j (:py:func:`fourier_directions`) and the hyperparameters
     ``[sigma^2, l_1, ..., l_D]``: D + 1, like the default kernel; any further ones (noise, mean)
     are left alone. Through cos(a - b) = cos a cos b + sin a sin b the kernel is the inner
-    product of the features
+    product of the basis functions
 
         phi(x) = sqrt(sigma^2 / M) [cos(w_1^T x), ..., cos(w_M^T x), sin(w_1^T x), ..., sin(w_M^T x)],
 
-    so it returns ``LowRank(phi(x1), phi(x2))``: rank r = 2M, positive semi-definite for any
-    hyperparameters, and k(x, x) = sigma^2 exactly. A GP with this kernel uses the low-rank
-    mode on its own -- K is never formed -- at O(N r^2) per likelihood evaluation and O(N r)
-    memory, and the likelihood gradient comes from :py:meth:`gradient`, also without forming
-    any N x N matrix.
+    so it is a :py:class:`LowRankKernel` of rank r = 2M, positive semi-definite for any
+    hyperparameters, and k(x, x) = sigma^2 exactly. Its basis functions have an analytic
+    derivative, so the likelihood gradient is exact.
 
     As M grows, k tends to the ARD squared exponential kernel (``nu=None``) or the ARD Matern
     kernel of smoothness ``nu``. At finite M it is a kernel of its own, with two properties to
     know: far from each other, points stay correlated at about sigma^2 / sqrt(2M); and since
-    every feature spans the whole domain, the posterior variance away from the data shrinks
-    with N ("variance starvation"), which matters wherever decisions depend on it. Scale the
-    inputs to [0, 1]; the length scales' lower bound then sets the highest frequency. The
-    method is described in ``dev/fixed_rank_fourier_kernel_gpNova.md``.
+    every basis function spans the whole domain, the posterior variance away from the data
+    shrinks with N ("variance starvation"), which matters wherever decisions depend on it.
+    Scale the inputs to [0, 1]; the length scales' lower bound then sets the highest frequency.
+    The method is described in ``dev/fixed_rank_fourier_kernel_gpNova.md``.
 
     Parameters
     ----------
@@ -1172,6 +1418,7 @@ class FourierKernel:
         self.n_frequencies = int(n_frequencies)
         self.method, self.nu, self.seed = method, nu, seed
         self.directions = fourier_directions(self.n_frequencies, self.input_dim, method, nu, seed)
+        super().__init__(self.basis_functions, self.basis_functions_grad)
 
     @property
     def rank(self):
@@ -1186,52 +1433,33 @@ class FourierKernel:
         """P[a, j] = w_j^T x_a, (len(x), M)."""
         return np.asarray(x, dtype=float) @ (self.directions / np.asarray(hps[1:self.input_dim + 1])).T
 
-    def features(self, x, hps):
+    def basis_functions(self, x, hps):
         """phi(x), (len(x), 2M)."""
         self._check(hps)
         P = self._projections(x, hps)
         return np.sqrt(hps[0] / self.n_frequencies) * np.hstack([np.cos(P), np.sin(P)])
 
-    def __call__(self, x1, x2, hps):
-        f1 = self.features(x1, hps)
-        return LowRank(f1, f1 if x2 is x1 else self.features(x2, hps))
-
-    def gradient(self, x1, x2, hps, direction=None):
-        """dk/dh in factor form: a LowRank per hyperparameter, None for those the kernel does not use.
-
-        All of them as a list, or the one for ``direction``. For a length scale,
-        dK = dphi(x1) phi(x2)^T + phi(x1) dphi(x2)^T, a LowRank of rank 4M; for the signal
-        variance dK = K / sigma^2. Usable as ``kernel_function_grad`` with either setting of
-        ``gradient_per_direction``; a GP with this kernel uses it even when none is given.
-        """
-        if direction is None:
-            return [self.gradient(x1, x2, hps, i) for i in range(len(hps))]
+    def basis_functions_grad(self, x, hps, direction):
+        """dphi/dh, (len(x), 2M): phi / (2 sigma^2) for the signal variance, analytic for a
+        length scale, None for a hyperparameter beyond the D + 1 of this kernel."""
         self._check(hps)
-        if direction > self.input_dim:
-            return None
-        f1 = self.features(x1, hps)
-        f2 = f1 if x2 is x1 else self.features(x2, hps)
-        if direction == 0:
-            return LowRank(f1 / hps[0], f2)
+        if direction > self.input_dim: return None
+        if direction == 0: return self.basis_functions(x, hps) / (2.0 * hps[0])
         i = direction - 1
-        scale = np.sqrt(hps[0] / self.n_frequencies)
+        P = self._projections(x, hps)
+        # dP/dl_i = -x_i z_ji / l_i^2
+        dP = -np.outer(np.asarray(x, dtype=float)[:, i], self.directions[:, i]) / hps[1 + i] ** 2
+        return np.sqrt(hps[0] / self.n_frequencies) * np.hstack([-np.sin(P) * dP, np.cos(P) * dP])
 
-        def dphi(x):
-            P = self._projections(x, hps)
-            # dP/dl_i = -x_i z_ji / l_i^2
-            dP = -np.outer(np.asarray(x, dtype=float)[:, i], self.directions[:, i]) / hps[1 + i] ** 2
-            return scale * np.hstack([-np.sin(P) * dP, np.cos(P) * dP])
-
-        d1 = dphi(x1)
-        d2 = d1 if x2 is x1 else dphi(x2)
-        return LowRank(np.hstack([d1, f1]), np.hstack([f2, d2]))
+    def __repr__(self):
+        return f"FourierKernel(input_dim={self.input_dim}, n_frequencies={self.n_frequencies})"
 
 
 # --------------------------------------------------------------------------
 # SparseKernel: a compactly supported kernel, evaluated pairwise, with its worst-case support.
-# With GP(..., gp2Scale=True, gp2Scale_mask=True), gpNova builds the mask -- every pair of data
-# points that can covary -- once from the support, and evaluates the kernel only there
-# (gpnova.gp2Scale, dev/kernel_return_types.md section 4). The kernel is paired: it gets two
+# A GP with a SparseKernel builds the mask -- every pair of data points that can covary -- once
+# from the support, and evaluates the kernel only there (gpnova.mask, the per-GP state that
+# SparseKernel.bind creates; dev/kernel_return_types.md section 4). The kernel is paired: it gets two
 # arrays of equal length and returns one value per row; it never sees the mask. The support is
 # the worst case and the user's responsibility, so the kernel must be monotonic in its
 # hyperparameters; it may be non-stationary. A radius goes through a KD-tree
@@ -1429,9 +1657,13 @@ def distance_support(x1, x2=None, radius=1.0, tree1=None):
 class SparseKernel:
     """A compactly supported kernel, evaluated pairwise, with its worst-case support.
 
-    Pass it as ``kernel_function`` with ``GP(..., gp2Scale=True, gp2Scale_mask=True)``:
-    gpNova then builds the mask once from the support and calls the kernel only at the
-    mask's entries (:py:class:`gpnova.GP`, Notes, "Sparse kernels and the mask").
+    Pass it as ``kernel_function``: the GP then builds the *mask*, every pair of data points
+    that can covary, once from the support, and calls the kernel only at the mask's entries
+    (:py:class:`gpnova.GP`, Notes, "Sparse kernels and the mask"). ``gp2Scale``, a
+    ``dask_client`` and the size of the mask decide only whether the evaluation is
+    distributed. A sparse K is full rank; for a sparse near field plus a low-rank far field,
+    combine a ``SparseKernel`` with a :py:class:`LowRankKernel` in a
+    :py:class:`SparsePlusLowRankKernel`.
 
     Parameters
     ----------
@@ -1439,24 +1671,18 @@ class SparseKernel:
         ``kernel(x1, x2, hps)``, or ``kernel(x1, x2, hps, args)`` to receive the GP's
         ``args``. **Paired**: x1 and x2 have the same length, and the kernel returns the 1-D
         array of k(x1[k], x2[k]), not a matrix.
-    support_radius : float, np.ndarray or callable, optional
+    support_radius : float, np.ndarray or callable
         The worst-case support as a radius: a scalar, one radius per dimension, or a function
         ``support_radius(x)`` returning one radius per point (see :py:func:`distance_support`).
         gpNova builds the mask from it with a KD-tree. Needs Euclidean inputs.
-    support : callable, optional
+    support : callable
         The worst-case support as a function ``support(x1, x2) -> (i, j)``: two 1-d integer
         arrays, every pair of rows ``(x1[i[k]], x2[j[k]])`` that can be nonzero, for supports
         that are not balls (periodic domains, landmark overlap, graphs) and for non-Euclidean
         inputs. It is called with the data on both sides, where each pair may come once, in
         either order, and the diagonal is added; and with the data and prediction points, or
         old and appended points, where it must return all pairs. Duplicates are removed.
-        Give ``support_radius`` or ``support``, not both.
-    features : callable, optional
-        A low-rank far field (SPARKLE): ``features(x, hps)`` returns the (len(x), r) factor phi,
-        and the covariance becomes the sparse part plus phi(x1) phi(x2)^T, a
-        :py:class:`gpnova.covariances.SparsePlusLowRank`. gpNova then solves with the sparse
-        part plus the noise and corrects for the low-rank term by the Woodbury identity. The
-        far field is what lets the sparse part keep a short support.
+        Give ``support_radius`` or ``support``, exactly one.
 
     Notes
     -----
@@ -1465,10 +1691,8 @@ class SparseKernel:
     covariance entries silently. A kernel whose support grows monotonically in its
     hyperparameters has such a worst case; it may be non-stationary.
 
-    Without ``gp2Scale_mask`` (or without a support), the GP calls the object like an
-    ordinary kernel: it evaluates **all** pairs, row block by row block, drops the zeros and
-    returns a CSR matrix. That costs N1 x N2 kernel evaluations, and a kernel that is not
-    actually sparse becomes a dense matrix stored as CSR.
+    Calling the object, ``kernel(x1, x2, hps)``, evaluates **all** pairs and returns a CSR
+    matrix, zeros dropped: a reference, N1 x N2 evaluations. A GP never does that.
 
     The kernel is called from several threads at once, so it must not keep state between
     calls. How the GP uses the object: :py:class:`gpnova.GP`, Notes, "Sparse kernels and the
@@ -1481,8 +1705,7 @@ class SparseKernel:
     >>> from gpnova import GP, SparseKernel
     >>> from gpnova.kernels import wendland_anisotropic_paired
     >>> sk = SparseKernel(wendland_anisotropic_paired, support_radius=np.array([0.1, 0.02]))
-    >>> gp = GP(x, y, init_hyperparameters=np.array([1.0, 0.05, 0.01]), kernel_function=sk,
-    ...         gp2Scale=True, gp2Scale_mask=True)
+    >>> gp = GP(x, y, init_hyperparameters=np.array([1.0, 0.05, 0.01]), kernel_function=sk)
 
     A radius function, for a non-stationary kernel: a Wendland kernel in the warped coordinate
     g(x) = x + 2 x^2 on [0, 1], whose range shrinks fivefold from x = 0 to x = 1. Since
@@ -1521,15 +1744,18 @@ class SparseKernel:
     >>> sk = SparseKernel(word_kernel, support=same_first_letter)
     """
 
-    def __init__(self, kernel, support_radius=None, support=None, features=None):
+    def __init__(self, kernel, support_radius=None, support=None):
         if not callable(kernel):
             raise TypeError("SparseKernel needs a callable kernel(x1, x2, hps), paired: one value per row.")
         if support_radius is not None and support is not None:
             raise ValueError("Give a SparseKernel support_radius or support, not both.")
+        if support_radius is None and support is None:
+            raise ValueError("A SparseKernel needs its worst-case support: a support_radius (a number, one per "
+                             "dimension, or a function of the points) or a support function. The mask is built "
+                             "from it. A kernel without a known support is a plain kernel_function returning a "
+                             "(sparse) matrix.")
         if support is not None and not callable(support):
             raise TypeError("support must be a function support(x1, x2) -> (i, j).")
-        if features is not None and not callable(features):
-            raise TypeError("features must be a function features(x, hps) -> (len(x), r).")
         if support_radius is not None and not callable(support_radius):
             r = np.asarray(support_radius, dtype=float)
             if r.ndim > 1 or not np.all(np.isfinite(r)) or np.any(r <= 0):
@@ -1539,7 +1765,6 @@ class SparseKernel:
         self.kernel = kernel
         self.support_radius = support_radius
         self.support = support
-        self.features = features
         self._n_params = len(inspect.signature(kernel).parameters)
         if self._n_params not in (3, 4):
             raise TypeError("The kernel of a SparseKernel takes (x1, x2, hps) or (x1, x2, hps, args).")
@@ -1548,13 +1773,24 @@ class SparseKernel:
         self.radius_hyperparameters = None
 
     @property
-    def has_support(self):
-        """Whether a support radius or a support function was given, as the mask needs."""
-        return self.support_radius is not None or self.support is not None
+    def sparse_kernel(self):
+        """The kernel itself, the part evaluated on the mask (a SparsePlusLowRankKernel's is its near field)."""
+        return self
+
+    def bind(self, prior, batch_size):
+        """The per-GP state of the mask -- the mask, its search tree, the scattered parts -- for
+        the GP whose prior this is (``gpnova.mask.MaskedCovariance``). The kernel itself
+        keeps no state, so it can serve several GPs."""
+        from .mask import MaskedCovariance
+        return MaskedCovariance(prior, batch_size)
+
+    def covariance(self, S, x1, x2, hps, args=None):
+        """The covariance from its values on the mask, S: S itself, a sparse matrix."""
+        return S
 
     def with_radius(self, support_radius):
         """A copy with another support radius (the same kernel)."""
-        k = SparseKernel(self.kernel, support_radius=support_radius, features=self.features)
+        k = SparseKernel(self.kernel, support_radius=support_radius)
         k.radius_hyperparameters = self.radius_hyperparameters
         return k
 
@@ -1568,8 +1804,6 @@ class SparseKernel:
         """The pairs in the support: of x1 with itself (x2=None; i <= j, diagonal included),
         or of x1 with x2 (all pairs). int64 arrays, sorted by (i, j). ``tree1`` is
         ``support_tree(x1)``, reused across calls (ignored without a radius)."""
-        if not self.has_support:
-            raise ValueError("This SparseKernel has no support: give it a support_radius or a support function.")
         if self.support_radius is not None:
             return distance_support(x1, x2, self.support_radius, tree1=None if callable(self.support_radius) else tree1)
         n1, n2 = len(x1), len(x1 if x2 is None else x2)
@@ -1594,24 +1828,6 @@ class SparseKernel:
             raise ValueError(f"The kernel of a SparseKernel is paired: for {len(x1)} pairs of points it must "
                              f"return {len(x1)} values, shape ({len(x1)},); got shape {v.shape}.")
         return v
-
-    def low_rank(self, x1, x2, hps):
-        """The far field phi(x1) phi(x2)^T as a LowRank, from ``features``; the same factor
-        object on both sides when x2 is x1."""
-        phi1 = self._factor(x1, hps)
-        return LowRank(phi1, phi1 if x2 is x1 else self._factor(x2, hps))
-
-    def with_low_rank(self, S, x1, x2, hps):
-        """The covariance from its sparse part S: S itself, or S plus the far field (SPARKLE)."""
-        if self.features is None: return S
-        return SparsePlusLowRank(S, self.low_rank(x1, x2, hps))
-
-    def _factor(self, x, hps):
-        phi = np.asarray(self.features(x, hps), dtype=float)
-        if phi.ndim != 2 or len(phi) != len(x):
-            raise ValueError(f"features(x, hps) must return the factor of shape (len(x), r), "
-                             f"here ({len(x)}, r); got shape {phi.shape}.")
-        return phi
 
     def evaluate(self, x1, x2, i, j, hps, args=None, chunk=PAIR_CHUNK, threads=None):
         """k(x1[i[k]], x2[j[k]]) for every pair, in chunks of pairs; a 1-D array.
@@ -1649,17 +1865,98 @@ class SparseKernel:
             v = self.values(_take(x1, i), _take(x2, j), hps, args)
             keep = v != 0.0
             vals.append(v[keep]); ii.append(i[keep]); jj.append(j[keep])
-        if not vals: S = sparse.csr_matrix((n1, n2))
-        else: S = sparse.csr_matrix((np.concatenate(vals), (np.concatenate(ii), np.concatenate(jj))), shape=(n1, n2))
-        return self.with_low_rank(S, x1, x2, hps)
+        if not vals: return sparse.csr_matrix((n1, n2))
+        return sparse.csr_matrix((np.concatenate(vals), (np.concatenate(ii), np.concatenate(jj))), shape=(n1, n2))
 
     def __repr__(self):
         if self.support is not None: support = f"support={getattr(self.support, '__name__', self.support)}"
         elif callable(self.support_radius): support = "support_radius=<function>"
-        elif self.support_radius is not None: support = f"support_radius={self.support_radius}"
-        else: support = "no support"
-        far = ", features" if self.features is not None else ""
-        return f"SparseKernel({getattr(self.kernel, '__name__', self.kernel)}, {support}{far})"
+        else: support = f"support_radius={self.support_radius}"
+        return f"SparseKernel({getattr(self.kernel, '__name__', self.kernel)}, {support})"
+
+
+class SparsePlusLowRankKernel:
+    """A sparse near field plus a low-rank far field (SPARKLE): k = k_sparse + phi(x) phi(x')^T.
+
+    The near field is a :py:class:`SparseKernel`, evaluated on its mask exactly as a
+    ``SparseKernel`` alone would be -- the same support, distribution and appends; the far
+    field is a :py:class:`LowRankKernel`. K is a :py:class:`gpnova.SparsePlusLowRank`: the GP
+    solves with the sparse part plus the noise and corrects for the far field exactly, by the
+    Woodbury identity and the determinant lemma. The far field carries the long-range
+    correlation, so the near field can keep a much shorter support. Training is
+    derivative-free, as for any sparse K.
+
+    Parameters
+    ----------
+    sparse_kernel : SparseKernel
+        The near field, with its worst-case support.
+    low_rank_kernel : LowRankKernel
+        The far field, given by its basis functions.
+
+    Examples
+    --------
+    The two parts share the hyperparameter vector and each reads its own entries: here the
+    near field ``hps[0:2]`` (signal variance, length scale) and the far field ``hps[2:4]``.
+
+    >>> fourier = FourierKernel(input_dim=1, n_frequencies=30)
+    >>> def near(x1, x2, hps):                 # paired, as in any SparseKernel
+    ...     return wendland_anisotropic_paired(x1, x2, hps[0:2])
+    >>> def far(x, hps):                       # the far field's basis functions
+    ...     return fourier.basis_functions(x, hps[2:4])
+    >>> kernel = SparsePlusLowRankKernel(SparseKernel(near, support_radius=0.01), LowRankKernel(far))
+    """
+
+    def __init__(self, sparse_kernel, low_rank_kernel):
+        if not isinstance(sparse_kernel, SparseKernel):
+            raise TypeError("The near field of a SparsePlusLowRankKernel is a SparseKernel (a paired kernel "
+                            "with its support).")
+        if not isinstance(low_rank_kernel, LowRankKernel):
+            raise TypeError("The far field of a SparsePlusLowRankKernel is a LowRankKernel (given by its basis "
+                            "functions).")
+        self.sparse_kernel = sparse_kernel
+        self.low_rank_kernel = low_rank_kernel
+
+    # the mask machinery reads the near field
+    @property
+    def support_radius(self):
+        return self.sparse_kernel.support_radius
+
+    @property
+    def radius_hyperparameters(self):
+        return self.sparse_kernel.radius_hyperparameters
+
+    def with_radius(self, support_radius):
+        """A copy whose near field has another support radius."""
+        return SparsePlusLowRankKernel(self.sparse_kernel.with_radius(support_radius), self.low_rank_kernel)
+
+    def pairs(self, x1, x2=None, tree1=None):
+        return self.sparse_kernel.pairs(x1, x2, tree1=tree1)
+
+    def support_tree(self, x):
+        return self.sparse_kernel.support_tree(x)
+
+    def evaluate(self, x1, x2, i, j, hps, args=None, chunk=PAIR_CHUNK, threads=None):
+        return self.sparse_kernel.evaluate(x1, x2, i, j, hps, args, chunk=chunk, threads=threads)
+
+    def bind(self, prior, batch_size):
+        """The per-GP state of the near field's mask (see :py:meth:`SparseKernel.bind`)."""
+        from .mask import MaskedCovariance
+        return MaskedCovariance(prior, batch_size)
+
+    def covariance(self, S, x1, x2, hps, args=None):
+        """The covariance from the near field's values on the mask, S: S plus the far field."""
+        return SparsePlusLowRank(S, self.low_rank_kernel(x1, x2, hps, args))
+
+    def __call__(self, x1, x2, hps, args=None):
+        """k(x1, x2) with the near field on all pairs (a reference; a GP uses the mask)."""
+        return SparsePlusLowRank(self.sparse_kernel(x1, x2, hps, args), self.low_rank_kernel(x1, x2, hps, args))
+
+    def __repr__(self):
+        return f"SparsePlusLowRankKernel({self.sparse_kernel!r}, {self.low_rank_kernel!r})"
+
+
+#: The kernel classes that declare a structure; a plain kernel function returns a dense or sparse matrix.
+KERNEL_CLASSES = (SparseKernel, SparsePlusLowRankKernel, LowRankKernel, KroneckerKernel)
 
 
 def wendland_anisotropic_paired(x1, x2, hps):
@@ -1675,9 +1972,18 @@ def wendland_anisotropic_paired(x1, x2, hps):
 
 
 def wendland_sparse_kernel(radius):
-    """gpNova's default kernel for ``gp2Scale_mask``: the anisotropic Wendland kernel, with
-    the length-scale upper bounds as its support radius. Its radius is hyperparameters
-    1 ... D, so the GP can rebuild the mask from new bounds or from hyperparameters beyond it."""
+    """The anisotropic Wendland kernel as a :py:class:`SparseKernel`, with the upper bounds of
+    its length scales as the support radius: hyperparameters ``[signal variance, l_1, ...,
+    l_D]``, as for gp2Scale's default kernel, which it replaces when passed as
+    ``kernel_function`` (the mask instead of the blocks). Its radius is hyperparameters 1 ... D,
+    so the GP rebuilds the mask when training gets other bounds or the hyperparameters go
+    beyond the radius.
+
+    Parameters
+    ----------
+    radius : float or np.ndarray
+        The upper bounds of the length scales, one per dimension (or one for all).
+    """
     k = SparseKernel(wendland_anisotropic_paired, support_radius=np.asarray(radius, dtype=float))
     k.radius_hyperparameters = np.arange(1, 1 + len(np.atleast_1d(radius)))
     return k

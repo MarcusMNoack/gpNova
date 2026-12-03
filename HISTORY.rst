@@ -71,6 +71,33 @@ on slabs of the points in threads, and :py:meth:`gpnova.SparseKernel.evaluate` r
 kernel must therefore not keep state between calls). Measured at 18.8 million points: the mask 134 s -> 79 s,
 the kernel 38 s -> 8 s, peak memory 27.1 GB -> 22.1 GB.
 
+**Kernel classes declare the structure of K** (no backward compatibility). A plain ``kernel_function`` returns a
+dense or sparse matrix; every other structure comes from a class, and a plain function returning a ``LowRank``, a
+``SparsePlusLowRank`` or a list now raises, naming the class to use:
+
+* :py:class:`gpnova.SparseKernel` is only sparse (full rank): a paired kernel with its worst-case support, now
+  required. A GP with one **always** evaluates it on its mask, with or without ``gp2Scale``; gp2Scale, a dask client
+  and the size of the mask decide only whether the evaluation is distributed. ``gp2Scale_mask`` is removed, and with
+  it ``SparseKernel(features=...)``. The mask lives in a per-GP object the kernel creates (``bind``), in the new
+  internal module ``gpnova.mask``; the kernel keeps no state and can serve several GPs.
+* :py:class:`gpnova.LowRankKernel` ``(basis_functions, basis_functions_grad=None)``: k = phi phi^T from r basis
+  functions (len(x), r). It selects the low-rank mode by itself; the derivative comes from ``basis_functions_grad``
+  (dPhi/dh per hyperparameter) or central differences of phi, and gpNova forms dK in factor form.
+  :py:class:`gpnova.kernels.FourierKernel` is a ``LowRankKernel``; its ``features`` method is now
+  ``basis_functions``.
+* :py:class:`gpnova.SparsePlusLowRankKernel` ``(SparseKernel, LowRankKernel)`` is the one way to SPARKLE: the near
+  field on its mask, exactly as a ``SparseKernel``, plus the far field.
+* :py:class:`gpnova.KroneckerKernel` ``(input_kernel, output_factors, input_kernel_grad=None,
+  output_factor_grads=None)``: ``multi_task_mode='kronecker'`` requires it and it requires the mode. Output factors
+  are functions of the hyperparameters or fixed matrices. :py:class:`gpnova.kernels.CoregionalizationKernel`
+  (now ``CoregionalizationKernel(n_out, input_dim, rank=1)``, ``n_hyperparameters`` a property) and the flat default
+  above the output threshold (:py:class:`gpnova.kernels.FlatOutputKernel`) are ``KroneckerKernel`` subclasses.
+* ``kernel_function_grad`` is for plain kernel functions; with a kernel class it raises. A ``LowRankKernel`` with
+  ``gp2Scale`` raises (nothing to distribute).
+* ``gp2Scale`` without a kernel keeps the block Wendland kernel and warns that
+  :py:func:`gpnova.kernels.wendland_sparse_kernel`, the same kernel on its mask, is usually much faster.
+* ``GP.prior.gp2Scale_engine`` is now ``GP.prior.covariance_engine``.
+
 Documentation: the :py:class:`gpnova.GP` docstring is the central page and links to the other classes' pages. New
 Notes there, "Sparse kernels and the mask", explain how to set up a mask with the default kernel or a
 :py:class:`gpnova.SparseKernel`, and each way to give its support (a radius, one per dimension, a radius function, a

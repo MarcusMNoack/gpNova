@@ -1,11 +1,11 @@
-"""gp2Scale: how K is computed, on the host or over a dask client, with or without a mask.
+"""gp2Scale: how K is computed by blocks or row strips over a dask client.
 
-:py:class:`GP2Scale` holds the state -- the persistent scatter of x_data, the mask and its
-scattered parts -- and is owned by :py:class:`gpnova.gp_prior.GPprior`, which hands it every
-covariance under ``gp2Scale=True``. The rest of this module are the functions it uses: the
-distributed evaluation and assembly, the worker functions, and the :py:class:`Mask`.
+:py:class:`GP2Scale` holds the state -- the persistent scatter of x_data -- and is owned by
+:py:class:`gpnova.gp_prior.GPprior`, which hands it the covariances with the data under
+``gp2Scale=True`` with a plain kernel function. The rest of this module are the functions it
+uses: the distributed evaluation and assembly, and the worker functions.
 
-Without the mask, every kernel evaluation gp2Scale distributes goes through
+Every kernel evaluation gp2Scale distributes goes through
 :py:func:`distributed_covariance`: the symmetric prior covariance, the rectangular and
 symmetric blocks needed when data is appended, and the training-set cross-covariance the
 posterior needs.  They differ only in whether the two point sets are the same
@@ -34,28 +34,16 @@ Two ways of cutting the work across the cluster are available, chosen with
     ``strip_width x n2`` values on the worker, so ``batch_size`` -- the strip width here
     -- is what bounds worker memory.
 
-A third way serves the mask (``gp2Scale_mask``, see below), and is the
-only one used with it: :py:func:`distributed_mask_values`. The mask's upper-triangle pairs are
-one long 1-D array, cut into contiguous parts of ``batch_size`` pairs: ``gp2Scale_batch_size``
-is the length of the value vector one worker computes. The parts are scattered once, when the mask is built, and stay on their workers; per
-evaluation only the hyperparameters go out, and each part returns one value vector, written
-into its slice of the result. There is no COO, no sort and no assembly beyond that.
+The functions do not own scatter futures. Only :py:class:`GP2Scale` and the mask's
+:py:class:`gpnova.mask.MaskedCovariance` scatter, both through :py:func:`scatter`, and each
+releases what it made, which keeps the scatter-lifecycle rules in one place.
 
-The functions do not own scatter futures. Nothing but :py:class:`GP2Scale` scatters or
-releases, which keeps the scatter-lifecycle rules in one place.
-
-**The mask** (``gp2Scale_mask``, a :py:class:`gpnova.kernels.SparseKernel`; design in
-``dev/kernel_return_types.md`` §4). The mask holds the upper-triangle pairs (row <= column)
-of every pair of data points that can covary, from the kernel's worst-case support. Their
-values are one 1-D array, mirrored into a CSR matrix whose structure is computed once: every
-evaluation refills only ``data``, and zeros are kept, so the structure is the same at every
-evaluation. K is stored in full, because imate, ILU, ``splu`` and AMG need the full matrix;
-only the kernel evaluations are halved.
+The mask of a :py:class:`gpnova.kernels.SparseKernel` is computed by :py:mod:`gpnova.mask`,
+which uses :py:func:`scatter` and the helpers here.
 """
 
 import itertools
 import time
-import warnings
 from functools import partial
 
 import dask.distributed as distributed
@@ -63,7 +51,7 @@ import numpy as np
 import scipy.sparse as sparse
 from loguru import logger
 
-from .covariances import LowRank, SparsePlusLowRank, stack_augmented_covariance, _as_csr, _reject_low_rank
+from .covariances import stack_augmented_covariance, _as_csr, _reject_low_rank
 
 _DISTRIBUTIONS = ("blockwise", "rowwise")
 
@@ -245,11 +233,6 @@ def col_strip_csc(range_j, x1, x2, hyperparameters, kernel,
 ##########################################################################
 ###################### host-side assembly ################################
 ##########################################################################
-def mask_part_values(part, x, hyperparameters, kernel, args):
-    """The kernel at one part of a mask: ``part`` is a (2, m) array of index pairs into x."""
-    return kernel.evaluate(x, x, part[0], part[1], hyperparameters, args, threads=1)
-
-
 def _harvest(future_result):
     """Take a result off the wire and drop the client's reference to its future.
 
@@ -460,180 +443,52 @@ def distributed_covariance(client, kernel, hyperparameters,
     return K
 
 
-def mask_parts(rows, cols, batch_size):
-    """The mask's pairs cut into parts of at most ``batch_size`` pairs: the ranges into the
-    pair arrays, and each part as a (2, m) index array, ready to scatter."""
-    part_ranges = ranges(len(rows), batch_size)
-    return part_ranges, [np.vstack([rows[a:b], cols[a:b]]) for a, b in part_ranges]
+def scatter(client, x, workers):
+    """Broadcast a point set to the compute workers, under a key of its own.
 
+    ``hash=False`` is what makes the key unique.  By default dask keys scattered data
+    by a hash of its content, so scattering the same array twice -- a new GP on the
+    same data, a second prediction at the same points, a re-scatter after an append
+    that did not change x -- lands on one key.  The first copy's release then
+    schedules a ``_dec_ref`` that races the second scatter inside the scheduler, and
+    the tasks depending on it come back as ``KeyError`` or ``CancelledError``.  A
+    unique key per scatter removes the collision at its source; the only thing given
+    up is a de-duplication we never wanted, since each copy is released with the
+    object that made it.
 
-def distributed_mask_values(client, kernel, hyperparameters, x_future, part_futures, part_ranges,
-                            args=None):
-    """The kernel at every pair of a mask, computed across the cluster: a 1-D array.
-
-    ``part_futures`` are the scattered parts of :py:func:`mask_parts`, which stay on their
-    workers across evaluations, and ``part_ranges`` their slices of the pair arrays.
-    ``x_future`` is the scattered point set. ``kernel`` is a
-    :py:class:`SparseKernel <gpnova.kernels.SparseKernel>`.
+    A non-Euclidean point set is a plain list, and dask scatters a list *element-wise*,
+    handing back a list of futures rather than one future for the whole set. Wrapping it in
+    a single-element list and taking that one future keeps the point set together, which is
+    what the workers slice.
     """
-    st = time.time()
-    worker = partial(mask_part_values, hyperparameters=hyperparameters, kernel=kernel, args=args)
-    futures = client.map(worker, part_futures, [x_future] * len(part_futures), pure=False)
-    where = {future.key: r for future, r in zip(futures, part_ranges)}
-    values = np.empty(part_ranges[-1][1])  # a mask is never empty: it holds the diagonal
-    for future, result in distributed.as_completed(futures, with_results=True):
-        a, b = where[future.key]
-        values[a:b] = _harvest((future, result))
-    logger.debug("        gp2Scale mask values ({} pairs, {} parts) after {} seconds.",
-                 len(values), len(part_futures), time.time() - st)
-    return values
-
-
-##########################################################################
-###################### the mask ##########################################
-##########################################################################
-class Mask:
-    """The fixed sparsity pattern of K: its upper-triangle pairs and the full CSR structure.
-
-    ``rows``/``cols`` are the pairs with row <= column, the entries the kernel is evaluated
-    at. ``indptr``/``indices`` are the CSR structure of the full symmetric matrix, and
-    ``mirror`` maps each entry of its ``data`` to the upper-triangle value it copies, so
-    that ``assemble`` is one gather.
-
-    ``support_tree`` is the KD-tree of the data the posterior searches for its pairs with
-    prediction points, set by :py:class:`GP2Scale` on first use. It is kept here because it
-    is for the same points and support radius as the mask, so it goes whenever the mask does.
-    """
-
-    def __init__(self, rows, cols, n):
-        rows = np.asarray(rows, dtype=np.int64)
-        cols = np.asarray(cols, dtype=np.int64)
-        if np.any(rows > cols): raise ValueError("A mask holds the upper triangle only, pairs with i <= j.")
-        if np.count_nonzero(rows == cols) != n:
-            raise ValueError("A mask must contain the whole diagonal.")
-        self.n = n
-        nu = len(rows)
-        index = np.int32 if max(2 * nu - n, n) < np.iinfo(np.int32).max else np.int64
-        self.rows, self.cols = rows.astype(index), cols.astype(index)
-        self.indptr, self.indices, self.mirror = self._full_structure(rows, cols, n, index)
-        self.support_tree = None
-
-    @staticmethod
-    def _full_structure(rows, cols, n, index):
-        """The CSR structure of the full symmetric matrix and its mirror, in linear time.
-
-        The upper pairs, sorted by (row, column), are the upper triangle as a CSR matrix U
-        whose data is each pair's position in the pair list. U's transpose, which scipy
-        forms by a counting sort, holds the lower triangle with each row sorted by column
-        and the diagonal last. Row r of the full matrix is row r of the strict lower part
-        followed by row r of U, so both are scattered into place. A lexsort of the full
-        index set did the same at about 3x the time and memory (measured: 22.7 s against
-        4.6 s at 6.7 million points), and was the peak of a gp2Scale run.
-        """
-        nu = len(rows)
-        source = np.arange(nu, dtype=index)
-        key = rows * n + cols
-        if np.any(key[1:] < key[:-1]):  # an extended mask: its new pairs come after the old ones
-            order = np.argsort(key, kind="stable")
-            rows, cols, source = rows[order], cols[order], source[order]
-            del order
-        del key
-        upper_ptr = np.zeros(n + 1, dtype=np.int64)
-        np.cumsum(np.bincount(rows, minlength=n), out=upper_ptr[1:])
-        U = sparse.csr_matrix((source, cols.astype(index), upper_ptr.astype(index)), shape=(n, n))
-        L = U.T.tocsr()
-        lower_rows = np.repeat(np.arange(n, dtype=index), np.diff(L.indptr))
-        strict = L.indices != lower_rows  # the diagonal is U's
-        lower_rows = lower_rows[strict]
-        lower_cols, lower_source = L.indices[strict], L.data[strict]
-        del L, strict
-        lower_ptr = np.zeros(n + 1, dtype=np.int64)
-        np.cumsum(np.bincount(lower_rows, minlength=n), out=lower_ptr[1:])
-        indptr = lower_ptr + upper_ptr
-        indices = np.empty(indptr[-1], dtype=index)
-        mirror = np.empty(indptr[-1], dtype=index)
-        position = indptr[lower_rows] + (np.arange(len(lower_rows)) - lower_ptr[lower_rows])
-        indices[position], mirror[position] = lower_cols, lower_source
-        del position, lower_rows, lower_cols, lower_source
-        lower_count = np.diff(lower_ptr)
-        position = indptr[rows] + lower_count[rows] + (np.arange(nu) - upper_ptr[rows])
-        indices[position], mirror[position] = cols, source
-        return indptr.astype(index), indices, mirror
-
-    @property
-    def nnz(self):
-        """The stored entries of the full matrix."""
-        return len(self.indices)
-
-    def holds(self, K):
-        """Whether K was assembled on this mask: the same CSR structure."""
-        return (K.shape == (self.n, self.n) and K.nnz == self.nnz and np.array_equal(K.indptr, self.indptr)
-                and np.array_equal(K.indices, self.indices))
-
-    def upper_values(self, K):
-        """The values at the upper-triangle pairs, read back from a matrix assembled on this mask."""
-        rows = np.repeat(np.arange(self.n, dtype=self.indices.dtype), np.diff(self.indptr))
-        upper = np.flatnonzero(rows <= self.indices)  # each pair's own entry, not its mirror image
-        values = np.empty(len(self.rows))
-        values[self.mirror[upper]] = K.data[upper]
-        return values
-
-    def extended(self, rows, cols, n):
-        """The mask for n points with more upper-triangle pairs (an append): the old pairs keep
-        their places at the front of the pair list, the new ones follow."""
-        return Mask(np.concatenate([self.rows, rows]), np.concatenate([self.cols, cols]), n)
-
-    def assemble(self, values):
-        """The full CSR matrix from the values at the upper-triangle pairs; zeros are kept."""
-        K = sparse.csr_matrix((values[self.mirror], self.indices, self.indptr), shape=(self.n, self.n))
-        K.has_canonical_format = True  # sorted, no duplicates: by construction
-        return K
+    if isinstance(x, list):
+        return client.scatter([x], workers=workers, broadcast=True, direct=True, hash=False)[0]
+    return client.scatter(x, workers=workers, broadcast=True, direct=True, hash=False)
 
 
 ##########################################################################
 ###################### GP2Scale: the state ###############################
 ##########################################################################
 class GP2Scale:
-    """How gp2Scale computes K, and all the state that takes.
+    """How gp2Scale computes K by blocks or row strips over a dask client, and the state that takes.
 
-    Created by :py:class:`gpnova.gp_prior.GPprior` when ``gp2Scale=True``; the prior hands it
-    every covariance it needs and otherwise knows nothing about gp2Scale. Two modes:
+    Created by :py:class:`gpnova.gp_prior.GPprior` when ``gp2Scale=True`` and the kernel is a
+    plain kernel function (a :py:class:`gpnova.kernels.SparseKernel` uses its mask instead,
+    :py:mod:`gpnova.mask`). The prior hands it the covariances with the data -- the prior,
+    the posterior's cross-covariance, an append -- which go through
+    :py:func:`distributed_covariance` from a persistent scatter of x_data
+    (``x_data_scatter_future``); prediction points are evaluated by the prior directly.
 
-    * **Without the mask** (``gp2Scale_mask=False``): any kernel, distributed over the dask
-      client by block or row strip (:py:func:`distributed_covariance`), from a persistent
-      scatter of x_data (``x_data_scatter_future``). Prediction points are evaluated by the
-      prior directly; only the data cross-covariance goes through here.
-    * **With the mask**: a :py:class:`gpnova.kernels.SparseKernel`, evaluated only on the mask
-      built from its support -- on the host, or by parts of the pair array on the client
-      (:py:func:`distributed_mask_values`). All covariances go through here, prediction
-      points included (``covariances``), and an append computes only the new pairs.
-
-    Everything it reads from the GP goes through the properties at the top; the kernel is
-    the prior's, and a mask radius change replaces it there.
+    Everything it reads from the GP goes through the properties at the top.
     """
 
-    def __init__(self, prior, batch_size=10000, distribution="blockwise", mask=False):
+    def __init__(self, prior, batch_size=10000, distribution="blockwise"):
         assert distribution in _DISTRIBUTIONS, "gp2Scale_distribution must be `blockwise` or `rowwise`"
         self.prior = prior
         self.batch_size = batch_size
         self.distribution = distribution
-        self.uses_mask = mask
-        self.mask = None  # built lazily for the current x_data, dropped when x_data changes
-        # with a client: (scattered x, scattered parts, their ranges), made with the mask and dropped with it
-        self._mask_futures = None
-        self.x_data_scatter_future = None  # the persistent scatter of x_data, without the mask
-        if mask:
-            from .kernels import SparseKernel
-            if not isinstance(self.kernel, SparseKernel):
-                raise TypeError("gp2Scale_mask=True needs the kernel_function to be a gpnova.SparseKernel: a paired "
-                                "kernel together with its worst-case support (a support radius or a support "
-                                "function), from which the mask is built.")
-            if not self.kernel.has_support:
-                raise ValueError("gp2Scale_mask=True needs a SparseKernel with a support: give it a support_radius "
-                                 "(a number, one per dimension, or a function of the points) or a support function. "
-                                 "It is the worst case, the largest support at any hyperparameters the GP will be "
-                                 "evaluated at.")
-        elif self.client is not None:
+        self.x_data_scatter_future = None  # the persistent scatter of x_data
+        if self.client is not None:
             self.x_data_scatter_future = self._scatter(self.x_data)
 
     ##############################################################
@@ -648,10 +503,6 @@ class GP2Scale:
     @property
     def kernel(self):
         return self.prior.kernel
-
-    @kernel.setter
-    def kernel(self, value):
-        self.prior.kernel = value
 
     @property
     def k_n_params(self):
@@ -675,7 +526,6 @@ class GP2Scale:
     ##############################################################
     def prior_covariance(self, x, hyperparameters):
         """K = k(x, x) for the current x_data."""
-        if self.uses_mask: return self._mask_covariance(x, hyperparameters)
         # Every caller hands over the current training set, so the persistent scatter is the
         # right one to slice -- but only reuse it when the lengths agree, in case a caller ever
         # does otherwise. len(), not np.shape(): a non-Euclidean point is an arbitrary object.
@@ -686,31 +536,14 @@ class GP2Scale:
     def data_cross_covariance(self, x_pred, hyperparameters):
         """k(x_data, x_pred) for the posterior, sparse: no (N x n_pred) dense array.
 
-        Without the mask it goes through the same distributed assembler as the prior, which
-        decides for itself whether the shape is worth distributing (it was once gated on
-        len(x_data) > batch_size, a row count, true for any real dataset however few columns
-        are asked for)."""
-        if self.uses_mask:
-            self._check_mask_radius(hyperparameters)
-            return self._support_covariances(self.x_data, x_pred, hyperparameters, tree1=self._data_support_tree())
+        It goes through the same distributed assembler as the prior, which decides for itself
+        whether the shape is worth distributing (it was once gated on len(x_data) > batch_size,
+        a row count, true for any real dataset however few columns are asked for)."""
         return self._distributed_covariance(self.x_data, x_pred, hyperparameters,
                                             x1_future=self.x_data_scatter_future)
 
-    def covariances(self, x1, x2, hyperparameters):
-        """With the mask, k(x1, x2) for any other point sets (prediction points, an append's
-        blocks): the pairs from the support, then the paired kernel. A one-off; nothing is cached."""
-        self._check_mask_radius(hyperparameters)
-        return self._support_covariances(x1, x2, hyperparameters)
-
-    def _support_covariances(self, x1, x2, hyperparameters, tree1=None):
-        i, j = self.kernel.pairs(x1, x2, tree1=tree1)
-        v = self.kernel.evaluate(x1, x2, i, j, hyperparameters, self.args)
-        S = sparse.csr_matrix((v, (i, j)), shape=(len(x1), len(x2)))
-        return self.kernel.with_low_rank(S, x1, x2, hyperparameters)
-
     def append(self, x_old, x_new, hyperparameters):
         """K after x_new was appended to x_old (x_data is already both)."""
-        if self.uses_mask: return self._append_to_mask(x_old, x_new, hyperparameters)
         # The persistent scatter still holds x_old here; it is refreshed to the full data after.
         # The x_new scatter is ours, so it is ours to release.
         x_new_future = self._scatter(x_new)
@@ -728,135 +561,16 @@ class GP2Scale:
         return stack_augmented_covariance(self.K, B, D)
 
     def data_replaced(self):
-        """x_data was replaced, not appended to: a new scatter, and no mask until the next K."""
-        self.mask, self._mask_futures = None, None
-        if not self.uses_mask:
-            self.x_data_scatter_future = self._scatter(self.x_data)
-
-    def update_bounds(self, bounds):
-        """New hyperparameter bounds for training: gpNova's default kernel takes its support
-        radius from them, so its mask is rebuilt when they change. A user's SparseKernel states
-        its own worst case, and bounds do not touch it."""
-        idx = getattr(self.kernel, "radius_hyperparameters", None)
-        if not self.uses_mask or idx is None: return
-        radius = np.asarray(bounds, dtype=float)[idx, 1]
-        if not np.array_equal(radius, self.kernel.support_radius):
-            self._set_mask_radius(radius)
+        """x_data was replaced, not appended to: a new scatter."""
+        self.x_data_scatter_future = self._scatter(self.x_data)
 
     ##############################################################
-    def _check_mask_radius(self, hyperparameters):
-        """gpNova's default kernel: hyperparameters beyond the radius the mask was built for
-        (set_hyperparameters, a posterior call with explicit ones) would lose covariance
-        entries, so the mask is rebuilt for a radius covering them."""
-        idx = self.kernel.radius_hyperparameters
-        if idx is None: return
-        radius = self.kernel.support_radius
-        h = np.asarray(hyperparameters, dtype=float)[idx]
-        if np.any(h > radius):
-            warnings.warn(f"The length scales {h} exceed the support radius {radius} the gp2Scale mask was built "
-                          f"for (the upper hyperparameter bounds). The mask is rebuilt for the larger radius.")
-            self._set_mask_radius(np.maximum(h, radius))
-
-    def _data_support_tree(self):
-        """The KD-tree of x_data for the posterior's pairs, kept on the mask (see Mask), or None
-        without a mask for the current data (it is rebuilt with the next K) or without a radius.
-        Without it every posterior call built a tree of all the data: the posterior mean at 2000
-        points took 10-14 s at 18.8 million data points, now 0.09 s after the first call."""
-        mask = self.mask
-        if mask is None or mask.n != len(self.x_data): return None
-        if mask.support_tree is None: mask.support_tree = self.kernel.support_tree(self.x_data)
-        return mask.support_tree
-
-    def _set_mask_radius(self, radius):
-        logger.debug("gp2Scale mask: new support radius {}, mask rebuilt", radius)
-        self.kernel = self.kernel.with_radius(radius)
-        self.mask = None
-
-    def _mask_covariance(self, x, hyperparameters):
-        """K on the mask: the paired kernel at the mask's upper-triangle pairs, mirrored into
-        the CSR structure computed once with the mask. Every caller passes the current x_data.
-
-        With a dask client and more pairs than one part holds (batch_size), the pairs are
-        cut into parts, scattered with x once per mask and kept on the workers; each evaluation
-        sends only the hyperparameters. Otherwise the host computes them."""
-        self._check_mask_radius(hyperparameters)
-        if self.mask is None or self.mask.n != len(x):
-            # dropping the old futures releases them (overwrite, as for x_data_scatter_future)
-            self.mask, self._mask_futures = Mask(*self.kernel.pairs(x), len(x)), None
-            logger.debug("gp2Scale mask built: {} points, {} stored entries ({:.1f} per row)",
-                         len(x), self.mask.nnz, self.mask.nnz / max(len(x), 1))
-        rows, cols = self.mask.rows, self.mask.cols
-        if self.client is not None and len(rows) > self.batch_size:
-            if self._mask_futures is None:
-                part_ranges, parts = mask_parts(rows, cols, self.batch_size)
-                # a list scatters element-wise: the parts are spread over the workers, x is broadcast
-                part_futures = self.client.scatter(parts, workers=self.compute_workers, hash=False)
-                self._mask_futures = (self._scatter(x), part_futures, part_ranges)
-            v = distributed_mask_values(self.client, self.kernel, hyperparameters, *self._mask_futures,
-                                        args=self.args)
-        else:
-            v = self.kernel.evaluate(x, x, rows, cols, hyperparameters, self.args)
-        # with features, the far field is added: SparsePlusLowRank (SPARKLE), the mask its sparse part
-        return self.kernel.with_low_rank(self.mask.assemble(v), x, x, hyperparameters)
-
-    def _append_to_mask(self, x_old, x_new, hyperparameters):
-        """K after an append: only the new covariances are computed, those between old and new
-        points and among the new points; the old values are read back from the current K. The
-        mask is extended by the new pairs (its CSR structure is re-sorted, without kernel values).
-
-        Everything is recomputed instead when K is not on the current mask (the mask was rebuilt
-        for a new radius since K was computed), or when the new pairs exceed one part (batch_size)
-        with a client, so that a large append is distributed like a new mask."""
-        self._check_mask_radius(hyperparameters)
-        mask, n_old = self.mask, len(x_old)
-        K = self.K.sparse if isinstance(self.K, SparsePlusLowRank) else self.K
-        if mask is None or mask.n != n_old or not mask.holds(K):
-            self.mask = None
-            return self._mask_covariance(self.x_data, hyperparameters)
-        i1, j1 = self.kernel.pairs(x_old, x_new)
-        i2, j2 = self.kernel.pairs(x_new)
-        if self.client is not None and len(i1) + len(i2) > self.batch_size:
-            self.mask = None
-            return self._mask_covariance(self.x_data, hyperparameters)
-        values = np.concatenate([mask.upper_values(K),
-                                 self.kernel.evaluate(x_old, x_new, i1, j1, hyperparameters, self.args),
-                                 self.kernel.evaluate(x_new, x_new, i2, j2, hyperparameters, self.args)])
-        self.mask = mask.extended(np.concatenate([i1, i2 + n_old]), np.concatenate([j1, j2]) + n_old,
-                                  n_old + len(x_new))
-        self._mask_futures = None  # the parts are cut from the new pair list when next distributed
-        logger.debug("gp2Scale mask extended by {} pairs for {} new points", len(i1) + len(i2), len(x_new))
-        S = self.mask.assemble(values)
-        if not isinstance(self.K, SparsePlusLowRank): return S
-        # the far field's factor for the old points is unchanged: append the new points' features
-        return SparsePlusLowRank(S, LowRank(np.vstack([self.K.low_rank.left,
-                                                       self.kernel._factor(x_new, hyperparameters)])))
-
     def _scatter(self, x):
-        """Broadcast a point set to the compute workers, under a key of its own.
-
-        ``hash=False`` is what makes the key unique.  By default dask keys scattered data
-        by a hash of its content, so scattering the same array twice -- a new GP on the
-        same data, a second prediction at the same points, a re-scatter after an append
-        that did not change x -- lands on one key.  The first copy's release then
-        schedules a ``_dec_ref`` that races the second scatter inside the scheduler, and
-        the tasks depending on it come back as ``KeyError`` or ``CancelledError``.  A
-        unique key per scatter removes the collision at its source; the only thing given
-        up is a de-duplication we never wanted, since each copy is released with the
-        object that made it.
-        """
-        # A non-Euclidean point set is a plain list, and dask scatters a list
-        # *element-wise*, handing back a list of futures rather than one future for the
-        # whole set. Wrapping it in a single-element list and taking that one future
-        # keeps the point set together, which is what the workers slice.
-        if isinstance(x, list):
-            return self.client.scatter([x], workers=self.compute_workers, broadcast=True,
-                                       direct=True, hash=False)[0]
-        return self.client.scatter(x, workers=self.compute_workers, broadcast=True,
-                                   direct=True, hash=False)
+        return scatter(self.client, x, self.compute_workers)
 
     def _distributed_covariance(self, x1, x2, hyperparameters, symmetric=False,
                                 x1_future=None, x2_future=None):
-        """The single distributed kernel evaluation without the mask: prior, append and posterior.
+        """The single distributed kernel evaluation: prior, append and posterior.
 
         Owns nothing but scatter lifetime: a future passed in belongs to the caller and is
         left alone (this is how the persistent ``x_data_scatter_future`` survives), while
@@ -901,8 +615,7 @@ class GP2Scale:
             if own2: x2_future.release()
 
     def __getstate__(self):
-        # no futures (they belong to a client) and no mask (as large as K; rebuilt on first use,
-        # and with it its support tree)
+        # no futures: they belong to a client
         state = dict(self.__dict__)
-        state.update(mask=None, _mask_futures=None, x_data_scatter_future=None)
+        state.update(x_data_scatter_future=None)
         return state

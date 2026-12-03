@@ -2,6 +2,20 @@
 
 *Design note, November 30, 2026; revised December 1, 2026 (the mask: built by gpNova from a `SparseKernel`'s support, kernel values only at the mask's entries, K stored in full, the `gp2Scale` flag redefined). Status: decided; §5 (LowRank), the sparse return type and the mask (§4; 2026-12-01), on the host and on Dask, implemented; SPARKLE (§6) not yet. Roadmap: §3.2.1, §3.3.1–3.3.5.*
 
+> **Revision, December 2, 2026: kernel classes declare the structure.** Decision 1 is refined: a plain kernel
+> function returns a dense or sparse matrix, and every other structure comes from a kernel class -- `SparseKernel`
+> (sparse, full rank, always on its mask), `LowRankKernel(basis_functions, basis_functions_grad)`,
+> `SparsePlusLowRankKernel(SparseKernel, LowRankKernel)` and `KroneckerKernel(input_kernel, output_factors, ...)`.
+> A plain function returning a `LowRank`, a `SparsePlusLowRank` or a list raises. `gp2Scale_mask` and
+> `SparseKernel(features=...)` are gone: a `SparseKernel` always means the mask, and `gp2Scale` (with a client)
+> decides only whether it is distributed (decision 2 and 6 below are superseded on that point). The mask lives in a
+> per-GP `gpnova.mask.MaskedCovariance` that the stateless kernel creates (`bind`). The classes own their
+> gradients; `kernel_function_grad` is for plain functions only. The default kernel under gp2Scale stays the
+> block Wendland kernel, with a warning pointing to `wendland_sparse_kernel`. Why: one comprehensible rule for
+> users ("a sparse K is full rank; low rank is its own class"), the structure known at construction, PSD by
+> construction for low rank, and a simpler GP core. The sections below describe the earlier API where they
+> mention `gp2Scale_mask` or `features`.
+
 ## 1. Decisions
 
 1. **The kernel's return type selects the linear algebra** (decided 2026-11-30). gpNova does not guess a structure from values, and `linalg_mode` only chooses among solvers for the structure the kernel declares. Kronecker mode already works this way: a list of factors selects it.

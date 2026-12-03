@@ -5774,13 +5774,41 @@ def _kron_factors_grad_per_direction(x1, x2, h, direction):
     return derivatives
 
 
-def _kron_factors_grad(x1, x2, h):
-    return [_kron_factors_grad_per_direction(x1, x2, h, i) for i in range(len(h))]
+def _kron_input(x1, x2, h):
+    return _kron_factors(x1, x2, h)[0]
 
 
-def _kron_kernel_one_output_factor(x1, x2, h):
-    Kx, F1, F2 = _kron_factors(x1, x2, h)
-    return [Kx, np.kron(F1, F2)]
+def _kron_axis(k, h):
+    o = np.arange(_KRON_OUT[k], dtype=float)
+    return np.exp(-np.subtract.outer(o, o) ** 2 / h[3 + k] ** 2)
+
+
+def _kron_rows(h): return _kron_axis(0, h)
+
+
+def _kron_cols(h): return _kron_axis(1, h)
+
+
+def _kron_both_axes(h): return np.kron(_kron_rows(h), _kron_cols(h))
+
+
+def _kron_input_grad(x1, x2, h, direction):
+    return _kron_factors_grad_per_direction(x1, x2, h, direction)[0]
+
+
+def _kron_rows_grad(h, direction):
+    return _kron_factors_grad_per_direction(np.zeros((1, 2)), np.zeros((1, 2)), h, direction)[1]
+
+
+def _kron_cols_grad(h, direction):
+    return _kron_factors_grad_per_direction(np.zeros((1, 2)), np.zeros((1, 2)), h, direction)[2]
+
+
+# the test kernel as a KroneckerKernel: two output factors, or their product as one; and with gradients
+_KRON_KERNEL = KroneckerKernel(_kron_input, [_kron_rows, _kron_cols])
+_KRON_KERNEL_ONE_FACTOR = KroneckerKernel(_kron_input, [_kron_both_axes])
+_KRON_KERNEL_WITH_GRADIENTS = KroneckerKernel(_kron_input, [_kron_rows, _kron_cols], input_kernel_grad=_kron_input_grad,
+                                              output_factor_grads=[_kron_rows_grad, _kron_cols_grad])
 
 
 def _kron_cartesian_kernel(x1, x2, h):
@@ -5844,7 +5872,7 @@ def test_kronecker_mode_matches_the_cartesian_gp():
                      prior_mean_function=_kron_cartesian_mean, multi_task_mode="cartesian")
         cart_fn_econ = GP(x, y, h, kernel_function=_kron_cartesian_kernel, noise_function=_kron_noise,
                           prior_mean_function=_kron_cartesian_mean, gradient_per_direction=True, multi_task_mode="cartesian")
-    for kernel in (_kron_factors, _kron_kernel_one_output_factor):
+    for kernel in (_KRON_KERNEL, _KRON_KERNEL_ONE_FACTOR):
         kron = GP(x, y, h, noise_variances=noise, kernel_function=kernel, multi_task_mode="kronecker")
         assert kron.kv.mode == "kronecker" and kron.y_data.shape == (30, 12)
         # the default mean: each output's average, one column per output
@@ -5888,7 +5916,7 @@ def test_kronecker_mode_matches_the_cartesian_gp():
         assert np.isclose(kron.rmse(x, y), cart.rmse(x, y), rtol=1e-12)
     # a noise function and a mean function, with their finite-difference gradients
     for gradient_per_direction, reference in ((False, cart_fn), (True, cart_fn_econ)):
-        kron = GP(x, y, h, kernel_function=_kron_factors, noise_function=_kron_noise,
+        kron = GP(x, y, h, kernel_function=_KRON_KERNEL, noise_function=_kron_noise,
                   prior_mean_function=_kron_mean, gradient_per_direction=gradient_per_direction, multi_task_mode="kronecker")
         assert np.isclose(kron.log_likelihood(h * 0.9), reference.log_likelihood(h * 0.9), rtol=1e-12)
         assert np.allclose(kron.neg_log_likelihood_gradient(h * 0.9), reference.neg_log_likelihood_gradient(h * 0.9),
@@ -5904,21 +5932,24 @@ def test_kronecker_mode_matches_the_cartesian_gp():
 
 
 def test_kronecker_mode_uses_an_analytic_kernel_gradient():
-    """A kernel_function_grad returning factor derivatives replaces the finite differences."""
+    """A KroneckerKernel's factor gradients replace the finite differences, factor by factor."""
     import pickle
     x, y, noise = _kron_data()
     h = np.array([1.3, 0.4, 0.6, 1.5, 2.0])
-    finite_differences = GP(x, y, h, noise_variances=noise, kernel_function=_kron_factors, multi_task_mode="kronecker")
+    finite_differences = GP(x, y, h, noise_variances=noise, kernel_function=_KRON_KERNEL, multi_task_mode="kronecker")
     reference = finite_differences.neg_log_likelihood_gradient(h * 1.1)
-    for gradient_per_direction, grad in ((False, _kron_factors_grad), (True, _kron_factors_grad_per_direction)):
-        gp = GP(x, y, h, noise_variances=noise, kernel_function=_kron_factors, kernel_function_grad=grad,
-                gradient_per_direction=gradient_per_direction, multi_task_mode="kronecker")
-        assert gp.prior.user_kernel_grad
+    # all gradients given, or only the input factor's (the output factors by differences)
+    partial = KroneckerKernel(_kron_input, [_kron_rows, _kron_cols], input_kernel_grad=_kron_input_grad,
+                              output_factor_grads=[None, _kron_cols_grad])
+    for kernel in (_KRON_KERNEL_WITH_GRADIENTS, partial):
+        gp = GP(x, y, h, noise_variances=noise, kernel_function=kernel, multi_task_mode="kronecker")
         assert np.allclose(gp.neg_log_likelihood_gradient(h * 1.1), reference, rtol=1e-5, atol=1e-4)
         fd, analytic = gp.test_log_likelihood_gradient(h * 1.1)
         assert np.allclose(fd, analytic, rtol=1e-4, atol=1e-3)
+    derivatives = _KRON_KERNEL_WITH_GRADIENTS.factor_derivatives(x, h, 3)
+    assert derivatives[0] is None and derivatives[2] is None and derivatives[1].shape == (4, 4)
     gp.train(hyperparameter_bounds=np.array([[0.1, 10.]] * 5), max_iter=20, n_restarts=1)
-    assert pickle.loads(pickle.dumps(gp)).prior.user_kernel_grad
+    assert pickle.loads(pickle.dumps(gp)).log_likelihood() == gp.log_likelihood()
 
 
 def test_kronecker_mode_flat_default_kernel_training_data_and_pickling():
@@ -5994,7 +6025,7 @@ def test_kronecker_mode_default_coregionalization_kernel():
     assert not any("flattened output" in str(w.message) for w in caught)
     kernel = gp.prior.kernel
     assert isinstance(kernel, CoregionalizationKernel) and kernel.rank == 1
-    assert len(gp.hyperparameters) == kernel.n_hyperparameters(2) == 2 + 2 * 12
+    assert len(gp.hyperparameters) == kernel.n_hyperparameters == 2 + 2 * 12
     # the same model as the Cartesian GP with that kernel written out on [x, task] points
     def cartesian(x1, x2, h):
         K_x, B = kernel(x1[:, :-1], x2[:, :-1], h)
@@ -6029,7 +6060,7 @@ def test_kronecker_mode_default_coregionalization_kernel():
     assert gp.log_likelihood() > before
     assert pickle.loads(pickle.dumps(gp)).log_likelihood() == gp.log_likelihood()
     # passed explicitly, with its own defaults
-    explicit = CoregionalizationKernel(12, rank=3)
+    explicit = CoregionalizationKernel(12, 2, rank=3)
     gp3 = GP(x, y, explicit.default_hyperparameters(x, y), kernel_function=explicit, multi_task_mode="kronecker",
              noise_variances=noise)
     assert gp3._get_default_hyperparameter_bounds().shape == (2 + 4 * 12, 2)
@@ -6059,7 +6090,7 @@ def test_kronecker_mode_rejects_what_it_cannot_do():
             raise AssertionError(f"expected {error.__name__} with {match!r}")
 
     def kron(**kwargs):
-        kwargs.setdefault("kernel_function", _kron_factors)
+        kwargs.setdefault("kernel_function", _KRON_KERNEL)
         return GP(x, kwargs.pop("y", y), h, multi_task_mode="kronecker", **kwargs)
     # the noise is one positive variance per input: no matrix, no per-output array
     raises(ValueError, "vector of variances", kron, noise_function=lambda x, h: np.eye(len(x)) * 0.01)
@@ -6069,11 +6100,32 @@ def test_kronecker_mode_rejects_what_it_cannot_do():
     bad_y[2, 3] = np.nan
     raises(ValueError, "full grid", kron, y=bad_y)
     raises(ValueError, "cannot be combined", GP, x, y, h, multi_task_mode="kronecker", gp2Scale=True)
+    # Kronecker mode and a KroneckerKernel go together
+    raises(ValueError, "needs a gpnova.kernels.KroneckerKernel", kron, kernel_function=_kron_cartesian_kernel)
+    raises(ValueError, "A KroneckerKernel needs multi_task_mode='kronecker'", GP, x, y, h, noise_variances=noise,
+           kernel_function=_KRON_KERNEL)
+    raises(ValueError, "kernel_function_grad is for plain kernel functions", kron,
+           kernel_function_grad=lambda x1, x2, h: None)
     # malformed kernels and means
-    raises(ValueError, "must return a list", kron, kernel_function=lambda x1, x2, h: _kron_factors(x1, x2, h)[0])
-    raises(ValueError, "input factor", kron, kernel_function=lambda x1, x2, h: [np.eye(3)] + _kron_factors(x1, x2, h)[1:])
-    raises(ValueError, "square", kron, kernel_function=lambda x1, x2, h: _kron_factors(x1, x2, h)[:2] + [np.ones((3, 2))])
-    raises(ValueError, "product 4", kron, kernel_function=lambda x1, x2, h: _kron_factors(x1, x2, h)[:2])
+    raises(TypeError, "callable input_kernel", KroneckerKernel, None, [_kron_rows])
+    raises(TypeError, "list of output factors", KroneckerKernel, _kron_input, _kron_rows)
+    raises(ValueError, "at least one output factor", KroneckerKernel, _kron_input, [])
+    raises(ValueError, "square matrix", KroneckerKernel, _kron_input, [np.ones((3, 2))])
+    raises(TypeError, "input_kernel_grad must be a function", KroneckerKernel, _kron_input, [_kron_rows],
+           input_kernel_grad=1.0)
+    raises(ValueError, "one entry per output factor", KroneckerKernel, _kron_input, [_kron_rows], output_factor_grads=[])
+    raises(TypeError, "(x1, x2, hyperparameters) or", KroneckerKernel, lambda x1, x2: x1, [_kron_rows])
+    raises(ValueError, "input factor", kron, kernel_function=KroneckerKernel(lambda x1, x2, h: np.eye(3), [_kron_rows, _kron_cols]))
+    raises(ValueError, "square", kron, kernel_function=KroneckerKernel(_kron_input, [_kron_rows, lambda h: np.ones((3, 2))]))
+    raises(ValueError, "product 4", kron, kernel_function=KroneckerKernel(_kron_input, [_kron_rows]))
+    # a fixed output factor, and an input kernel that takes args
+    fixed = kron(kernel_function=KroneckerKernel(lambda x1, x2, h, args: _kron_input(x1, x2, h),
+                                                 [_kron_rows, _kron_cols(h)]))
+    assert np.isclose(fixed.log_likelihood(), kron().log_likelihood(), rtol=1e-12)
+    # a fixed factor has no derivative: only K_x's and F_1's hyperparameters move the likelihood
+    assert np.allclose(fixed.neg_log_likelihood_gradient(), kron().neg_log_likelihood_gradient() * [1, 1, 1, 1, 0],
+                       rtol=1e-5, atol=1e-4)
+    assert "1 output factor" in repr(KroneckerKernel(_kron_input, [_kron_rows]))
     raises(ValueError, "Kronecker mode: the mean function receives the inputs only", kron,
            prior_mean_function=lambda x, h: np.zeros((len(x), 5)))
     # a 1-d mean is shared by all outputs
@@ -6089,11 +6141,6 @@ def test_kronecker_mode_rejects_what_it_cannot_do():
         gp = kron(linalg_mode="Chol")
     assert any("linalg_mode='Chol' is ignored" in str(w.message) for w in caught)
     assert gp.kv.mode == "kronecker"
-    # a kernel gradient must return one factor list per hyperparameter
-    for gradient_per_direction, grad in ((False, lambda x1, x2, h: [None] * 5),
-                                         (True, lambda x1, x2, h, direction: [None, None])):
-        bad = kron(kernel_function_grad=grad, gradient_per_direction=gradient_per_direction)
-        raises(ValueError, "list of 3 factor derivatives", bad.neg_log_likelihood_gradient)
     xp = x[:2]
     raises(ValueError, "selects outputs by index", gp.posterior_mean, xp, x_out=np.array([0.5]))
     raises(ValueError, "selects outputs by index", gp.posterior_covariance, xp, x_out=np.array([12]))
@@ -6110,12 +6157,19 @@ def test_kronecker_mode_rejects_what_it_cannot_do():
     assert any("Negative variances" in str(w.message) for w in caught) and np.all(v >= 0.0)
 
 
-def _kron_word_kernel(x1, x2, h):
-    """[K_x, F] on strings: a squared exponential in word length, and one over 6 outputs."""
+def _kron_word_input(x1, x2, h):
+    """K_x on strings: a squared exponential in word length."""
     l1 = np.array([len(w) for w in x1], dtype=float)
     l2 = np.array([len(w) for w in x2], dtype=float)
+    return h[0] * np.exp(-np.subtract.outer(l1, l2) ** 2 / h[1])
+
+
+def _kron_word_outputs(h):
     o = np.arange(6, dtype=float)
-    return [h[0] * np.exp(-np.subtract.outer(l1, l2) ** 2 / h[1]), np.exp(-np.subtract.outer(o, o) ** 2 / h[2])]
+    return np.exp(-np.subtract.outer(o, o) ** 2 / h[2])
+
+
+_kron_word_kernel = KroneckerKernel(_kron_word_input, [_kron_word_outputs])
 
 
 def _kron_word_cartesian_kernel(x1, x2, h):
@@ -8297,7 +8351,7 @@ def test_scores_of_all_multi_task_modes_are_the_cartesian_gps():
     xp_k = np.random.default_rng(2).random((5, 2))
     yp_k = np.sin(3 * xp_k[:, :1]) + 0.1 * np.arange(12)[None, :]
     h_k = np.array([1.3, 0.4, 0.6, 1.5, 2.0, 0.02, 0.3])
-    kron = GP(x_k, y_k, h_k, noise_variances=noise_k, kernel_function=_kron_factors, multi_task_mode="kronecker")
+    kron = GP(x_k, y_k, h_k, noise_variances=noise_k, kernel_function=_KRON_KERNEL, multi_task_mode="kronecker")
     cart_kron = GP(x_k, y_k, h_k, noise_variances=np.tile(noise_k[:, None], (1, 12)),
                    kernel_function=_kron_cartesian_kernel, multi_task_mode="cartesian")
 
@@ -9007,9 +9061,9 @@ def test_low_rank_kernel_gp_equals_the_dense_gp():
 
 
 def test_low_rank_kernel_gradient_sources_agree():
-    """The kernel's own gradient, central differences of the factor, a user gradient in factor,
-    dense or sparse form, per direction or all at once: one answer."""
-    from gpnova import LowRank
+    """The basis functions' analytic derivative, a user's basis_functions_grad, and central
+    differences of the basis functions: one answer, against the dense kernel."""
+    from gpnova import LowRank, LowRankKernel
     from gpnova.kernels import FourierKernel
     x, y, _ = _low_rank_problem(n=120, outputs=2)
     k = FourierKernel(2, 15, seed=4)
@@ -9026,28 +9080,27 @@ def test_low_rank_kernel_gradient_sources_agree():
             return GP(x, y, h, noise_variances=noise, **kw)
 
         sources = {
-            "kernel.gradient": build(kernel_function=k),
-            "central differences": build(kernel_function=lambda a, b, hh: k(a, b, hh)),
-            "user, LowRank": build(kernel_function=k, kernel_function_grad=lambda a, b, hh: k.gradient(a, b, hh)),
-            "user, per direction": build(kernel_function=k, gradient_per_direction=True,
-                                         kernel_function_grad=lambda a, b, hh, d: k.gradient(a, b, hh, d)),
-            "user, dense and sparse": build(kernel_function=k, kernel_function_grad=lambda a, b, hh: [
-                dkg(a, b, hh)[0], sparse.csr_matrix(dkg(a, b, hh)[1]), k.gradient(a, b, hh, 2), None]),
+            "FourierKernel": build(kernel_function=k),
+            "FourierKernel, gradient_per_direction": build(kernel_function=k, gradient_per_direction=True),
+            "central differences": build(kernel_function=LowRankKernel(k.basis_functions)),
+            "user basis_functions_grad": build(kernel_function=LowRankKernel(k.basis_functions, k.basis_functions_grad)),
         }
     for name, gp in sources.items():
         assert isinstance(gp.K, LowRank), name
         assert np.allclose(gp.marginal_likelihood.neg_log_likelihood_gradient(), expected, rtol=1e-6), name
         assert np.allclose(gp.marginal_likelihood.neg_log_likelihood_gradient(component=1), expected_1, rtol=1e-6), name
-    # central differences skip a hyperparameter the kernel does not depend on, one at a time or all
+    # central differences skip a hyperparameter the basis functions do not depend on, one at a time or all
     fd = sources["central differences"].prior
     assert fd.low_rank_dk_dh(x, h, 3) is None
-    every = fd.low_rank_dk_dh(x, h)
+    every = fd.kernel.gradient(x, x, h)
     assert len(every) == 4 and every[3] is None
     assert np.allclose(every[1].toarray(), dkg(x, x, h)[1], rtol=1e-5, atol=1e-7)
-
+    # between two point sets, dK = dPhi(x1) Phi(x2)^T + Phi(x1) dPhi(x2)^T
+    xp = x[:7] + 0.01
+    assert np.allclose(k.gradient(x, xp, h, 1).toarray(), dkg(x, xp, h)[1], rtol=1e-6, atol=1e-9)
 
 def test_low_rank_kernel_rejections():
-    from gpnova import LowRank
+    from gpnova import LowRank, LowRankKernel, SparsePlusLowRank
     from gpnova.kernels import FourierKernel
     from gpnova.gp_lin_alg import calculate_low_rank_factorization, LowRankPlusDiagonal
     from gpnova.gp2Scale import block_to_coo, _as_csr
@@ -9062,23 +9115,44 @@ def test_low_rank_kernel_rejections():
         GP(x, y, h, noise_variances=noise, kernel_function=k, linalg_mode="low_rank_7")
     assert gp.kv.mode == "low_rank"
     assert sum("selects the low-rank mode" in str(w.message) for w in caught) == 1
-
-    # the structure is fixed by the first evaluation
-    def switching(a, b, hh):
-        return k(a, b, hh) if hh[0] < 2 else k(a, b, hh).toarray()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        gp = GP(x, y, h, noise_variances=noise, kernel_function=switching)
-    with pytest.raises(Exception, match="same structure every time"):
-        gp.log_likelihood(np.array([3.0, 0.3, 0.3]))
+    # a structure comes from a kernel class: a plain function returning one raises, naming the class
+    phi = k.basis_functions(x, h)
+    for returned, cls in ((lambda a, b, hh: k(a, b, hh), "LowRankKernel"),
+                          (lambda a, b, hh: SparsePlusLowRank(sparse.eye(len(a), len(b), format="csr"), k(a, b, hh)),
+                           "SparsePlusLowRankKernel"),
+                          (lambda a, b, hh: [np.eye(len(a))], "KroneckerKernel")):
+        with pytest.raises(ValueError, match=cls):
+            GP(x, y, h, noise_variances=noise, kernel_function=returned)
+    # a kernel class takes its own gradient, and a LowRankKernel needs no gp2Scale
+    with pytest.raises(ValueError, match="kernel_function_grad is for plain kernel functions"):
+        GP(x, y, h, noise_variances=noise, kernel_function=k, kernel_function_grad=lambda a, b, hh: None)
+    with pytest.raises(ValueError, match="nothing for gp2Scale to distribute"):
+        GP(x, y, h, noise_variances=noise, kernel_function=k, gp2Scale=True)
+    # malformed basis functions
+    with pytest.raises(TypeError, match="callable basis_functions"):
+        LowRankKernel(None)
+    with pytest.raises(TypeError, match="takes \\(x, hyperparameters\\)"):
+        LowRankKernel(lambda x: x)
+    with pytest.raises(TypeError, match="basis_functions_grad must be a function"):
+        LowRankKernel(k.basis_functions, 1.0)
+    with pytest.raises(ValueError, match="shape \\(len\\(x\\), r\\)"):
+        LowRankKernel(lambda z, hh: np.ones(len(z))).basis(x, h)
+    # basis functions with args, and a gradient saying "does not depend on it"
+    with_args = LowRankKernel(lambda z, hh, args: args["scale"] * k.basis_functions(z, hh),
+                              lambda z, hh, d: None)
+    gp_args = GP(x, y, h, noise_variances=noise, kernel_function=with_args, args={"scale": 1.0})
+    assert np.isclose(gp_args.log_likelihood(), gp.log_likelihood(), rtol=1e-12)
+    assert np.all(gp_args.marginal_likelihood.neg_log_likelihood_gradient() == 0.0)
+    assert repr(LowRankKernel(k.basis_functions)).startswith("LowRankKernel(") and "n_frequencies=10" in repr(k)
     # K of the data must be symmetric in its factors
-    phi = k.features(x, h)
     with pytest.raises(ValueError, match="same factor on both sides"):
         calculate_low_rank_factorization(LowRank(phi, 2 * phi), noise, 1)
     # gp2Scale assembles a sparse K and refuses a LowRank block, in both of its paths
     for assemble in (lambda m: block_to_coo(m, np.int32), _as_csr):
-        with pytest.raises(ValueError, match="gp2Scale does not support kernels returning LowRank"):
+        with pytest.raises(ValueError, match="gp2Scale's blocks cannot be LowRank"):
             assemble(LowRank(phi))
+        with pytest.raises(ValueError, match="gp2Scale's blocks cannot be SparsePlusLowRank"):
+            assemble(SparsePlusLowRank(sparse.eye(len(x), format="csr"), LowRank(phi)))
     # diag((K + D)^-1) in chunks, and L^T (K + D)^-1 L = I - C^-1
     factor = LowRankPlusDiagonal(phi, noise)
     inverse = np.linalg.inv(phi @ phi.T + np.diag(noise))
@@ -9086,27 +9160,29 @@ def test_low_rank_kernel_rejections():
     assert np.allclose(factor.projected_inverse(), phi.T @ inverse @ phi)
     assert factor.projected_inverse() is factor.projected_inverse()
 
-
 def test_low_rank_posterior_with_a_differently_factored_cross_covariance():
-    """A kernel may split k(x_data, x_pred) into factors other than K's own; the posterior then
-    solves for phi(x_data)^T (K+V)^-1 phi(x_data) instead of taking it from the factorization."""
+    """A LowRankKernel subclass may split k(x_data, x_pred) into factors other than K's own; the
+    posterior then solves for phi(x_data)^T (K+V)^-1 phi(x_data) instead of taking it from the
+    factorization."""
     from gpnova import LowRank
     from gpnova.kernels import FourierKernel
     x, y, xp = _low_rank_problem(n=80)
-    k = FourierKernel(2, 12, seed=6)
 
-    def rescaled(a, b, hh):
-        K = k(a, b, hh)
-        return K if b is a else LowRank(2.0 * K.left, K.right / 2.0)
+    class Rescaled(FourierKernel):
+        def __call__(self, a, b, hh, args=None):
+            K = super().__call__(a, b, hh, args)
+            return K if b is a else LowRank(2.0 * K.left, K.right / 2.0)
+    k = Rescaled(2, 12, seed=6)
     h = np.array([1.0, 0.3, 0.25])
     noise = np.full(len(x), 0.01)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gp = GP(x, y, h, noise_variances=noise, kernel_function=rescaled)
-        ref = GP(x, y, h, noise_variances=noise, kernel_function=_dense_twin(k)[0])
+        gp = GP(x, y, h, noise_variances=noise, kernel_function=k)
+        ref = GP(x, y, h, noise_variances=noise, kernel_function=_dense_twin(FourierKernel(2, 12, seed=6))[0])
     for variance_only in (True, False):
         a = gp.posterior_covariance(xp, variance_only=variance_only)["v(x)"]
         assert np.allclose(a, ref.posterior_covariance(xp, variance_only=variance_only)["v(x)"], atol=1e-10)
+
 
 
 # =========================================================================
@@ -9201,10 +9277,10 @@ def test_sparse_lu_factor_needs_and_checks_positive_definiteness():
         calculate_sparse_LU_factor(sparse.csr_matrix(np.zeros((2, 2))))
 
 
-# ---------------------------------------------------------------- gp2Scale_mask and SparseKernel
+# ---------------------------------------------------------------- SparseKernel and its mask
 from gpnova import SparseKernel, distance_support, support_tree
 from gpnova.kernels import wendland_anisotropic_paired, wendland_sparse_kernel, PAIR_CHUNK
-from gpnova.gp2Scale import Mask
+from gpnova.mask import Mask
 from gpnova.gp_prior import GPprior
 
 
@@ -9293,11 +9369,9 @@ def test_sparse_kernel_validates_its_arguments():
     with pytest.raises(ValueError, match="support_radius must be"):
         SparseKernel(_paired_iso_wendland, support_radius=-0.1)
     with pytest.raises(TypeError, match=r"\(x1, x2, hps\)"):
-        SparseKernel(lambda a, b: a)
-    k = SparseKernel(_paired_iso_wendland)
-    assert not k.has_support and "no support" in repr(k)
-    with pytest.raises(ValueError, match="no support"):
-        k.pairs(np.zeros((2, 2)))
+        SparseKernel(lambda a, b: a, support_radius=0.1)
+    with pytest.raises(ValueError, match="needs its worst-case support"):
+        SparseKernel(_paired_iso_wendland)
     assert "support_radius=[0.1 0.2]" in repr(SparseKernel(_paired_iso_wendland, support_radius=[0.1, 0.2]))
     assert "<function>" in repr(SparseKernel(_paired_iso_wendland, support_radius=lambda x: np.ones(len(x))))
     assert "support=" in repr(SparseKernel(_paired_iso_wendland, support=distance_support))
@@ -9324,11 +9398,11 @@ def test_sparse_kernel_support_function_pairs_are_normalized_and_checked():
             SparseKernel(_paired_iso_wendland, support=bad).pairs(x, x[:5])
 
 
-def test_sparse_kernel_without_mask_evaluates_all_pairs_and_drops_zeros():
+def test_sparse_kernel_called_directly_evaluates_all_pairs_and_drops_zeros():
     rng = np.random.default_rng(0)
     x1, x2 = rng.random((30, 2)), rng.random((25, 2))
     h = np.array([1.0, 0.2])
-    k = SparseKernel(lambda a, b, hp, args: args["scale"] * _paired_iso_wendland(a, b, hp))
+    k = SparseKernel(lambda a, b, hp, args: args["scale"] * _paired_iso_wendland(a, b, hp), support_radius=0.2)
     K = k(x1, x2, h, {"scale": 2.0})
     assert sparse.isspmatrix_csr(K) and np.all(K.data != 0)
     assert np.allclose(K.toarray(), 2.0 * _dense_iso_wendland(x1, x2, h))
@@ -9364,20 +9438,29 @@ def _mask_data(n=300, seed=0):
 _MASK_BOUNDS = np.array([[0.1, 10.], [0.01, 0.2], [0.01, 0.3]])
 
 
-def test_gp2scale_mask_default_kernel_equals_the_sparse_gp():
+def _mask_kernel():
+    """The Wendland kernel as a SparseKernel with the length-scale bounds of _MASK_BOUNDS as radius."""
+    return wendland_sparse_kernel(_MASK_BOUNDS[1:, 1])
+
+
+@pytest.mark.parametrize("gp2Scale", [True, False])
+def test_mask_of_the_wendland_sparse_kernel_equals_the_sparse_gp(gp2Scale):
     """The mask at the worst case changes no value: K, likelihood, posterior and an append
-    equal the GP with the same Wendland kernel returning a sparse matrix."""
+    equal the GP with the same Wendland kernel returning a sparse matrix. With or without
+    gp2Scale: without a client the host computes the mask either way."""
+    from gpnova.mask import MaskedCovariance
     x, y, nv = _mask_data()
     h = np.array([1.0, 0.1, 0.15])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gm = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
+        gm = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), gp2Scale=gp2Scale,
                 hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
         gs = GP(x, y, h, noise_variances=nv, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse,
                 linalg_mode="sparseLU")
-    assert gm.dask_client is None and gm.prior.gp2Scale_engine.mask is not None
+    assert gm.dask_client is None and isinstance(gm.prior.covariance_engine, MaskedCovariance)
+    assert gm.prior.covariance_engine.client is None and gm.prior.covariance_engine.mask is not None
     # the mask holds the worst case (radii 0.2, 0.3), the values the current support (0.1, 0.15)
-    assert gm.prior.K.nnz == gm.prior.gp2Scale_engine.mask.nnz > gs.prior.K.nnz
+    assert gm.prior.K.nnz == gm.prior.covariance_engine.mask.nnz > gs.prior.K.nnz
     assert abs(gm.prior.K - gs.prior.K).max() < 1e-14
     assert np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
     xp = np.random.default_rng(5).random((40, 2))
@@ -9386,10 +9469,10 @@ def test_gp2scale_mask_default_kernel_equals_the_sparse_gp():
     xn, yn, nn = _mask_data(20, seed=3)
     gm.update_gp_data(xn, yn, noise_variances_new=nn)
     gs.update_gp_data(xn, yn, noise_variances_new=nn)
-    assert gm.prior.gp2Scale_engine.mask.n == 320 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
+    assert gm.prior.covariance_engine.mask.n == 320 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
     gm.update_gp_data(xn, yn, noise_variances_new=nn, append=False)  # replaced data: a new mask
     gs.update_gp_data(xn, yn, noise_variances_new=nn, append=False)
-    assert gm.prior.gp2Scale_engine.mask.n == 20 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
+    assert gm.prior.covariance_engine.mask.n == 20 and np.isclose(gm.log_likelihood(), gs.log_likelihood(), rtol=1e-12)
 
 
 def test_gp2scale_mask_keeps_the_data_support_tree_for_the_posterior(monkeypatch):
@@ -9403,11 +9486,10 @@ def test_gp2scale_mask_keeps_the_data_support_tree_for_the_posterior(monkeypatch
     h = np.array([1.0, 0.1, 0.15])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gm = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
-                hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+        gm = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), linalg_mode="sparseLU")
         gs = GP(x, y, h, noise_variances=nv, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse,
                 linalg_mode="sparseLU")
-    engine = gm.prior.gp2Scale_engine
+    engine = gm.prior.covariance_engine
     assert engine.mask.support_tree is None and built == []  # building the GP needs no tree
     xp = np.random.default_rng(5).random((40, 2))
     for _ in range(2):
@@ -9425,17 +9507,15 @@ def test_gp2scale_mask_keeps_the_data_support_tree_for_the_posterior(monkeypatch
     assert built == [300, 320]
 
 
-def test_gp2scale_mask_follows_the_bounds_and_hyperparameters_beyond_them():
+def test_mask_follows_the_bounds_and_hyperparameters_beyond_them():
     x, y, nv = _mask_data(150)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gp = GP(x, y, gp2Scale=True, gp2Scale_mask=True, noise_variances=nv,
+        gp = GP(x, y, np.array([1.0, 0.2, 0.3]), kernel_function=_mask_kernel(), noise_variances=nv,
                 hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
-    # the default hyperparameters (ones) are clipped into the bounds, so into the radius
-    assert np.array_equal(gp.hyperparameters, [1.0, 0.2, 0.3])
-    mask = gp.prior.gp2Scale_engine.mask
+    mask = gp.prior.covariance_engine.mask
     gp.prior.update_mask_bounds(_MASK_BOUNDS)  # the same bounds keep the mask
-    assert gp.prior.gp2Scale_engine.mask is mask
+    assert gp.prior.covariance_engine.mask is mask
     # training without bounds uses the GP's own; other bounds rebuild the mask for their radius
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -9444,7 +9524,7 @@ def test_gp2scale_mask_follows_the_bounds_and_hyperparameters_beyond_them():
     narrow = np.array([[0.1, 10.], [0.01, 0.12], [0.01, 0.12]])
     gp.train(hyperparameter_bounds=narrow, method="mcmc", max_iter=20, mcmc_args={"seed": 0})
     assert np.array_equal(gp.prior.kernel.support_radius, [0.12, 0.12])
-    assert gp.prior.gp2Scale_engine.mask.nnz < mask.nnz and np.all(gp.hyperparameters[1:] <= 0.12)
+    assert gp.prior.covariance_engine.mask.nnz < mask.nnz and np.all(gp.hyperparameters[1:] <= 0.12)
     # hyperparameters beyond the radius would drop covariance entries: the mask grows instead
     with pytest.warns(UserWarning, match="exceed the support radius"):
         gp.set_hyperparameters(np.array([1.0, 0.25, 0.1]))
@@ -9453,7 +9533,7 @@ def test_gp2scale_mask_follows_the_bounds_and_hyperparameters_beyond_them():
     assert abs(gp.prior.K - expected).max() < 1e-14
 
 
-def test_gp2scale_mask_custom_kernels_equal_the_dense_gp():
+def test_mask_of_custom_sparse_kernels_equals_the_dense_gp():
     """A user's SparseKernel with a radius function (non-stationary radii) or a support
     function gives the same GP as the dense kernel, since both supports contain the kernel's."""
     x, y, nv = _mask_data(200)
@@ -9461,11 +9541,9 @@ def test_gp2scale_mask_custom_kernels_equal_the_dense_gp():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         dense = GP(x, y, h, noise_variances=nv, kernel_function=_dense_iso_wendland)
-    for kernel in (SparseKernel(_paired_iso_wendland, support_radius=lambda p: 0.12 + 0.1 * p[:, 0]),
-                   SparseKernel(_paired_iso_wendland, support=lambda a, b: distance_support(a, b, 0.15))):
-        with pytest.warns(UserWarning, match="monotonic"):
-            gp = GP(x, y, h, noise_variances=nv, kernel_function=kernel, gp2Scale=True, gp2Scale_mask=True,
-                    linalg_mode="sparseLU")
+    for gp2Scale, kernel in ((True, SparseKernel(_paired_iso_wendland, support_radius=lambda p: 0.12 + 0.1 * p[:, 0])),
+                             (False, SparseKernel(_paired_iso_wendland, support=lambda a, b: distance_support(a, b, 0.15)))):
+        gp = GP(x, y, h, noise_variances=nv, kernel_function=kernel, gp2Scale=gp2Scale, linalg_mode="sparseLU")
         assert np.isclose(gp.log_likelihood(), dense.log_likelihood(), rtol=1e-12)
         xp = np.random.default_rng(7).random((30, 2))
         assert np.allclose(gp.posterior_covariance(xp, variance_only=True)["v(x)"],
@@ -9475,7 +9553,7 @@ def test_gp2scale_mask_custom_kernels_equal_the_dense_gp():
         assert gp.prior.kernel is kernel
 
 
-def test_gp2scale_mask_on_a_non_euclidean_input_space():
+def test_mask_on_a_non_euclidean_input_space():
     rng = np.random.default_rng(2)
     t = np.sort(rng.random(40))
     x = [f"{v:.12f}" for v in t]  # points are strings
@@ -9495,45 +9573,37 @@ def test_gp2scale_mask_on_a_non_euclidean_input_space():
     h = np.array([1.0, 0.2])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gm = GP(x, y, h, noise_variances=np.full(40, 0.01), gp2Scale=True, gp2Scale_mask=True,
+        gm = GP(x, y, h, noise_variances=np.full(40, 0.01), gp2Scale=True,
                 kernel_function=SparseKernel(paired, support=support), linalg_mode="sparseLU")
         gd = GP(x, y, h, noise_variances=np.full(40, 0.01), kernel_function=dense)
-        with pytest.raises(ValueError, match="non-Euclidean"):
-            GP(x, y, h, noise_variances=np.full(40, 0.01), gp2Scale=True, gp2Scale_mask=True,
-               hyperparameter_bounds=_MASK_BOUNDS)
     assert np.isclose(gm.log_likelihood(), gd.log_likelihood(), rtol=1e-12)
     xp = ["0.5", "0.25"]
     assert np.allclose(gm.posterior_mean(xp)["m(x)"], gd.posterior_mean(xp)["m(x)"], atol=1e-12)
 
 
-def test_gp2scale_mask_arguments_are_checked():
+def test_sparse_kernel_gp_arguments_are_checked():
     x, y, nv = _mask_data(50)
     h = np.array([1.0, 0.1, 0.1])
-    common = dict(noise_variances=nv, gp2Scale=True, gp2Scale_mask=True)
-    with pytest.raises(ValueError, match="needs hyperparameter_bounds"):
-        GP(x, y, h, **common)
-    with pytest.raises(ValueError, match="needs hyperparameter_bounds"):
-        GP(x, y, h, hyperparameter_bounds=_MASK_BOUNDS[:2], **common)
-    with pytest.raises(ValueError, match="must be positive"):
-        GP(x, y, h, hyperparameter_bounds=np.array([[0.1, 1.], [-1., 0.], [0.01, 0.1]]), **common)
     with pytest.raises(ValueError, match=r"\(H, 2\) array"):
-        GP(x, y, h, hyperparameter_bounds=np.array([[1., 0.1]]), **common)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        with pytest.raises(TypeError, match="gpnova.SparseKernel"):
-            GP(x, y, h, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse, **common)
-        with pytest.raises(ValueError, match="with a support"):
-            GP(x, y, h, kernel_function=SparseKernel(wendland_anisotropic_paired), **common)
-    # without gp2Scale the mask is not active, with a warning
-    with pytest.warns(UserWarning, match="needs gp2Scale=True"):
-        gp = GP(x, y, h, noise_variances=nv, gp2Scale_mask=True)
-    assert gp.prior.gp2Scale_engine is None
-    # a SparseKernel with a support but no mask: the support is ignored, all pairs evaluated
-    with pytest.warns(UserWarning, match="support is ignored"):
-        gp = GP(x, y, h, noise_variances=nv,
-                kernel_function=SparseKernel(wendland_anisotropic_paired, support_radius=0.3))
+        GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), hyperparameter_bounds=np.array([[1., 0.1]]))
+    # the mask flag is gone: a SparseKernel means the mask, with or without gp2Scale
+    with pytest.raises(TypeError, match="gp2Scale_mask"):
+        GP(x, y, h, noise_variances=nv, gp2Scale_mask=True)
+    gp = GP(x, y, h, noise_variances=nv, kernel_function=SparseKernel(wendland_anisotropic_paired, support_radius=0.3))
     assert np.isclose(gp.log_likelihood(), GP(x, y, h, noise_variances=nv,
                                               kernel_function=wendland_anisotropic_gp2Scale_cpu).log_likelihood())
+    assert gp.prior.covariance_engine.mask.n == 50
+
+
+def test_gp2scale_default_kernel_points_to_the_sparse_kernel(client):
+    """gp2Scale without a kernel keeps the block Wendland kernel and says where the faster one is."""
+    x, y, nv = _mask_data(60)
+    with pytest.warns(UserWarning, match="wendland_sparse_kernel"):
+        gp = GP(x, y, np.array([1.0, 0.1, 0.1]), noise_variances=nv, gp2Scale=True, dask_client=client)
+    assert type(gp.prior.covariance_engine).__name__ == "GP2Scale"
+    import pickle
+    engine = pickle.loads(pickle.dumps(gp.prior.covariance_engine))  # without the scatter: it belongs to a client
+    assert engine.x_data_scatter_future is None and gp.prior.covariance_engine.x_data_scatter_future is not None
 
 
 class _FakeClient:
@@ -9544,19 +9614,18 @@ class _FakeClient:
         return {"workers": {}}
 
 
-def test_gp2scale_mask_computes_on_the_host_and_pickles():
+def test_mask_computes_on_the_host_and_pickles():
     import pickle
     x, y, nv = _mask_data(100)
     # a mask that fits in one part (gp2Scale_batch_size pairs) stays on the host
-    gp = GP(x, y, np.array([1.0, 0.1, 0.1]), noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
+    gp = GP(x, y, np.array([1.0, 0.1, 0.1]), noise_variances=nv, kernel_function=_mask_kernel(), gp2Scale=True,
             hyperparameter_bounds=_MASK_BOUNDS, dask_client=_FakeClient(), linalg_mode="sparseLU")
-    assert gp.prior.gp2Scale_engine.x_data_scatter_future is None
-    assert gp.prior.gp2Scale_engine._mask_futures is None
+    assert gp.prior.covariance_engine.client is not None and gp.prior.covariance_engine._mask_futures is None
     copy = pickle.loads(pickle.dumps(gp))
-    assert copy.prior.gp2Scale_engine.mask is None and np.array_equal(copy._hyperparameter_bounds, _MASK_BOUNDS)
+    assert copy.prior.covariance_engine.mask is None and np.array_equal(copy._hyperparameter_bounds, _MASK_BOUNDS)
     assert np.isclose(copy.log_likelihood(hyperparameters=gp.hyperparameters), gp.log_likelihood(), rtol=1e-12)
-    assert copy.prior.gp2Scale_engine.mask is not None
-    assert copy.prior.gp2Scale_engine.prior is copy.prior and copy.prior.kernel is not gp.prior.kernel
+    assert copy.prior.covariance_engine.mask is not None
+    assert copy.prior.covariance_engine.prior is copy.prior and copy.prior.kernel is not gp.prior.kernel
 
 
 def test_wendland_sparse_kernel_is_the_paired_default():
@@ -9574,7 +9643,7 @@ def test_wendland_sparse_kernel_is_the_paired_default():
 
 def test_mask_part_values_is_the_kernel_at_the_part():
     """The worker function, in-process: dask workers are not measured by coverage."""
-    from gpnova.gp2Scale import mask_part_values, mask_parts
+    from gpnova.mask import mask_part_values, mask_parts
     x = np.random.default_rng(0).random((30, 2))
     i, j = distance_support(x, radius=0.3)
     part_ranges, parts = mask_parts(i, j, 25)  # 25 pairs per part
@@ -9585,36 +9654,39 @@ def test_mask_part_values_is_the_kernel_at_the_part():
     assert np.allclose(v, wendland_anisotropic_paired(x[i], x[j], h))
 
 
-def test_gp2scale_mask_distributed_over_dask_equals_the_host(client):
+def test_mask_distributed_over_dask_equals_the_host(client):
     x, y, nv = _mask_data(200)
     h = np.array([1.0, 0.1, 0.15])
     xn, yn, nn = _mask_data(15, seed=3)
     xp = np.random.default_rng(5).random((20, 2))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        host = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
-                  hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
-        # 225 pairs per part: the mask's ~2700 pairs go out in parts
-        dist = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True, dask_client=client,
+        host = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), hyperparameter_bounds=_MASK_BOUNDS,
+                  linalg_mode="sparseLU")
+        # 225 pairs per part: the mask's ~2700 pairs go out in parts; without gp2Scale the client is not used
+        unused = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), dask_client=client,
+                    gp2Scale_batch_size=225, linalg_mode="sparseLU")
+        assert unused.prior.covariance_engine.client is None and unused.prior.covariance_engine._mask_futures is None
+        del unused
+        dist = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), gp2Scale=True, dask_client=client,
                   gp2Scale_batch_size=225, hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
-    x_future, part_futures, part_ranges = dist.prior.gp2Scale_engine._mask_futures
-    assert len(part_futures) > 5 and part_ranges[-1][1] == len(dist.prior.gp2Scale_engine.mask.rows)
-    assert dist.prior.gp2Scale_engine.x_data_scatter_future is None  # the mask keeps its own scatter
+    x_future, part_futures, part_ranges = dist.prior.covariance_engine._mask_futures
+    assert len(part_futures) > 5 and part_ranges[-1][1] == len(dist.prior.covariance_engine.mask.rows)
     assert abs(dist.prior.K - host.prior.K).max() < 1e-14
     assert np.isclose(dist.log_likelihood(), host.log_likelihood(), rtol=1e-12)
     # another evaluation reuses the scattered parts
     h2 = np.array([1.5, 0.12, 0.1])
     assert np.isclose(dist.log_likelihood(hyperparameters=h2), host.log_likelihood(hyperparameters=h2), rtol=1e-12)
-    assert dist.prior.gp2Scale_engine._mask_futures[1] is part_futures
+    assert dist.prior.covariance_engine._mask_futures[1] is part_futures
     assert np.allclose(dist.posterior_mean(xp)["m(x)"], host.posterior_mean(xp)["m(x)"], atol=1e-12)
     # an append makes a new mask, and new parts
     dist.update_gp_data(xn, yn, noise_variances_new=nn)
     host.update_gp_data(xn, yn, noise_variances_new=nn)
-    assert dist.prior.gp2Scale_engine._mask_futures[1] is not part_futures
+    assert dist.prior.covariance_engine._mask_futures[1] is not part_futures
     assert np.isclose(dist.log_likelihood(), host.log_likelihood(), rtol=1e-12)
 
 
-def test_gp2scale_mask_append_computes_only_the_new_covariances():
+def test_mask_append_computes_only_the_new_covariances():
     x, y, nv = _mask_data(200)
     xn, yn, nn = _mask_data(10, seed=4)
     h = np.array([1.0, 0.1, 0.15])
@@ -9627,43 +9699,41 @@ def test_gp2scale_mask_append_computes_only_the_new_covariances():
     kernel = SparseKernel(counting, support_radius=np.array([0.2, 0.3]))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gp = GP(x, y, h, noise_variances=nv, gp2Scale=True, gp2Scale_mask=True, kernel_function=kernel,
-                linalg_mode="sparseLU")
-        ref = GP(np.vstack([x, xn]), np.r_[y, yn], h, noise_variances=np.r_[nv, nn], gp2Scale=True,
-                 gp2Scale_mask=True, kernel_function=SparseKernel(wendland_anisotropic_paired,
-                                                                  support_radius=np.array([0.2, 0.3])),
+        gp = GP(x, y, h, noise_variances=nv, kernel_function=kernel, linalg_mode="sparseLU")
+        ref = GP(np.vstack([x, xn]), np.r_[y, yn], h, noise_variances=np.r_[nv, nn],
+                 kernel_function=SparseKernel(wendland_anisotropic_paired, support_radius=np.array([0.2, 0.3])),
                  linalg_mode="sparseLU")
-    old_pairs = len(gp.prior.gp2Scale_engine.mask.rows)
+    old_pairs = len(gp.prior.covariance_engine.mask.rows)
     calls.clear()
     gp.update_gp_data(xn, yn, noise_variances_new=nn)
-    new_pairs = len(gp.prior.gp2Scale_engine.mask.rows) - old_pairs
+    new_pairs = len(gp.prior.covariance_engine.mask.rows) - old_pairs
     assert sum(calls) == new_pairs < old_pairs / 5  # the old pairs were not evaluated again
-    assert gp.prior.gp2Scale_engine.mask.holds(gp.prior.K) and gp.prior.gp2Scale_engine.mask.n == 210
+    assert gp.prior.covariance_engine.mask.holds(gp.prior.K) and gp.prior.covariance_engine.mask.n == 210
     assert abs(gp.prior.K - ref.prior.K).max() < 1e-14
     assert np.isclose(gp.log_likelihood(), ref.log_likelihood(), rtol=1e-12)
     # K no longer on the mask (rebuilt for a new radius since): everything is recomputed
-    gp.prior.gp2Scale_engine.mask = Mask(*distance_support(gp.x_data, radius=np.array([0.25, 0.3])), 210)
-    assert not gp.prior.gp2Scale_engine.mask.holds(gp.prior.K)
+    gp.prior.covariance_engine.mask = Mask(*distance_support(gp.x_data, radius=np.array([0.25, 0.3])), 210)
+    assert not gp.prior.covariance_engine.mask.holds(gp.prior.K)
     calls.clear()
     gp.update_gp_data(xn[:2] + 0.01, yn[:2], noise_variances_new=nn[:2])
-    assert sum(calls) == len(gp.prior.gp2Scale_engine.mask.rows)
-    assert gp.prior.gp2Scale_engine.mask.holds(gp.prior.K)
+    assert sum(calls) == len(gp.prior.covariance_engine.mask.rows)
+    assert gp.prior.covariance_engine.mask.holds(gp.prior.K)
 
 
-def test_gp2scale_mask_large_append_with_a_client_is_recomputed(client):
+def test_mask_large_append_with_a_client_is_recomputed(client):
     x, y, nv = _mask_data(100)
     xn, yn, nn = _mask_data(60, seed=6)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gp = GP(x, y, np.array([1.0, 0.1, 0.15]), noise_variances=nv, gp2Scale=True, gp2Scale_mask=True,
+        gp = GP(x, y, np.array([1.0, 0.1, 0.15]), noise_variances=nv, kernel_function=_mask_kernel(), gp2Scale=True,
                 dask_client=client, gp2Scale_batch_size=144, hyperparameter_bounds=_MASK_BOUNDS,
                 linalg_mode="sparseLU")
     gp.update_gp_data(xn[:2], yn[:2], noise_variances_new=nn[:2])  # small: extended on the host
-    assert gp.prior.gp2Scale_engine._mask_futures is None and gp.prior.gp2Scale_engine.mask.n == 102
+    assert gp.prior.covariance_engine._mask_futures is None and gp.prior.covariance_engine.mask.n == 102
     gp.log_likelihood(hyperparameters=gp.hyperparameters)  # the next evaluation scatters the new parts
-    assert gp.prior.gp2Scale_engine._mask_futures is not None
+    assert gp.prior.covariance_engine._mask_futures is not None
     gp.update_gp_data(xn[2:], yn[2:], noise_variances_new=nn[2:])  # more new pairs than 144: distributed
-    assert gp.prior.gp2Scale_engine._mask_futures is not None and gp.prior.gp2Scale_engine.mask.n == 160
+    assert gp.prior.covariance_engine._mask_futures is not None and gp.prior.covariance_engine.mask.n == 160
     ref = sparse.csr_matrix(wendland_anisotropic_gp2Scale_cpu(gp.x_data, gp.x_data, gp.hyperparameters))
     assert abs(gp.prior.K - ref).max() < 1e-14
 
@@ -9678,7 +9748,8 @@ _SPARKLE_FEATURES = FourierKernel(2, n_frequencies=10)
 def _sparkle_kernel(x1, x2, h):
     """A Wendland near field (h[:3]) plus a Fourier far field (h[3:])."""
     S = wendland_anisotropic_gp2Scale_cpu_sparse(x1, x2, h[:3])
-    return SparsePlusLowRank(S, LowRank(_SPARKLE_FEATURES.features(x1, h[3:]), _SPARKLE_FEATURES.features(x2, h[3:])))
+    return SparsePlusLowRank(S, LowRank(_SPARKLE_FEATURES.basis_functions(x1, h[3:]),
+                                        _SPARKLE_FEATURES.basis_functions(x2, h[3:])))
 
 
 def _sparkle_dense(x1, x2, h):
@@ -9690,10 +9761,13 @@ def _sparkle_paired(x1, x2, h):
 
 
 def _sparkle_phi(x, h):
-    return _SPARKLE_FEATURES.features(x, h[3:])
+    return _SPARKLE_FEATURES.basis_functions(x, h[3:])
 
 
 _SPARKLE_H = np.array([0.5, 0.08, 0.08, 1.0, 0.5, 0.5])
+# the same kernel as SparsePlusLowRankKernel; radius 0.3 covers the near field up to 3.75 x _SPARKLE_H's length scales
+_SPARKLE_KERNEL = SparsePlusLowRankKernel(SparseKernel(_sparkle_paired, support_radius=np.array([0.3, 0.3])),
+                                          LowRankKernel(_sparkle_phi))
 
 
 def _sparkle_data(n=250, seed=0):
@@ -9757,7 +9831,7 @@ def test_sparkle_gp_equals_the_dense_gp():
         for mode in ("sparseLU", "Chol", "Inv", "sparseCG", "sparseMINRES", "sparseMINRESpre", "sparseSolve",
                      (lambda A: calculate_sparse_LU_factor(A), lambda F, b: calculate_LU_solve(F, b),
                       lambda F: calculate_LU_logdet(F))):
-            gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode=mode,
+            gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode=mode,
                     options={"krylov": {"minres_tol": 1e-12, "cg_tol": 1e-12}})
             assert gp.kv.mode == "sparse_plus_low_rank"
             if mode in ("sparseLU", "Chol", "Inv") or isinstance(mode, tuple):  # exact log-determinants
@@ -9765,7 +9839,7 @@ def test_sparkle_gp_equals_the_dense_gp():
             assert np.allclose(gp.posterior_mean(xp)["m(x)"], dense.posterior_mean(xp)["m(x)"], atol=1e-8)
             assert np.allclose(gp.posterior_covariance(xp, variance_only=True)["v(x)"],
                                dense.posterior_covariance(xp, variance_only=True)["v(x)"], atol=1e-8)
-        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseLU")
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseLU")
     assert np.allclose(gp.posterior_covariance(xp)["S"], dense.posterior_covariance(xp)["S"], atol=1e-12)
     h2 = 1.1 * _SPARKLE_H
     assert np.isclose(gp.log_likelihood(hyperparameters=h2), dense.log_likelihood(hyperparameters=h2), rtol=1e-11)
@@ -9790,60 +9864,48 @@ def test_sparkle_trains_derivative_free_and_keeps_its_structure():
     bounds = np.array([[0.1, 2.], [0.02, 0.15], [0.02, 0.15], [0.1, 5.], [0.1, 2.], [0.1, 2.]])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseLU")
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseLU")
         gp.train(hyperparameter_bounds=bounds, max_iter=20, mcmc_args={"seed": 0})
-    assert gp.mcmc_info is not None
+    assert gp.mcmc_info is not None and isinstance(gp.prior.K, SparsePlusLowRank)
     kv = gp.kv
-    with pytest.raises(ValueError, match="same structure every time"):
-        kv.sparse_plus_low_rank_factorization(gp.prior.K.sparse, gp.V)
-    with pytest.raises(ValueError, match="same factor on both sides"):
-        kv.sparse_plus_low_rank_factorization(gp.prior.K[:, np.arange(120)[::-1]], gp.V)
     with pytest.raises(ValueError, match="separately"):
         kv.compute_new_KVinvY(None, gp.prior.m)
-    with pytest.raises(ValueError, match="same structure every time"):
-        kv.compute_new_KVlogdet_KVinvY(gp.prior.K.sparse, gp.V, gp.prior.m)
     with pytest.raises(Exception, match="No mode"):
         kv._sparse_operations(gp.prior.K.sparse, "bogus")
-    # a kernel that changes its structure on an append
-    gp.prior.kernel = lambda a, b, h: wendland_anisotropic_gp2Scale_cpu_sparse(a, b, h[:3])
-    gp.prior.k_n_params = 3
-    with pytest.raises(ValueError, match="same structure every time"):
-        gp.update_gp_data(x[:2] + 0.01, y[:2], noise_variances_new=nv[:2])
 
 
 def test_sparkle_on_the_mask_equals_the_dense_gp():
     x, y, nv = _sparkle_data()
     xp = np.random.default_rng(3).random((25, 2))
     xn, yn, nn = _sparkle_data(15, seed=4)
-    kernel = SparseKernel(_sparkle_paired, support_radius=np.array([0.1, 0.1]), features=_sparkle_phi)
-    assert "features" in repr(kernel) and kernel.with_radius(np.array([0.2, 0.2])).features is _sparkle_phi
+    kernel = SparsePlusLowRankKernel(SparseKernel(_sparkle_paired, support_radius=np.array([0.1, 0.1])),
+                                     LowRankKernel(_sparkle_phi))
+    wider = kernel.with_radius(np.array([0.2, 0.2]))
+    assert np.array_equal(wider.support_radius, [0.2, 0.2]) and wider.low_rank_kernel is kernel.low_rank_kernel
+    assert repr(kernel).startswith("SparsePlusLowRankKernel(SparseKernel(") and kernel.radius_hyperparameters is None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gm = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=kernel, gp2Scale=True, gp2Scale_mask=True,
-                linalg_mode="sparseLU")
+        gm = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=kernel, gp2Scale=True, linalg_mode="sparseLU")
         dense = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_dense)
-    assert isinstance(gm.prior.K, SparsePlusLowRank) and gm.prior.gp2Scale_engine.mask.holds(gm.prior.K.sparse)
+    assert isinstance(gm.prior.K, SparsePlusLowRank) and gm.prior.covariance_engine.mask.holds(gm.prior.K.sparse)
     assert np.isclose(gm.log_likelihood(), dense.log_likelihood(), rtol=1e-11)
     assert np.allclose(gm.posterior_covariance(xp)["S"], dense.posterior_covariance(xp)["S"], atol=1e-12)
-    gm.update_gp_data(xn, yn, noise_variances_new=nn)  # only the new covariances, and the new points' features
+    gm.update_gp_data(xn, yn, noise_variances_new=nn)  # only the new covariances, and the new points' basis functions
     dense.update_gp_data(xn, yn, noise_variances_new=nn)
     assert gm.prior.K.rank == 2 * _SPARKLE_FEATURES.n_frequencies and gm.prior.K.shape == (265, 265)
     assert np.isclose(gm.log_likelihood(), dense.log_likelihood(), rtol=1e-11)
-    # without the mask: all pairs, and the far field
-    with pytest.warns(UserWarning, match="support is ignored"):
-        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=kernel, linalg_mode="sparseLU")
-    fresh = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_dense)
-    assert gp.kv.mode == "sparse_plus_low_rank" and np.isclose(gp.log_likelihood(), fresh.log_likelihood(), rtol=1e-11)
-    with pytest.raises(TypeError, match="features must be a function"):
-        SparseKernel(_sparkle_paired, features=1.0)
-    with pytest.raises(ValueError, match=r"\(len\(x\), r\)"):
-        SparseKernel(_sparkle_paired, features=lambda p, h: np.ones(len(p))).low_rank(x, x, _SPARKLE_H)
+    # called directly: the near field on all pairs, and the far field
+    assert np.allclose(kernel(x[:30], x[:30], _SPARKLE_H).toarray(), _sparkle_dense(x[:30], x[:30], _SPARKLE_H))
+    with pytest.raises(TypeError, match="near field of a SparsePlusLowRankKernel is a SparseKernel"):
+        SparsePlusLowRankKernel(_sparkle_paired, LowRankKernel(_sparkle_phi))
+    with pytest.raises(TypeError, match="far field of a SparsePlusLowRankKernel is a LowRankKernel"):
+        SparsePlusLowRankKernel(kernel.sparse_kernel, _sparkle_phi)
 
 
-def test_gp2scale_without_the_mask_rejects_sparse_plus_low_rank_blocks():
+def test_gp2scale_blocks_reject_sparse_plus_low_rank():
     from gpnova.gp2Scale import block_to_coo
     x = np.random.default_rng(0).random((10, 2))
-    with pytest.raises(ValueError, match="gp2Scale_mask=True"):
+    with pytest.raises(ValueError, match="SparsePlusLowRankKernel"):
         block_to_coo(_sparkle_kernel(x, x, _SPARKLE_H), np.int32)
 
 
@@ -9864,9 +9926,9 @@ def test_sparkle_warm_starts_the_solves_with_the_sparse_part(monkeypatch):
     options = {"krylov": {"warm_start": True, "minres_tol": 1e-12}}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseMINRES",
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseMINRES",
                 options=options)
-        exact = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseLU")
+        exact = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseLU")
     ml = gp.marginal_likelihood
     for h, expected in ((1.01 * _SPARKLE_H, [True, True]),     # from the state's solutions, as the sparse modes
                         (1.02 * _SPARKLE_H, [True, True]),     # a small step: both solves warm
@@ -9912,9 +9974,9 @@ def test_sparkle_reuses_the_cached_preconditioner(monkeypatch):
     xp = np.random.default_rng(3).random((20, 2))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseCGpre",
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseCGpre",
                 options={"krylov": {"cg_tol": 1e-12, "minres_tol": 1e-12}})
-        exact = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_sparkle_kernel, linalg_mode="sparseLU")
+        exact = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseLU")
     kv = gp.kv
     assert kv.sparse_mode == "sparseCGpre" and kv.Preconditioner_operator is not None and len(builds) == 1
     assert np.allclose(gp.posterior_covariance(xp, variance_only=True)["v(x)"],
@@ -10132,7 +10194,7 @@ def test_sparse_gp_hands_its_compute_device_to_minres(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         gp = GP(x, np.sin(10 * x[:, 0]), init_hyperparameters=np.array([1.0, 0.1]), noise_variances=np.full(200, 0.01),
-                kernel_function=SparseKernel(_paired_iso_wendland), linalg_mode="sparseMINRES", compute_device="gpu")
+                kernel_function=SparseKernel(_paired_iso_wendland, support_radius=0.3), linalg_mode="sparseMINRES", compute_device="gpu")
         gp.posterior_mean(x[:5])
     assert devices == {"gpu"}
 

@@ -16,13 +16,15 @@ from .gp_mcmc import gpMCMC, ProposalDistribution
 from .options import (GPOptions, LogdetOptions, KrylovOptions, PreconditionerOptions,
                       LowRankOptions, KroneckerOptions, GPUOptions)
 from .covariances import LowRank, SparsePlusLowRank
-from .kernels import SparseKernel, distance_support, support_tree
+from .kernels import (SparseKernel, LowRankKernel, SparsePlusLowRankKernel, KroneckerKernel,
+                      distance_support, support_tree)
 from . import ggmp
 
 
 __all__ = ['GP', 'gpMCMC', 'ProposalDistribution', 'ggmp',
            'GPOptions', 'LogdetOptions', 'KrylovOptions', 'PreconditionerOptions',
            'LowRankOptions', 'KroneckerOptions', 'GPUOptions', 'LowRank', 'SparsePlusLowRank',
-           'SparseKernel', 'distance_support', 'support_tree']
+           'SparseKernel', 'LowRankKernel', 'SparsePlusLowRankKernel', 'KroneckerKernel',
+           'distance_support', 'support_tree']
 
 logger.disable('gpnova')

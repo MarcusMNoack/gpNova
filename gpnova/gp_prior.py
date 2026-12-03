@@ -19,7 +19,6 @@ class GPprior:
                  prior_mean_function_grad=None,
                  gp2Scale_batch_size=10000,
                  gp2Scale_distribution="blockwise",
-                 gp2Scale_mask=False,
                  ):
 
         self.kernel_function = kernel
@@ -37,9 +36,12 @@ class GPprior:
 
         if self.gp2Scale:
             if not callable(kernel):
-                warnings.warn("You have chosen to activate gp2Scale. A powerful tool! "
-                              "But you have not supplied a kernel that is compactly supported. "
-                              "I will use an anisotropic Wendland kernel for now.",
+                warnings.warn("gp2Scale without a kernel_function: the anisotropic Wendland kernel, evaluated "
+                              "on whole blocks of K, every entry including the zeros. A SparseKernel is "
+                              "evaluated only where K can be nonzero (its mask), usually much faster: "
+                              "kernel_function=gpnova.kernels.wendland_sparse_kernel(radius) is the same kernel, "
+                              "the radius being the upper bounds of the length scales. See the SparseKernel "
+                              "documentation and the GP's Notes, 'Sparse kernels and the mask'.",
                               stacklevel=2)
                 if self.compute_device == "cpu":
                     kernel = wendland_anisotropic_gp2Scale_cpu
@@ -47,18 +49,6 @@ class GPprior:
                     kernel = wendland_anisotropic_gp2Scale_gpu
             if not self.compute_workers:  # pragma: no cover - needs a worker-less client
                 logger.debug("No workers available")
-
-        if self.kronecker and not callable(kernel):
-            # GP passes the coregionalization kernel up to the output threshold, so this is above it
-            warnings.warn(f"GP(multi_task_mode='kronecker') without a kernel_function and with {self.y_data.shape[1]} "
-                          f"outputs, more than options.kronecker.coregionalization_max_outputs "
-                          f"({self.options.kronecker.coregionalization_max_outputs}), "
-                          "for which the coregionalization default would need an n_out x n_out factor and "
-                          "n_out * (rank + 1) hyperparameters. The default kernel is instead a Matern kernel "
-                          "on the inputs times a Matern kernel on the flattened output index 0 ... n_out-1. "
-                          "It treats the outputs as a 1-d sequence and respects no other output geometry "
-                          "(e.g. image rows x columns); for that, pass a kernel_function returning "
-                          "[K_x, F_1, ..., F_m].", stacklevel=2)
 
         # gpNova's GPU kernels read the GP's options (the GPU engine and device), not args
         if any(kernel is gpu_kernel for gpu_kernel in GPU_KERNELS):
@@ -70,12 +60,18 @@ class GPprior:
             self.kernel = kernel
             self.k_n_params = len(inspect.signature(kernel).parameters)
         elif kernel is None:
-            self.kernel = self._default_kronecker_kernel if self.kronecker else self._default_kernel
+            self.kernel = self._default_kernel
         else:  # pragma: no cover - GP assert a callable-or-None kernel first
             raise Exception("No valid kernel function specified")
+        # a kernel class declares K's structure; a plain kernel function returns a dense or sparse matrix
+        self.masked = isinstance(kernel, (SparseKernel, SparsePlusLowRankKernel))
+        self.structured = isinstance(kernel, KERNEL_CLASSES)
+        if self.structured and callable(kernel_grad):
+            raise ValueError(f"kernel_function_grad is for plain kernel functions. A {type(kernel).__name__} "
+                             f"takes its own derivatives: LowRankKernel(basis_functions_grad=...), "
+                             f"KroneckerKernel(input_kernel_grad=..., output_factor_grads=...); a sparse K is "
+                             f"trained derivative-free.")
         self.d_kernel_dx = self._d_kernel_dx
-        # Kronecker mode needs it apart: its gradient falls back to finite differences of the factors
-        self.user_kernel_grad = callable(kernel_grad)
         if callable(kernel_grad):
             self._dk_dh = kernel_grad
         elif not callable(kernel):
@@ -104,11 +100,13 @@ class GPprior:
         else:
             self._dm_dh = self._default_dm_dh
 
-        # gp2Scale: how K is computed (gpnova.gp2Scale), and all the state that takes
-        self.gp2Scale_engine = None
-        if self.gp2Scale:
-            self.gp2Scale_engine = GP2Scale(self, batch_size=gp2Scale_batch_size,
-                                            distribution=gp2Scale_distribution, mask=gp2Scale_mask)
+        # how K is computed when not by calling the kernel: on a SparseKernel's mask (gpnova.mask,
+        # with or without gp2Scale), or by gp2Scale's blocks (gpnova.gp2Scale). Each holds the state
+        # that takes and gets every covariance with the data.
+        self.covariance_engine = None
+        if self.masked: self.covariance_engine = kernel.bind(self, gp2Scale_batch_size)
+        elif self.gp2Scale:
+            self.covariance_engine = GP2Scale(self, batch_size=gp2Scale_batch_size, distribution=gp2Scale_distribution)
 
         self.m, self.K = self._compute_prior(self.x_data, self.hyperparameters)
         logger.debug("Prior successfully initialized.")
@@ -190,7 +188,7 @@ class GPprior:
         This is for the case that the data has changed, but not just been augmented. 
         For example, in an online learning setting where old data points are replaced by new ones.
         """
-        if self.gp2Scale_engine is not None: self.gp2Scale_engine.data_replaced()
+        if self.covariance_engine is not None: self.covariance_engine.data_replaced()
         self.m, self.K = self._compute_prior(self.x_data, self.hyperparameters)
         logger.debug("Prior mean and covariance updated after data change.")
 
@@ -200,34 +198,50 @@ class GPprior:
 
     def compute_prior_covariance_matrix(self, x, hyperparameters):
         """computes the prior covariance matrix from the kernel"""
-        if self.gp2Scale_engine is not None: return self.gp2Scale_engine.prior_covariance(x, hyperparameters)
+        if self.covariance_engine is not None: return self.covariance_engine.prior_covariance(x, hyperparameters)
         return self.compute_covariances(x, x, hyperparameters)
 
     def compute_data_cross_covariance(self, x_pred, hyperparameters):
         """computes k(x_data, x_pred), the cross-covariance the posterior needs.
 
-        Under gp2Scale this is the one covariance the posterior cannot simply evaluate on
-        the client: it has as many rows as there are data points, so gp2Scale computes it
-        and it comes back sparse; a posterior mean never materializes an (N x n_pred) array.
+        On a mask or under gp2Scale this is the one covariance the posterior cannot simply
+        evaluate: it has as many rows as there are data points, so the engine computes it and
+        it comes back sparse; a posterior mean never materializes an (N x n_pred) array.
         """
-        if self.gp2Scale_engine is not None:
-            return self.gp2Scale_engine.data_cross_covariance(x_pred, hyperparameters)
+        if self.covariance_engine is not None:
+            return self.covariance_engine.data_cross_covariance(x_pred, hyperparameters)
         return self.compute_covariances(self.x_data, x_pred, hyperparameters)
 
     def compute_covariances(self, x1, x2, hps):
         """computes the covariances via k(x,x'); a sparse result in any format comes back as CSR"""
-        # with the mask, every covariance comes from the support (prediction points included)
-        if self.gp2Scale_engine is not None and self.gp2Scale_engine.uses_mask:
-            return self.gp2Scale_engine.covariances(x1, x2, hps)
+        # on the mask, every covariance comes from the support (prediction points included)
+        if self.masked: return self.covariance_engine.covariances(x1, x2, hps)
         if self.k_n_params == 3:
             k = self.kernel(x1, x2, hps)
         elif self.k_n_params == 4:
             k = self.kernel(x1, x2, hps, self.args)
         else:
             raise Exception("No valid kernel function signature")
+        if not self.structured: self._check_plain_kernel_output(k)
         # CSR is what the sparse linear algebra, row slicing and the posterior's chunking work on
         if issparse(k) and k.format != "csr": k = k.tocsr()
         return k
+
+    @staticmethod
+    def _check_plain_kernel_output(k):
+        """A plain kernel function returns a dense or sparse matrix; a structure comes from a kernel class."""
+        if isinstance(k, SparsePlusLowRank):
+            raise ValueError("A kernel function returned a SparsePlusLowRank. A sparse near field plus a low-rank "
+                             "far field is a gpnova.kernels.SparsePlusLowRankKernel(SparseKernel(...), "
+                             "LowRankKernel(...)); a plain kernel function returns a dense or sparse matrix.")
+        if isinstance(k, LowRank):
+            raise ValueError("A kernel function returned a LowRank. A low-rank kernel is a "
+                             "gpnova.kernels.LowRankKernel(basis_functions), given by its basis functions; a "
+                             "plain kernel function returns a dense or sparse matrix.")
+        if isinstance(k, (list, tuple)):
+            raise ValueError("A kernel function returned a list. Kronecker factors come from a "
+                             "gpnova.kernels.KroneckerKernel(input_kernel, output_factors), with "
+                             "multi_task_mode='kronecker'; a plain kernel function returns a dense or sparse matrix.")
 
     def compute_mean(self, x, hyperparameters):
         """The prior mean at the points ``x``, checked: every caller -- the prior, training at
@@ -261,77 +275,16 @@ class GPprior:
         return np.broadcast_to(m[:, None] if np.ndim(m) == 1 else m, (len(m), self.y_data.shape[1]))
 
     def kronecker_hyperparameter_gradient(self, x, hyperparameters, factor_gradients):
-        """The kernel part of dL/dh for every hyperparameter, from G_f = dL/dF_f.
+        """The kernel part of dL/dh for every hyperparameter, from G_f = dL/dF_f: the
+        :py:class:`gpnova.kernels.KroneckerKernel`'s own map (exact for the coregionalization
+        kernel, the product rule over its factors' derivatives otherwise)."""
+        return np.asarray(self.kernel.hyperparameter_gradient(x, hyperparameters, factor_gradients, self.args),
+                          dtype=float)
 
-        A kernel with a ``chain_rule(x, hyperparameters, factor_gradients)`` method -- the
-        :py:class:`gpnova.kernels.CoregionalizationKernel` -- maps the G_f itself, exactly and
-        without forming any factor derivative. Otherwise each hyperparameter's factor
-        derivatives (:py:meth:`kronecker_dk_dh`) are contracted with the G_f, O(sum n_f^2) each:
-        one at a time, unless the user's gradient returns them all at once.
-        """
-        if not self.user_kernel_grad and hasattr(self.kernel, "chain_rule"):
-            return np.asarray(self.kernel.chain_rule(x, hyperparameters, factor_gradients), dtype=float)
-        if self.user_kernel_grad and not self.gradient_per_direction: derivatives = self.kronecker_dk_dh(x, hyperparameters)
-        else: derivatives = (self.kronecker_dk_dh(x, hyperparameters, i) for i in range(len(hyperparameters)))
-        return np.array([sum(np.sum(G * dF) for G, dF in zip(factor_gradients, d) if dF is not None)
-                         for d in derivatives], dtype=float)
-
-    def kronecker_dk_dh(self, x, hyperparameters, direction=None):
-        """Derivatives of the Kronecker factors [K_x, F_1, ..., F_m] for one hyperparameter
-        (``direction``), or, from a user gradient without ``gradient_per_direction``, as one
-        such list per hyperparameter (``direction=None``).
-
-        From the user's ``kernel_function_grad`` if there is one: as for ``dk_dh``, callers ask
-        for one ``direction`` exactly when ``gradient_per_direction`` is set. Otherwise central
-        differences, two kernel calls per hyperparameter. A factor that does not depend on the
-        hyperparameter is None or zero.
-        """
-        if self.user_kernel_grad:
-            derivatives = self.dk_dh(x, x, hyperparameters, direction)
-            for factors in ([derivatives] if self.gradient_per_direction else derivatives):
-                if not isinstance(factors, (list, tuple)) or len(factors) != len(self.K):
-                    raise ValueError(f"In Kronecker mode kernel_function_grad must return, per hyperparameter, "
-                                     f"a list of {len(self.K)} factor derivatives [dK_x, dF_1, ...] (None for a "
-                                     f"factor that does not depend on it).")
-            return derivatives
-        hps1 = np.array(hyperparameters)
-        hps2 = np.array(hyperparameters)
-        epsilon = 1e-8
-        hps1[direction] += epsilon
-        hps2[direction] -= epsilon
-        a = self.compute_covariances(x, x, hps1)
-        b = self.compute_covariances(x, x, hps2)
-        return [(np.asarray(F1) - np.asarray(F2)) / (2.0 * epsilon) for F1, F2 in zip(a, b)]
-    
-    def low_rank_dk_dh(self, x, hyperparameters, direction=None):
-        """dK/dh in factor form for a kernel returning LowRank: a LowRank (or None, for a
-        hyperparameter K does not depend on) for ``direction``, or a list of them, one per
-        hyperparameter, for ``direction=None``.
-
-        From the user's ``kernel_function_grad`` if there is one (callers ask for one
-        ``direction`` exactly when ``gradient_per_direction`` is set, as for ``dk_dh``), else from
-        the kernel's own ``gradient`` method (:py:class:`gpnova.kernels.FourierKernel` has one),
-        else by central differences, kept exact and low-rank: with K(h +- e) = P P^T and M M^T,
-        (P P^T - M M^T) / 2e = (D S^T + S D^T) / 4e, D = P - M and S = P + M, of rank 2r.
-        Differencing the factors entrywise is as accurate as differencing dense matrices.
-        """
-        if self.user_kernel_grad:
-            return self.dk_dh(x, x, hyperparameters, direction)
-        if callable(getattr(self.kernel, "gradient", None)):
-            return self.kernel.gradient(x, x, hyperparameters, direction)
-        if direction is None:
-            return [self.low_rank_dk_dh(x, hyperparameters, i) for i in range(len(hyperparameters))]
-        epsilon = 1e-8
-        hps1 = np.array(hyperparameters)
-        hps2 = np.array(hyperparameters)
-        hps1[direction] += epsilon
-        hps2[direction] -= epsilon
-        P = self.compute_covariances(x, x, hps1).left
-        M = self.compute_covariances(x, x, hps2).left
-        D = P - M
-        if not np.any(D): return None
-        S = P + M
-        return LowRank(np.hstack([D, S]) / (4.0 * epsilon), np.hstack([S, D]))
+    def low_rank_dk_dh(self, x, hyperparameters, direction):
+        """dK/dh in factor form for a :py:class:`gpnova.kernels.LowRankKernel`: a LowRank of rank
+        2r from the basis functions' derivative, or None for a hyperparameter they do not use."""
+        return self.kernel.gradient(x, x, hyperparameters, direction, self.args)
 
     #################################################################
     #END: FUNCTIONS THAT ALLOW INTERACTING WITH THE CLASS############
@@ -366,11 +319,8 @@ class GPprior:
         return m
 
     def _check_kronecker_prior(self, K, n):
-        """The kernel's factor list in Kronecker mode, validated."""
+        """The KroneckerKernel's factor list, validated: their shapes and the number of outputs."""
         n_out = self.y_data.shape[1]
-        if not isinstance(K, (list, tuple)) or len(K) < 2:
-            raise ValueError("In Kronecker mode the kernel function must return a list "
-                             "[K_x(x1, x2), F_1, ..., F_m]: the input factor, then the output factors.")
         K = [np.asarray(F) for F in K]
         if K[0].shape != (n, n):
             raise ValueError(f"The input factor K_x has shape {K[0].shape}, expected {(n, n)}.")
@@ -397,21 +347,11 @@ class GPprior:
 
     def _update_prior_covariance_matrix(self, x_old, x_new, hyperparameters):
         """This updated K based on new data"""
-        if self.gp2Scale_engine is not None:
-            K = self.gp2Scale_engine.append(x_old, x_new, hyperparameters)
+        if self.covariance_engine is not None:
+            K = self.covariance_engine.append(x_old, x_new, hyperparameters)
         elif issparse(self.K):
             K = stack_augmented_covariance(self.K, self.compute_covariances(x_old, x_new, hyperparameters),
                                            self.compute_covariances(x_new, x_new, hyperparameters))
-        elif isinstance(self.K, SparsePlusLowRank):
-            # only the new covariances: the sparse blocks are stacked, and the far field's factor
-            # for the old points is unchanged, so the new points' features are appended to it
-            B = self.compute_covariances(x_old, x_new, hyperparameters)
-            D = self.compute_covariances(x_new, x_new, hyperparameters)
-            if not isinstance(B, SparsePlusLowRank) or not isinstance(D, SparsePlusLowRank):
-                raise ValueError("The kernel returned a SparsePlusLowRank covariance at first and another "
-                                 "structure now; it has to return the same structure every time.")
-            K = SparsePlusLowRank(stack_augmented_covariance(self.K.sparse, B.sparse, D.sparse),
-                                  LowRank(np.vstack([self.K.low_rank.left, D.low_rank.left])))
         elif isinstance(self.K, LowRank):
             # the kernel's factor for all points: O(N r), less than the refactorization that follows
             K = self.compute_covariances(self.x_data, self.x_data, hyperparameters)
@@ -429,8 +369,8 @@ class GPprior:
         return np.concatenate([self.m, self.compute_mean(x_new, hyperparameters)])
 
     def update_mask_bounds(self, bounds):
-        """New training bounds: gp2Scale's default mask kernel takes its radius from them."""
-        if self.gp2Scale_engine is not None: self.gp2Scale_engine.update_bounds(bounds)
+        """New training bounds: a kernel from wendland_sparse_kernel takes its mask's radius from them."""
+        if self.masked: self.covariance_engine.update_bounds(bounds)
 
 
     ####################################################
@@ -462,17 +402,6 @@ class GPprior:
             distance_matrix += abs(np.subtract.outer(x1[:, i], x2[:, i]) / hps[1 + i]) ** 2
         distance_matrix = np.sqrt(distance_matrix)
         return hps[0] * matern_kernel_diff1(distance_matrix, 1)
-
-    def _default_kronecker_kernel(self, x1, x2, hyperparameters):
-        """The default kernel in Kronecker mode: [default Matern on x, Matern on the flat output index].
-
-        The same D + 2 hyperparameters as the Cartesian mode's default -- signal variance, one
-        length scale per input dimension, one for the output index -- but separable.
-        """
-        outputs = np.arange(self.y_data.shape[1], dtype=float)
-        length_scale = hyperparameters[len(x1[0]) + 1]
-        return [self._default_kernel(x1, x2, hyperparameters),
-                matern_kernel_diff1(abs(np.subtract.outer(outputs, outputs)) / length_scale, 1)]
 
     def _d_kernel_dx(self, x1, x2, direction, hyperparameters):
         new_points = np.array(x1)
@@ -581,7 +510,9 @@ class GPprior:
             m_n_params=self.m_n_params,
             k_n_params=self.k_n_params,
             batch_size=self.batch_size,
-            gp2Scale_engine=self.gp2Scale_engine,  # without futures or mask, see GP2Scale.__getstate__
+            covariance_engine=self.covariance_engine,  # without futures or mask (their __getstate__)
+            masked=self.masked,
+            structured=self.structured,
             data=self.data,
             trainer=self.trainer,
             kernel=self.kernel,
@@ -592,10 +523,8 @@ class GPprior:
             m=self.m,
             K=self.K,
             _default_mean=self._default_mean,
-            user_kernel_grad=self.user_kernel_grad
         )
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        if "user_kernel_grad" not in self.__dict__: self.user_kernel_grad = False

@@ -153,7 +153,7 @@ class GPkv:
         self.low_rank_factor = None
         # GP(multi_task_mode='kronecker'): the KroneckerFactorization of the current K + V
         self.kronecker_factor = None
-        # a kernel returning SparsePlusLowRank: the SparsePlusLowRankFactorization of the current
+        # a SparsePlusLowRankKernel: the SparsePlusLowRankFactorization of the current
         # K + V; None after unpickling (it holds solver closures), rebuilt on first use
         self.sparse_plus_low_rank_factor = None
         # SPARKLE: the sparse mode of A = S + V (the preconditioner cache checks it), and the last
@@ -166,25 +166,25 @@ class GPkv:
                               "sparseSolve", "a set of callables"]
         K, V, m = self._get_KVm()
 
-        # the kernel's return type selects the linear algebra, linalg_mode only a solver within it
-        # (dev/kernel_return_types.md): GP(multi_task_mode='kronecker') makes K a list of factors,
-        # and a kernel returning LowRank -- its own factor -- the low-rank mode, without a rank
-        # to set and without forming K
+        # K's structure selects the linear algebra, linalg_mode only a solver within it
+        # (dev/kernel_return_types.md). The structure comes from the kernel class: a
+        # KroneckerKernel's K is a list of factors, a LowRankKernel's a LowRank -- its own
+        # factor, the low-rank mode without a rank to set and without forming K
         self.factor_kernel = isinstance(K, LowRank)
-        # a sparse K -- from gp2Scale's distributed assembly or from any kernel returning a
-        # scipy sparse matrix -- selects the sparse linear algebra; the solver is chosen per
-        # evaluation from N and the density, unless linalg_mode names one
+        # a sparse K -- from a SparseKernel's mask, gp2Scale's blocks, or any kernel function
+        # returning a scipy sparse matrix -- selects the sparse linear algebra; the solver is
+        # chosen per evaluation from N and the density, unless linalg_mode names one
         self.sparse_K = issparse(K)
-        # a kernel returning SparsePlusLowRank selects SPARKLE: sparse linear algebra for S + V,
-        # whose solver linalg_mode or the size heuristic picks per evaluation, plus a Woodbury
+        # a SparsePlusLowRankKernel's K selects SPARKLE: sparse linear algebra for S + V, whose
+        # solver linalg_mode or the size heuristic picks per evaluation, plus a Woodbury
         # correction for the low-rank term
         self.sparse_plus_low_rank_K = isinstance(K, SparsePlusLowRank)
         if self.kronecker: self.mode = "kronecker"
         elif self.sparse_plus_low_rank_K: self.mode = "sparse_plus_low_rank"
         elif self.factor_kernel:
             if linalg_mode is not None and linalg_mode != "low_rank":
-                warnings.warn(f"The kernel returns a LowRank covariance, which selects the low-rank "
-                              f"mode; linalg_mode={linalg_mode!r} is ignored.")
+                warnings.warn(f"A LowRankKernel selects the low-rank mode; linalg_mode={linalg_mode!r} is "
+                              f"ignored.")
             self.mode = "low_rank"
         elif self.sparse_K: self.mode = self._select_sparse_mode(K)
         elif linalg_mode is not None: self.mode = linalg_mode
@@ -660,9 +660,6 @@ class GPkv:
 
     def low_rank_factorization(self, K, V):
         """The ``"low_rank"`` factorization of K + V; K and the noise vector V kept apart."""
-        if self.factor_kernel and not isinstance(K, LowRank):
-            raise ValueError(f"The kernel returned a LowRank covariance at first and a "
-                             f"{type(K).__name__} now; it has to return the same structure every time.")
         return calculate_low_rank_factorization(K, V, self.options.low_rank.rank, options=self.options)
 
     def sparse_plus_low_rank_factorization(self, K, V, warm_start=None, training=True, force_refresh=False):
@@ -672,13 +669,8 @@ class GPkv:
         A's iterative solves take the paths of the sparse modes: ``warm_start`` is the previous
         (A^-1 U, A^-1 y), and the preconditioner comes from the same cache -- the lazy training
         preconditioner when ``training``, else the state's, rebuilt when ``force_refresh``.
-        One preconditioner serves all solves of the factorization, the posterior's included."""
-        if not isinstance(K, SparsePlusLowRank):
-            raise ValueError(f"The kernel returned a SparsePlusLowRank covariance at first and a "
-                             f"{type(K).__name__} now; it has to return the same structure every time.")
-        if not K.is_symmetric():
-            raise ValueError("The prior covariance's low-rank term must have the same factor on both sides, "
-                             "LowRank(phi(x), phi(x)).")
+        One preconditioner serves all solves of the factorization, the posterior's included.
+        K comes from a SparsePlusLowRankKernel, whose far field has the same factor on both sides."""
         A = self.addKV(K.sparse, V)
         solve_A, logdet_A = self._sparse_operations(A, self._select_sparse_mode(A), training, force_refresh)
         return SparsePlusLowRankFactorization(solve_A, logdet_A, K.low_rank.left,
@@ -723,9 +715,6 @@ class GPkv:
         whether warm starts are on (options.krylov.warm_start); the guesses themselves are the
         previous A^-1 U and A^-1 y, kept here, and go through the same drift check as the
         sparse modes' -- which also counts the settled steps the lazy preconditioner needs."""
-        if not isinstance(K, SparsePlusLowRank):
-            raise ValueError(f"The kernel returned a SparsePlusLowRank covariance at first and a "
-                             f"{type(K).__name__} now; it has to return the same structure every time.")
         warm = self._record_evaluation(self.addKV(K.sparse, V), self.Sparkle_solutions if x0 is not None else None)
         factor = self.sparse_plus_low_rank_factorization(K, V, warm_start=warm, training=True)
         y_mean = self.y_data - self.mean_columns(m)

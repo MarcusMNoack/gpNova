@@ -224,15 +224,14 @@ def stack_augmented_covariance(K, B, D):
 
 
 def _reject_low_rank(matrix):
+    """gp2Scale's blocks are sparse matrices; a structure has its own kernel class."""
     if isinstance(matrix, SparsePlusLowRank):
-        raise ValueError("gp2Scale without the mask does not support kernels returning SparsePlusLowRank: "
-                         "use gp2Scale_mask=True with a gpnova.SparseKernel that has features (the low-rank "
-                         "term), or the kernel without gp2Scale.")
+        raise ValueError("gp2Scale's blocks cannot be SparsePlusLowRank: a sparse near field plus a low-rank far "
+                         "field is a gpnova.kernels.SparsePlusLowRankKernel(SparseKernel(...), LowRankKernel(...)), "
+                         "which evaluates its near field on its mask.")
     if isinstance(matrix, LowRank):
-        raise ValueError("gp2Scale does not support kernels returning LowRank: gp2Scale assembles a "
-                         "sparse K. Use the kernel without gp2Scale, where it selects the exact "
-                         "low-rank mode, or, for a sparse near field plus a low-rank far field, "
-                         "gp2Scale_mask=True with a gpnova.SparseKernel that has features.")
+        raise ValueError("gp2Scale's blocks cannot be LowRank: a low-rank kernel is a "
+                         "gpnova.kernels.LowRankKernel, used without gp2Scale, where K is never formed.")
 
 
 def _as_csr(matrix):
