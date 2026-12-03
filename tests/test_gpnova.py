@@ -9590,7 +9590,7 @@ def test_mask_of_the_wendland_sparse_kernel_equals_the_sparse_gp(gp2Scale):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         gm = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), gp2Scale=gp2Scale,
-                hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+                linalg_mode="sparseLU")
         gs = GP(x, y, h, noise_variances=nv, kernel_function=wendland_anisotropic_gp2Scale_cpu_sparse,
                 linalg_mode="sparseLU")
     assert gm.dask_client is None and isinstance(gm.prior.covariance_engine, MaskedCovariance)
@@ -9648,15 +9648,11 @@ def test_mask_follows_the_bounds_and_hyperparameters_beyond_them():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         gp = GP(x, y, np.array([1.0, 0.2, 0.3]), kernel_function=_mask_kernel(), noise_variances=nv,
-                hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+                linalg_mode="sparseLU")
     mask = gp.prior.covariance_engine.mask
-    gp.prior.update_mask_bounds(_MASK_BOUNDS)  # the same bounds keep the mask
+    # training with the bounds the radius came from keeps the mask; other bounds rebuild it for their radius
+    gp.train(hyperparameter_bounds=_MASK_BOUNDS, method="mcmc", max_iter=20, mcmc_args={"seed": 0})
     assert gp.prior.covariance_engine.mask is mask
-    # training without bounds uses the GP's own; other bounds rebuild the mask for their radius
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        gp.train(method="mcmc", max_iter=20, mcmc_args={"seed": 0})
-    assert not any("Default hyperparameter_bounds" in str(w.message) for w in caught)
     narrow = np.array([[0.1, 10.], [0.01, 0.12], [0.01, 0.12]])
     gp.train(hyperparameter_bounds=narrow, method="mcmc", max_iter=20, mcmc_args={"seed": 0})
     assert np.array_equal(gp.prior.kernel.support_radius, [0.12, 0.12])
@@ -9721,10 +9717,12 @@ def test_sparse_kernel_gp_arguments_are_checked():
     x, y, nv = _mask_data(50)
     h = np.array([1.0, 0.1, 0.1])
     with pytest.raises(ValueError, match=r"\(H, 2\) array"):
-        GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), hyperparameter_bounds=np.array([[1., 0.1]]))
-    # the mask flag is gone: a SparseKernel means the mask, with or without gp2Scale
+        GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel()).train(hyperparameter_bounds=np.array([[1., 0.1]]))
+    # the mask flag is gone: a SparseKernel means the mask, with or without gp2Scale; bounds are for training
     with pytest.raises(TypeError, match="gp2Scale_mask"):
         GP(x, y, h, noise_variances=nv, gp2Scale_mask=True)
+    with pytest.raises(TypeError, match="hyperparameter_bounds"):
+        GP(x, y, h, noise_variances=nv, hyperparameter_bounds=_MASK_BOUNDS)
     gp = GP(x, y, h, noise_variances=nv, kernel_function=SparseKernel(wendland_anisotropic_paired, support_radius=0.3))
     assert np.isclose(gp.log_likelihood(), GP(x, y, h, noise_variances=nv,
                                               kernel_function=wendland_anisotropic_gp2Scale_cpu).log_likelihood())
@@ -9755,10 +9753,10 @@ def test_mask_computes_on_the_host_and_pickles():
     x, y, nv = _mask_data(100)
     # a mask that fits in one part (gp2Scale_batch_size pairs) stays on the host
     gp = GP(x, y, np.array([1.0, 0.1, 0.1]), noise_variances=nv, kernel_function=_mask_kernel(), gp2Scale=True,
-            hyperparameter_bounds=_MASK_BOUNDS, dask_client=_FakeClient(), linalg_mode="sparseLU")
+            dask_client=_FakeClient(), linalg_mode="sparseLU")
     assert gp.prior.covariance_engine.client is not None and gp.prior.covariance_engine._mask_futures is None
     copy = pickle.loads(pickle.dumps(gp))
-    assert copy.prior.covariance_engine.mask is None and np.array_equal(copy._hyperparameter_bounds, _MASK_BOUNDS)
+    assert copy.prior.covariance_engine.mask is None
     assert np.isclose(copy.log_likelihood(hyperparameters=gp.hyperparameters), gp.log_likelihood(), rtol=1e-12)
     assert copy.prior.covariance_engine.mask is not None
     assert copy.prior.covariance_engine.prior is copy.prior and copy.prior.kernel is not gp.prior.kernel
@@ -9797,15 +9795,14 @@ def test_mask_distributed_over_dask_equals_the_host(client):
     xp = np.random.default_rng(5).random((20, 2))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        host = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), hyperparameter_bounds=_MASK_BOUNDS,
-                  linalg_mode="sparseLU")
+        host = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), linalg_mode="sparseLU")
         # 225 pairs per part: the mask's ~2700 pairs go out in parts; without gp2Scale the client is not used
         unused = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), dask_client=client,
                     gp2Scale_batch_size=225, linalg_mode="sparseLU")
         assert unused.prior.covariance_engine.client is None and unused.prior.covariance_engine._mask_futures is None
         del unused
         dist = GP(x, y, h, noise_variances=nv, kernel_function=_mask_kernel(), gp2Scale=True, dask_client=client,
-                  gp2Scale_batch_size=225, hyperparameter_bounds=_MASK_BOUNDS, linalg_mode="sparseLU")
+                  gp2Scale_batch_size=225, linalg_mode="sparseLU")
     x_future, part_futures, part_ranges = dist.prior.covariance_engine._mask_futures
     assert len(part_futures) > 5 and part_ranges[-1][1] == len(dist.prior.covariance_engine.mask.rows)
     assert abs(dist.prior.K - host.prior.K).max() < 1e-14
@@ -9862,8 +9859,7 @@ def test_mask_large_append_with_a_client_is_recomputed(client):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         gp = GP(x, y, np.array([1.0, 0.1, 0.15]), noise_variances=nv, kernel_function=_mask_kernel(), gp2Scale=True,
-                dask_client=client, gp2Scale_batch_size=144, hyperparameter_bounds=_MASK_BOUNDS,
-                linalg_mode="sparseLU")
+                dask_client=client, gp2Scale_batch_size=144, linalg_mode="sparseLU")
     gp.update_gp_data(xn[:2], yn[:2], noise_variances_new=nn[:2])  # small: extended on the host
     assert gp.prior.covariance_engine._mask_futures is None and gp.prior.covariance_engine.mask.n == 102
     gp.log_likelihood(hyperparameters=gp.hyperparameters)  # the next evaluation scatters the new parts

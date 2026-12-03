@@ -31,10 +31,10 @@ at its entries: the upper triangle, mirrored into a CSR matrix whose structure i
 evaluation refills only the values. The kernel is a :py:class:`gpnova.SparseKernel`, a paired kernel (one value
 per pair of points) with a support radius (a number, one per dimension, or a function of the points, for
 non-stationary kernels) or a support function. The support is the worst case and the user's responsibility; the
-kernel must be monotonic in its hyperparameters. Without a kernel, the default is the anisotropic Wendland kernel
-with the upper bounds of its length scales as the radius, which needs the new ``hyperparameter_bounds`` argument
-of :py:class:`gpnova.GP` (also the default bounds of :py:meth:`gpnova.GP.train`); training with other bounds
-rebuilds the mask, and length scales beyond the radius grow it with a warning. With a ``dask_client``, the mask's pairs
+kernel must be monotonic in its hyperparameters. :py:func:`gpnova.kernels.wendland_sparse_kernel` is the
+anisotropic Wendland kernel on the mask, with the upper bounds of its length scales as the radius; training with
+other bounds (``train(hyperparameter_bounds=...)``) rebuilds the mask, and length scales beyond the radius grow it
+with a warning. ``GP`` takes no ``hyperparameter_bounds``: bounds are a training setting. With a ``dask_client``, the mask's pairs
 are cut into parts of ``gp2Scale_batch_size`` pairs, scattered once and kept on the workers, so each evaluation
 sends only the hyperparameters and gets one value vector back per part. An append evaluates only the new pairs; a mask that fits in one part, or a GP
 without a client, is computed on the host. :py:func:`gpnova.distance_support` is the KD-tree search, public.

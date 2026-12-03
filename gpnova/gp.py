@@ -378,10 +378,6 @@ class GP:
         re-sort on the host. Row-wise cannot exploit symmetry and so doubles the kernel evaluations, but
         it removes the host as a bottleneck and lowers its peak memory considerably; it is
         the better choice when assembly, not kernel evaluation, dominates the run time.
-    hyperparameter_bounds : np.ndarray, optional
-        Bounds (H x 2) on the hyperparameters, the default for :py:meth:`train` when it gets
-        none. A :py:func:`gpnova.kernels.wendland_sparse_kernel` rebuilds its mask for the
-        bounds training uses, the upper bounds of the length scales being its radius.
     dask_client : dask.distributed.Client, optional
         A dask client for gp2Scale, asynchronous training, and certain linear algebra operations.
         On HPC architecture, this client is provided by the job script. Please have a look at the examples.
@@ -704,13 +700,14 @@ class GP:
     :py:func:`wendland_sparse_kernel(radius) <gpnova.kernels.wendland_sparse_kernel>`,
     hyperparameters [signal variance, one length scale per dimension], whose support around
     each point is the ellipsoid with the length scales as semi-axes, and whose radius is the
-    upper bounds of the length scales. It follows the bounds: training with other bounds
-    rebuilds the mask, and length scales beyond the radius grow it, with a warning::
+    upper bounds of the length scales. It follows the bounds :py:meth:`train` gets: other
+    upper bounds rebuild the mask, and length scales beyond the radius grow it, with a warning::
 
         from gpnova.kernels import wendland_sparse_kernel
         bounds = np.array([[0.01, 10.], [0.001, 0.1], [0.001, 0.1]])
-        gp = GP(x, y, init_hyperparameters=np.array([1.0, 0.05, 0.05]), hyperparameter_bounds=bounds,
+        gp = GP(x, y, init_hyperparameters=np.array([1.0, 0.05, 0.05]),
                 kernel_function=wendland_sparse_kernel(bounds[1:, 1]))
+        gp.train(hyperparameter_bounds=bounds)
 
     Your own kernel, the same one written out::
 
@@ -756,7 +753,6 @@ class GP:
         dask_client=None,
         gp2Scale_batch_size=10000,
         gp2Scale_distribution="blockwise",
-        hyperparameter_bounds=None,
         linalg_mode=None,
         gradient_per_direction=False,
         args=None,
@@ -791,13 +787,6 @@ class GP:
                 warnings.warn(f"multi_task_mode='kronecker' brings its own linear algebra; "
                               f"linalg_mode={linalg_mode!r} is ignored.")
                 linalg_mode = None
-        if hyperparameter_bounds is not None:
-            hyperparameter_bounds = np.asarray(hyperparameter_bounds, dtype=float)
-            if hyperparameter_bounds.ndim != 2 or hyperparameter_bounds.shape[1] != 2 or \
-                    np.any(hyperparameter_bounds[:, 0] > hyperparameter_bounds[:, 1]):
-                raise ValueError(f"hyperparameter_bounds must be an (H, 2) array of [lower, upper] pairs, "
-                                 f"got shape {hyperparameter_bounds.shape}.")
-        self._hyperparameter_bounds = hyperparameter_bounds
         # Check gp2Scale. A mask is computed on the host without a client, so none is created for it.
         masked = isinstance(kernel_function, (SparseKernel, SparsePlusLowRankKernel))
         dask_client = self.initialize_gp2Scale_dask_client(gp2Scale, dask_client, create_client=not masked)
@@ -1542,13 +1531,16 @@ class GP:
             if dask_client is None: raise Exception("Please provide a dask_client for asynchronous training")   # pragma: no cover
         
         #hyperparameter bounds and init checks
-        if hyperparameter_bounds is None and self._hyperparameter_bounds is not None:
-            hyperparameter_bounds = self._hyperparameter_bounds
-        elif hyperparameter_bounds is None:
+        if hyperparameter_bounds is None:
             hyperparameter_bounds = self._get_default_hyperparameter_bounds()
             warnings.warn("Default hyperparameter_bounds initialized because none were provided. "
                           "This will fail for custom kernel,"
                           " mean, or noise functions")
+        hyperparameter_bounds = np.asarray(hyperparameter_bounds, dtype=float)
+        if hyperparameter_bounds.ndim != 2 or hyperparameter_bounds.shape[1] != 2 or \
+                np.any(hyperparameter_bounds[:, 0] > hyperparameter_bounds[:, 1]):
+            raise ValueError(f"hyperparameter_bounds must be an (H, 2) array of [lower, upper] pairs, "
+                             f"got shape {hyperparameter_bounds.shape}.")
         # a wendland_sparse_kernel takes its mask's radius from the bounds
         self.prior.update_mask_bounds(hyperparameter_bounds)
         if init_hyperparameters is None:
@@ -2913,7 +2905,6 @@ class GP:
 
     def __getstate__(self):
         state = dict(
-            _hyperparameter_bounds=self._hyperparameter_bounds,
             data=self.data,
             prior=self.prior,
             likelihood=self.likelihood,
