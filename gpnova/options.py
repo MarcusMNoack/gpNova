@@ -325,7 +325,9 @@ class LowRankOptions:
     Attributes
     ----------
     rank : int or None
-        The rank r. Set by ``linalg_mode="low_rank_<r>"``; required for ``"low_rank"``.
+        The rank r. Set by ``linalg_mode="low_rank_<r>"``; required for ``"low_rank"``. Not
+        for a :py:class:`LowRankKernel <gpnova.kernels.LowRankKernel>`, whose rank is the
+        number of its basis functions: a rank given there is ignored with a warning.
     residual_tol : float
         Warn when the rank-r factor leaves out more than this fraction of trace(K).
         Default 1e-8.

@@ -126,7 +126,8 @@ class GPkv:
         # Resolve aliases like "sparseCGpre_amg" → mode "sparseCGpre" with
         # options.preconditioner.type="amg", and "low_rank_<r>" → options.low_rank.rank.
         # Written back to data.options so downstream calls see the canonical setting.
-        if isinstance(linalg_mode, str):
+        # A LowRankKernel needs no rank, so a bare "low_rank" is not resolved for it (that asks for one).
+        if isinstance(linalg_mode, str) and not (isinstance(self.K, LowRank) and linalg_mode.lower() == "low_rank"):
             linalg_mode, self.options = resolve_gp2scale_linalg_mode(linalg_mode, self.options)
 
         self.linalg_mode = linalg_mode  ###there should only be one mode
@@ -185,6 +186,12 @@ class GPkv:
             if linalg_mode is not None and linalg_mode != "low_rank":
                 warnings.warn(f"A LowRankKernel selects the low-rank mode; linalg_mode={linalg_mode!r} is "
                               f"ignored.")
+            if self.options.low_rank.rank is not None:
+                warnings.warn(f"The rank of a LowRankKernel is the number of its basis functions, here {K.rank} "
+                              f"(for a FourierKernel, 2 * n_frequencies); the rank "
+                              f"{self.options.low_rank.rank} given by linalg_mode='low_rank_<r>' or "
+                              f"options.low_rank.rank is ignored. It applies only to a plain kernel function, "
+                              f"whose K is then approximated by a rank-r pivoted Cholesky factor.")
             self.mode = "low_rank"
         elif self.sparse_K: self.mode = self._select_sparse_mode(K)
         elif linalg_mode is not None: self.mode = linalg_mode

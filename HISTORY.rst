@@ -86,7 +86,9 @@ dense or sparse matrix; every other structure comes from a class, and a plain fu
   :py:class:`gpnova.kernels.FourierKernel` is a ``LowRankKernel``; its ``features`` method is now
   ``basis_functions``. Basis functions may return phi as a scipy sparse matrix or array (localized bases): the
   factor then stays sparse in the Woodbury factorization, the gradient, the posterior and appends, also as a
-  ``SparsePlusLowRankKernel``'s far field, with the same results as the dense phi.
+  ``SparsePlusLowRankKernel``'s far field, with the same results as the dense phi. Its rank is the number of
+  basis functions; a rank given as ``options.low_rank.rank`` or ``linalg_mode="low_rank_<r>"`` was silently
+  ignored and now warns, and ``linalg_mode="low_rank"`` no longer asks a ``LowRankKernel`` for a rank.
 * :py:class:`gpnova.SparsePlusLowRankKernel` ``(SparseKernel, LowRankKernel)`` is the one way to SPARKLE: the near
   field on its mask, exactly as a ``SparseKernel``, plus the far field.
 * :py:class:`gpnova.KroneckerKernel` ``(input_kernel, output_factors, input_kernel_grad=None,

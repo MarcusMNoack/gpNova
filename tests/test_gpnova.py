@@ -9112,9 +9112,15 @@ def test_low_rank_kernel_rejections():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         gp = GP(x, y, h, noise_variances=noise, kernel_function=k, linalg_mode="Chol")
-        GP(x, y, h, noise_variances=noise, kernel_function=k, linalg_mode="low_rank_7")
-    assert gp.kv.mode == "low_rank"
+        given_rank = [GP(x, y, h, noise_variances=noise, kernel_function=k, linalg_mode="low_rank_7"),
+                      GP(x, y, h, noise_variances=noise, kernel_function=k, options={"low_rank": {"rank": 7}})]
+        bare = GP(x, y, h, noise_variances=noise, kernel_function=k, linalg_mode="low_rank")  # no rank needed
+    assert gp.kv.mode == "low_rank" and bare.kv.mode == "low_rank"
     assert sum("selects the low-rank mode" in str(w.message) for w in caught) == 1
+    # the kernel's rank wins over a rank given either way, with a warning naming both
+    rank_warnings = [str(w.message) for w in caught if "rank of a LowRankKernel" in str(w.message)]
+    assert len(rank_warnings) == 2 and all("here 20" in m and "rank 7" in m for m in rank_warnings)
+    assert all(g.kv.low_rank_factor.rank == 20 for g in given_rank)
     # a structure comes from a kernel class: a plain function returning one raises, naming the class
     phi = k.basis_functions(x, h)
     for returned, cls in ((lambda a, b, hh: k(a, b, hh), "LowRankKernel"),
