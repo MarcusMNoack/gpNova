@@ -139,6 +139,14 @@ class GPdata:
         self.point_number = len(self.x_data)
         self._check_for_nan()
 
+    @staticmethod
+    def task_index(x):
+        """The task of each Cartesian point (see :py:meth:`_cartesian_transform`): its last
+        coordinate, or the second element of a non-Euclidean [point, task] pair -- read per
+        point, never by asking numpy about x."""
+        if isinstance(x, np.ndarray): return x[:, -1].astype(int)
+        return np.array([p[1] for p in x], dtype=int)
+
     def _cartesian_transform(self, x_data, y_data, noise_variances):
         """Every observed (point, task) pair becomes one point [x, task] (a Euclidean x gets the
         task index appended, a non-Euclidean point is paired with it), task-major; NaN outputs

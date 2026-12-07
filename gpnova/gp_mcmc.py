@@ -219,6 +219,15 @@ def summarize(trace, burn_in=0.5):
             "acceptance rate": float(np.mean(accepted)) if len(accepted) else np.nan}
 
 
+def resolve_break_condition(break_condition):
+    """``break_condition`` as a function of the sampler: None never breaks, ``"default"`` is
+    gpMCMC's single-chain heuristic (see :py:meth:`gpMCMC.run_mcmc`), a callable is kept."""
+    if break_condition is None: return lambda mcmc: False
+    if callable(break_condition): return break_condition
+    if break_condition == "default": return gpMCMC._default_break_condition
+    raise Exception("No valid input for break condition provided!")
+
+
 class gpMCMC:
     """
     This class allows the user to customize an MCMC via user-defined proposal distributions and a prior.
@@ -373,10 +382,7 @@ class gpMCMC:
         assert 0. <= burn_in < 1., "burn_in must be a fraction in [0, 1)"
 
         #break condition
-        if break_condition is None: break_condition = lambda a: False
-        elif break_condition == "default": break_condition = self._default_break_condition
-        elif callable(break_condition): pass
-        else: raise Exception("No valid input for break condition provided!")
+        break_condition = resolve_break_condition(break_condition)
         if run_in_every_iteration is None: run_in_every_iteration = lambda a: False
 
         self.rng = np.random if rng is None else (

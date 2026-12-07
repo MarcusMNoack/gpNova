@@ -140,6 +140,9 @@ class GPprior:
     def y_data(self):
         return self.data.y_data
 
+    def task_index(self, x):
+        return self.data.task_index(x)
+
     @property
     def gradient_per_direction(self):
         return self.data.gradient_per_direction
@@ -467,18 +470,11 @@ class GPprior:
             raise Exception("Wrong dim in default mean function")
         return mean
 
-    @staticmethod
-    def _task_index(x):
-        """The task of each Cartesian point: its last coordinate, or the second element of a
-        non-Euclidean [point, task] pair -- read per point, never by asking numpy about x."""
-        if isinstance(x, np.ndarray): return x[:, -1].astype(int)
-        return np.array([p[1] for p in x], dtype=int)
-
     def _task_means(self, x):
         """Each point's task average of y_data; a task without observations (all NaN in the
         data given) gets the overall average."""
-        tasks, y = self._task_index(self.x_data), self.y_data[:, 0]
-        wanted = self._task_index(x)
+        tasks, y = self.task_index(self.x_data), self.y_data[:, 0]
+        wanted = self.task_index(x)
         n_tasks = max(tasks.max(), wanted.max(initial=0)) + 1
         counts = np.bincount(tasks, minlength=n_tasks)
         sums = np.bincount(tasks, weights=y, minlength=n_tasks)

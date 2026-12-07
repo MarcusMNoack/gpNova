@@ -1031,6 +1031,29 @@ class GP:
     def _batch_size(self):
         return self.prior.batch_size
 
+    def _task_index(self, x):
+        return self.data.task_index(x)
+
+    def _update_mask_bounds(self, bounds):
+        return self.prior.update_mask_bounds(bounds)
+
+    # the marginal likelihood's functions, the defaults train() hands the trainer
+    @property
+    def _log_likelihood_function(self):
+        return self.marginal_likelihood.log_likelihood
+
+    @property
+    def _neg_log_likelihood_function(self):
+        return self.marginal_likelihood.neg_log_likelihood
+
+    @property
+    def _neg_log_likelihood_gradient_function(self):
+        return self.marginal_likelihood.neg_log_likelihood_gradient
+
+    @property
+    def _neg_log_likelihood_hessian_function(self):
+        return self.marginal_likelihood.neg_log_likelihood_hessian
+
     def _log_likelihood_variance(self):
         return self.marginal_likelihood.log_likelihood_variance()
 
@@ -1542,7 +1565,7 @@ class GP:
             raise ValueError(f"hyperparameter_bounds must be an (H, 2) array of [lower, upper] pairs, "
                              f"got shape {hyperparameter_bounds.shape}.")
         # a wendland_sparse_kernel takes its mask's radius from the bounds
-        self.prior.update_mask_bounds(hyperparameter_bounds)
+        self._update_mask_bounds(hyperparameter_bounds)
         if init_hyperparameters is None:
             if out_of_bounds(self.hyperparameters, hyperparameter_bounds):
                 init_hyperparameters = np.random.uniform(low=hyperparameter_bounds[:, 0],
@@ -1563,16 +1586,16 @@ class GP:
             if user_provided_obj:
                 warnings.warn("MCMC always optimizes the log marginal likelihood; "
                               "the user-defined objective_function is ignored.")
-            objective_function = self.marginal_likelihood.log_likelihood
+            objective_function = self._log_likelihood_function
         elif objective_function is None:
-            objective_function = self.marginal_likelihood.neg_log_likelihood
+            objective_function = self._neg_log_likelihood_function
         if user_provided_obj and objective_function_gradient is None and method in ('local', 'hgdl'):
             raise Exception("A gradient (and Hessian) of the objective function must be provided "
                             "for method='local' or method='hgdl'.")
         if objective_function_gradient is None:
-            objective_function_gradient = self.marginal_likelihood.neg_log_likelihood_gradient
+            objective_function_gradient = self._neg_log_likelihood_gradient_function
         if objective_function_hessian is None:
-            objective_function_hessian = self.marginal_likelihood.neg_log_likelihood_hessian
+            objective_function_hessian = self._neg_log_likelihood_hessian_function
 
         # For `bo`, hand the optimizer the likelihood's own precision when it has one.
         # In the sparse modes the log-determinant is a stochastic-Lanczos estimate, so
@@ -2354,7 +2377,7 @@ class GP:
         variance of its own (at most one observation, or a constant) uses the overall variance;
         one without observations (all NaN) also the overall mean."""
         if self._multi_task == "cartesian":
-            y, tasks = self.y_data[:, 0], self.prior._task_index(self.x_data)
+            y, tasks = self.y_data[:, 0], self._task_index(self.x_data)
         else:
             y = self.y_data.ravel(order='F')
             tasks = np.repeat(np.arange(self.y_data.shape[1]), self.y_data.shape[0])

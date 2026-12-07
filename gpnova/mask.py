@@ -215,6 +215,39 @@ class MaskedCovariance:
     def args(self):
         return self.prior.args
 
+    # the kernel's (a SparseKernel or SparsePlusLowRankKernel), with the user's args bound
+    @property
+    def radius_hyperparameters(self):
+        return self.kernel.radius_hyperparameters
+
+    @property
+    def support_radius(self):
+        return self.kernel.support_radius
+
+    @property
+    def sparse_kernel(self):
+        return self.kernel.sparse_kernel
+
+    def with_radius(self, radius):
+        return self.kernel.with_radius(radius)
+
+    def support_tree(self, x):
+        return self.kernel.support_tree(x)
+
+    def pairs(self, x1, x2=None, tree1=None):
+        return self.kernel.pairs(x1, x2, tree1=tree1)
+
+    def evaluate(self, x1, x2, i, j, hyperparameters):
+        return self.kernel.evaluate(x1, x2, i, j, hyperparameters, self.args)
+
+    def covariance(self, S, x1, x2, hyperparameters):
+        """The kernel's values on the mask, S, as K (a SparsePlusLowRankKernel adds its far field)."""
+        return self.kernel.covariance(S, x1, x2, hyperparameters, self.args)
+
+    def basis(self, x, hyperparameters):
+        """A SparsePlusLowRankKernel's far-field basis functions."""
+        return self.kernel.low_rank_kernel.basis(x, hyperparameters, self.args)
+
     @property
     def x_data(self):
         return self.prior.x_data
@@ -233,7 +266,7 @@ class MaskedCovariance:
         self._check_mask_radius(hyperparameters)
         if self.mask is None or self.mask.n != len(x):
             # dropping the old futures releases them (overwrite, as for a persistent scatter)
-            self.mask, self._mask_futures = Mask(*self.kernel.pairs(x), len(x)), None
+            self.mask, self._mask_futures = Mask(*self.pairs(x), len(x)), None
             logger.debug("mask built: {} points, {} stored entries ({:.1f} per row)",
                          len(x), self.mask.nnz, self.mask.nnz / max(len(x), 1))
         rows, cols = self.mask.rows, self.mask.cols
@@ -243,12 +276,12 @@ class MaskedCovariance:
                 # a list scatters element-wise: the parts are spread over the workers, x is broadcast
                 part_futures = self.client.scatter(parts, workers=self.compute_workers, hash=False)
                 self._mask_futures = (scatter(self.client, x, self.compute_workers), part_futures, part_ranges)
-            v = distributed_mask_values(self.client, self.kernel.sparse_kernel, hyperparameters,
+            v = distributed_mask_values(self.client, self.sparse_kernel, hyperparameters,
                                         *self._mask_futures, args=self.args)
         else:
-            v = self.kernel.evaluate(x, x, rows, cols, hyperparameters, self.args)
+            v = self.evaluate(x, x, rows, cols, hyperparameters)
         # a SparsePlusLowRankKernel adds its far field: SparsePlusLowRank, the mask its sparse part
-        return self.kernel.covariance(self.mask.assemble(v), x, x, hyperparameters, self.args)
+        return self.covariance(self.mask.assemble(v), x, x, hyperparameters)
 
     def data_cross_covariance(self, x_pred, hyperparameters):
         """k(x_data, x_pred) for the posterior, sparse, the prediction points searched in the
@@ -276,14 +309,14 @@ class MaskedCovariance:
         if mask is None or mask.n != n_old or not mask.holds(K):
             self.mask = None
             return self.prior_covariance(self.x_data, hyperparameters)
-        i1, j1 = self.kernel.pairs(x_old, x_new)
-        i2, j2 = self.kernel.pairs(x_new)
+        i1, j1 = self.pairs(x_old, x_new)
+        i2, j2 = self.pairs(x_new)
         if self.client is not None and len(i1) + len(i2) > self.batch_size:
             self.mask = None
             return self.prior_covariance(self.x_data, hyperparameters)
         values = np.concatenate([mask.upper_values(K),
-                                 self.kernel.evaluate(x_old, x_new, i1, j1, hyperparameters, self.args),
-                                 self.kernel.evaluate(x_new, x_new, i2, j2, hyperparameters, self.args)])
+                                 self.evaluate(x_old, x_new, i1, j1, hyperparameters),
+                                 self.evaluate(x_new, x_new, i2, j2, hyperparameters)])
         self.mask = mask.extended(np.concatenate([i1, i2 + n_old]), np.concatenate([j1, j2]) + n_old,
                                   n_old + len(x_new))
         self._mask_futures = None  # the parts are cut from the new pair list when next distributed
@@ -291,7 +324,7 @@ class MaskedCovariance:
         S = self.mask.assemble(values)
         if not isinstance(self.K, SparsePlusLowRank): return S
         # the far field's factor for the old points is unchanged: append the new points' basis functions
-        phi_new = self.kernel.low_rank_kernel.basis(x_new, hyperparameters, self.args)
+        phi_new = self.basis(x_new, hyperparameters)
         return SparsePlusLowRank(S, LowRank(vstack_factors([self.K.low_rank.left, phi_new])))
 
     def data_replaced(self):
@@ -303,10 +336,10 @@ class MaskedCovariance:
         :py:func:`gpnova.kernels.wendland_sparse_kernel` takes its support radius from them, so
         its mask is rebuilt when they change. Any other SparseKernel states its own worst case,
         and bounds do not touch it."""
-        idx = self.kernel.radius_hyperparameters
+        idx = self.radius_hyperparameters
         if idx is None: return
         radius = np.asarray(bounds, dtype=float)[idx, 1]
-        if not np.array_equal(radius, self.kernel.support_radius):
+        if not np.array_equal(radius, self.support_radius):
             self._set_mask_radius(radius)
 
     ##############################################################
@@ -314,9 +347,9 @@ class MaskedCovariance:
         """A kernel from wendland_sparse_kernel: hyperparameters beyond the radius the mask was
         built for (set_hyperparameters, a posterior call with explicit ones) would lose
         covariance entries, so the mask is rebuilt for a radius covering them."""
-        idx = self.kernel.radius_hyperparameters
+        idx = self.radius_hyperparameters
         if idx is None: return
-        radius = self.kernel.support_radius
+        radius = self.support_radius
         h = np.asarray(hyperparameters, dtype=float)[idx]
         if np.any(h > radius):
             warnings.warn(f"The length scales {h} exceed the support radius {radius} the mask was built "
@@ -325,14 +358,14 @@ class MaskedCovariance:
 
     def _set_mask_radius(self, radius):
         logger.debug("mask: new support radius {}, mask rebuilt", radius)
-        self.kernel = self.kernel.with_radius(radius)
+        self.kernel = self.with_radius(radius)
         self.mask = None
 
     def _support_covariances(self, x1, x2, hyperparameters, tree1=None):
-        i, j = self.kernel.pairs(x1, x2, tree1=tree1)
-        v = self.kernel.evaluate(x1, x2, i, j, hyperparameters, self.args)
+        i, j = self.pairs(x1, x2, tree1=tree1)
+        v = self.evaluate(x1, x2, i, j, hyperparameters)
         S = sparse.csr_matrix((v, (i, j)), shape=(len(x1), len(x2)))
-        return self.kernel.covariance(S, x1, x2, hyperparameters, self.args)
+        return self.covariance(S, x1, x2, hyperparameters)
 
     def _data_support_tree(self):
         """The KD-tree of x_data for the posterior's pairs, kept on the mask (see Mask), or None
@@ -341,7 +374,7 @@ class MaskedCovariance:
         points took 10-14 s at 18.8 million data points, now 0.09 s after the first call."""
         mask = self.mask
         if mask is None or mask.n != len(self.x_data): return None
-        if mask.support_tree is None: mask.support_tree = self.kernel.support_tree(self.x_data)
+        if mask.support_tree is None: mask.support_tree = self.support_tree(self.x_data)
         return mask.support_tree
 
     def __getstate__(self):

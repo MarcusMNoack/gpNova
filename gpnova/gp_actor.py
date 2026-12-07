@@ -106,9 +106,8 @@ class _MCMCActor:
 
     def start(self):
         self._running = True
-        if self._break_condition == "default": condition = self._mcmc._default_break_condition
-        elif self._break_condition is None: condition = lambda mcmc_obj: False
-        else: condition = self._break_condition
+        from .gp_mcmc import resolve_break_condition
+        condition = resolve_break_condition(self._break_condition)
 
         def _break(mcmc_obj):
             return not self._running or condition(mcmc_obj)

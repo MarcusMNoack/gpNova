@@ -104,7 +104,7 @@ class GPkv:
         """
         Initialize the GPkv object. This class keeps track of the current state of the K+V matrix 
         and its inverse, as well as the current mode of linear algebra being used. It also provides 
-        methods for updating the state when new data is added or when hyperparameters are changed. 
+        methods for updating the state when new data is added or when hyperparameters changed. 
         The KVlinalg object is used to compute and update the K+V matrix and its inverse efficiently, depending on the chosen mode.
         """
 
@@ -186,10 +186,10 @@ class GPkv:
             if linalg_mode is not None and linalg_mode != "low_rank":
                 warnings.warn(f"A LowRankKernel selects the low-rank mode; linalg_mode={linalg_mode!r} is "
                               f"ignored.")
-            if self.options.low_rank.rank is not None:
+            if self.low_rank_options.rank is not None:
                 warnings.warn(f"The rank of a LowRankKernel is the number of its basis functions, here {K.rank} "
                               f"(for a FourierKernel, 2 * n_frequencies); the rank "
-                              f"{self.options.low_rank.rank} given by linalg_mode='low_rank_<r>' or "
+                              f"{self.low_rank_options.rank} given by linalg_mode='low_rank_<r>' or "
                               f"options.low_rank.rank is ignored. It applies only to a plain kernel function, "
                               f"whose K is then approximated by a rank-r pivoted Cholesky factor.")
             self.mode = "low_rank"
@@ -205,6 +205,14 @@ class GPkv:
     @options.setter
     def options(self, value):
         self.data.options = value
+
+    @property
+    def preconditioner_options(self):
+        return self.options.preconditioner
+
+    @property
+    def low_rank_options(self):
+        return self.options.low_rank
     
     @property
     def x_data(self):
@@ -261,11 +269,11 @@ class GPkv:
         :py:meth:`_matrix_drift`, and this remains only as an optional belt-and-braces
         cap for callers who want one.
         """
-        return self.options.preconditioner.refresh_interval
+        return self.preconditioner_options.refresh_interval
 
     def _preconditioner_signature(self):
         """The preconditioner settings the cached operator was built with (compared by equality)."""
-        return self.options.preconditioner
+        return self.preconditioner_options
 
     @staticmethod
     def matrix_fingerprint(KV):
@@ -337,7 +345,7 @@ class GPkv:
         Shared with the warm-start check, whose benefit falls off over a comparable
         range.
         """
-        return float(self.options.preconditioner.max_matrix_drift)
+        return float(self.preconditioner_options.max_matrix_drift)
 
     def _validated_warm_start(self, KV, x0, fingerprint=None):
         """Drop a warm start that was computed for a materially different K+V.
@@ -458,9 +466,9 @@ class GPkv:
         """
         if self._can_reuse_sparse_preconditioner(KV):
             return self._reuse_preconditioner()
-        if not self.options.preconditioner.lazy:
+        if not self.preconditioner_options.lazy:
             return self._build_preconditioner(KV)
-        settle_steps = self.options.preconditioner.settle_steps
+        settle_steps = self.preconditioner_options.settle_steps
         if self._preconditioner_refresh_interval() == 1:
             reason = "refresh interval 1, it could not be reused"
         elif self.Settled_steps < settle_steps:
@@ -473,7 +481,7 @@ class GPkv:
         return None
 
     def _preconditioner_type_name(self):
-        return self.options.preconditioner.resolved_type
+        return self.preconditioner_options.resolved_type
 
     def _reuse_preconditioner(self):
         self.Preconditioner_reuse_counter += 1
@@ -667,7 +675,7 @@ class GPkv:
 
     def low_rank_factorization(self, K, V):
         """The ``"low_rank"`` factorization of K + V; K and the noise vector V kept apart."""
-        return calculate_low_rank_factorization(K, V, self.options.low_rank.rank, options=self.options)
+        return calculate_low_rank_factorization(K, V, self.low_rank_options.rank, options=self.options)
 
     def sparse_plus_low_rank_factorization(self, K, V, warm_start=None, training=True, force_refresh=False):
         """The SPARKLE factorization of K + V = (S + V) + U U^T: A = S + V in the sparse mode
