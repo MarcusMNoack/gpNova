@@ -575,9 +575,9 @@ class GP:
           factor-based preconditioners. If the kernel support is too broad, ILU/IC
           failures are usually memory/fill failures, not proof that Krylov solvers are bad.
         - Prefer ``sparseCGpre_*`` as the primary path for covariance systems, which are
-          symmetric positive definite in the usual case. ``MINRES`` can be useful as a
-          comparison, but it may need a stricter ``options.krylov.minres_tol`` to satisfy
-          a raw relative residual check.
+          symmetric positive definite in the usual case. ``MINRES`` meets the same
+          relative residual (``options.krylov.minres_tol``, like ``cg_tol``), restarting
+          where its own stopping test would end early.
         - Sweep preconditioner parameters at the target scale. For ILU,
           ``options.preconditioner.ilu_drop_tol`` and ``ilu_fill_factor`` control a
           memory/solve-time tradeoff; a slightly more expressive factor can cost only

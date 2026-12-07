@@ -10305,6 +10305,46 @@ def test_minres_port_matches_scipy():
     assert np.allclose(_minres(times3, inner, np.ones(50))[0], np.full(50, 1 / 3))  # b is an eigenvector
 
 
+def _ill_conditioned_wendland_kv(n=600, noise=1e-4, seed=0):
+    """A 1-D Wendland K+V with small noise, and a smooth right-hand side."""
+    from scipy.spatial import cKDTree
+    rng = np.random.default_rng(seed)
+    x = np.sort(rng.random(n))
+    tree = cKDTree(x[:, None])
+    P = tree.sparse_distance_matrix(tree, 0.1, output_type="coo_matrix")
+    d = P.data / 0.1
+    K = sparse.coo_matrix(((1 - d) ** 4 * (4 * d + 1), (P.row, P.col)), shape=(n, n)).tocsr()
+    K.setdiag(1.0)
+    return (K + noise * sparse.identity(n)).tocsr(), np.sin(20 * x) + 0.01 * rng.standard_normal(n)
+
+
+def test_minres_tolerance_bounds_the_relative_residual(monkeypatch):
+    """options.krylov.minres_tol bounds ||b - A x|| / ||b||, as cg_tol does. MINRES's own test
+    is relative to ||A|| ||x||: on this K+V, scipy's MINRES at 1e-5 stops at 1e-2."""
+    from scipy.sparse.linalg import minres
+    import gpnova.gp_lin_alg as la
+    A, b = _ill_conditioned_wendland_kv()
+    relative_residual = lambda x: np.linalg.norm(b - A @ x) / np.linalg.norm(b)  # noqa: E731
+    assert relative_residual(minres(A, b, rtol=1e-5)[0]) > 1e-3   # the looser test, without the restarts
+    for tol in (1e-5, 1e-8):
+        x = la.calculate_sparse_minres(A, b, options={"krylov": {"minres_tol": tol}})[:, 0]
+        assert relative_residual(x) <= tol
+    warm = la.calculate_sparse_minres(A, b, x0=np.ones(len(b)))[:, 0]       # from a start, too
+    assert relative_residual(warm) <= 1e-5
+    # the restarts run on _minres as well (the GPU path), and give up with a warning
+    matvec, inner = (lambda v: A @ v), (lambda u, v: float(u @ v))
+    run = lambda x, rtol: la._minres(matvec, inner, b, x, rtol=rtol)  # noqa: E731
+    assert relative_residual(la._minres_to_tolerance(run, matvec, inner, b, None, 1e-5)[0]) <= 1e-5
+    monkeypatch.setattr(la, "_MINRES_RESTARTS", 0)
+    with pytest.warns(UserWarning, match="MINRES stopped at a relative residual"):
+        x, info = la._minres_to_tolerance(run, matvec, inner, b, None, 1e-5)
+    assert info == 0 and relative_residual(x) > 1e-5
+    # no restart after the iteration limit (the caller warns), nor for b = 0
+    limited = lambda x, rtol: la._minres(matvec, inner, b, x, rtol=rtol, maxiter=2)  # noqa: E731
+    assert la._minres_to_tolerance(limited, matvec, inner, b, None, 1e-5)[1] == 2
+    assert np.all(la.calculate_sparse_minres(A, np.zeros(len(b)))[:, 0] == 0)
+
+
 def test_minres_on_a_gpu_request_without_an_engine_solves_on_the_cpu(monkeypatch):
     import gpnova.gp_lin_alg as la
     monkeypatch.setattr(la, "get_gpu_engine", lambda options: None)

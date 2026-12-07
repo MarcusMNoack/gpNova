@@ -14,6 +14,7 @@ import importlib
 import time
 import warnings
 from collections import deque
+from functools import partial
 
 import numpy as np
 from loguru import logger
@@ -469,9 +470,6 @@ def sparse_preconditioner_failure_guidance(options=None):
         )
     guidance.append(
         "Preconditioner reuse across nearby K+V updates is automatic: the cached factor is kept until K+V drifts past `options.preconditioner.max_matrix_drift`, so no refresh interval needs setting."
-    )
-    guidance.append(
-        "If MINRES returns with a poor raw residual, try a stricter `options.krylov.minres_tol` before judging the method."
     )
     return " ".join(guidance)
 
@@ -1584,7 +1582,10 @@ def calculate_sparse_minres(KV, vec, x0=None, M=None, options=None, compute_devi
     """Solve the sparse symmetric system ``KV x = vec`` with MINRES.
 
     Honors ``options.krylov.minres_tol`` and ``options.krylov.minres_maxiter``.  ``x0`` is reshaped /
-    zero-padded to match ``vec`` before each per-column solve.
+    zero-padded to match ``vec`` before each per-column solve. ``minres_tol`` bounds the
+    relative residual ``||b - KV x|| / ||b||``, as ``cg_tol`` does for CG: MINRES's own
+    stopping test is looser, so it restarts until that holds
+    (:py:func:`_minres_to_tolerance`); ``minres_maxiter`` applies to each run.
 
     With ``compute_device="gpu"`` and no preconditioner, the solve runs on the GPU engine
     :py:func:`get_gpu_engine` selects (pytorch or cupy): KV is copied to the device once for
@@ -1613,12 +1614,54 @@ def calculate_sparse_minres(KV, vec, x0=None, M=None, options=None, compute_devi
         logger.debug("MINRES solve in progress ({}) ...", "cold start" if x0 is None else "warm start")
         res = np.zeros(vec.shape)
         for i in range(vec.shape[1]):
-            initial_guess = _column_initial_guess(x0, i)
-            res[:, i], exit_code = minres(KV, vec[:, i], M=M, rtol=minres_tol, x0=initial_guess, maxiter=maxiter)
+            b = vec[:, i]
+            run = partial(_scipy_minres_run, KV, b, M, maxiter)
+            res[:, i], exit_code = _minres_to_tolerance(run, KV.dot, np.dot, b, _column_initial_guess(x0, i),
+                                                        minres_tol)
             if exit_code != 0: warnings.warn(f"MINRES not successful (exit_code={exit_code})")
     logger.debug("MINRES compute time: {} seconds.", time.time() - st)
     assert np.ndim(res) == 2, "MINRES result must be 2-d"
     return res
+
+
+#: Restarts of :py:func:`_minres_to_tolerance` after the first MINRES run; one is usually enough.
+_MINRES_RESTARTS = 4
+
+
+def _scipy_minres_run(KV, b, M, maxiter, x, rtol):
+    """One run of scipy's MINRES from ``x``: (x, info)."""
+    return minres(KV, b, M=M, rtol=rtol, x0=x, maxiter=maxiter)
+
+
+def _minres_to_tolerance(run, matvec, inner, b, x, rtol):
+    """MINRES until ``||b - A x|| <= rtol ||b||``, the relative residual CG stops at.
+
+    MINRES's own test (Paige and Saunders; scipy's and :py:func:`_minres`) is
+    ``||r|| <= rtol ||A|| ||x||``, looser by the factor ``||A|| ||x|| / ||b||``, which can
+    reach the condition number of A. Measured on sparse Wendland K+V (N = 8000), the
+    default 1e-5 left relative residuals of 5e-4 to 3e-3 and solutions 6% to 89% off,
+    where CG at the same tolerance was within 0.3%. So the true residual is checked after
+    each run, and MINRES restarts from its result with its tolerance scaled down by the
+    measured shortfall: the factor depends on A and the solution, both nearly settled.
+
+    ``run(x, rtol)`` is one MINRES run from ``x`` (None: zero), returning ``(x, info)``;
+    ``matvec`` and ``inner`` as in :py:func:`_minres`, so that this runs on the GPU too.
+    Returns ``(x, info)``; info is the last run's, non-zero when it hit ``maxiter`` (then
+    no restart). Warns when the restarts end above ``rtol``.
+    """
+    b_norm = np.sqrt(inner(b, b))
+    run_rtol = rtol
+    for _ in range(_MINRES_RESTARTS + 1):
+        x, info = run(x, run_rtol)
+        if info != 0 or b_norm == 0: return x, info
+        r = b - matvec(x)
+        residual = np.sqrt(inner(r, r)) / b_norm
+        if residual <= rtol: return x, 0
+        run_rtol *= 0.5 * rtol / residual
+    warnings.warn(f"MINRES stopped at a relative residual of {residual:.1e}, above "
+                  f"options.krylov.minres_tol={rtol:g}, after {_MINRES_RESTARTS} restarts. K+V may be "
+                  f"too ill-conditioned for this tolerance in floating point.")
+    return x, 0
 
 
 def _minres(matvec, inner, b, x=None, rtol=1e-5, maxiter=None):
@@ -1706,8 +1749,10 @@ def _gpu_minres(KV, vec, x0, rtol, maxiter, engine, options):  # pragma: no cove
             res = np.zeros(vec.shape)
             for i in range(vec.shape[1]):
                 guess = _column_initial_guess(x0, i)
-                x, exit_code = _minres(matvec, inner, to_device(vec[:, i]),
-                                       None if guess is None else to_device(guess), rtol=rtol, maxiter=maxiter)
+                b = to_device(vec[:, i])
+                x, exit_code = _minres_to_tolerance(
+                    lambda x, run_rtol: _minres(matvec, inner, b, x, rtol=run_rtol, maxiter=maxiter),
+                    matvec, inner, b, None if guess is None else to_device(guess), rtol)
                 res[:, i], x = to_host(x), None  # no device vector left when the memory is released
                 if exit_code != 0: warnings.warn(f"MINRES not successful (exit_code={exit_code})")
             return res

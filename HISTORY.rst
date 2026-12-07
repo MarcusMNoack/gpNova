@@ -57,6 +57,15 @@ case measured, at 50 within one.
 ``method='bo'`` returns hyperparameters within the bounds: mapping a result on the upper bound back from the log scale
 could round past it (exp(log(0.04)) = 0.04000000000000001) and set off the out-of-bounds warning.
 
+``options.krylov.minres_tol`` now bounds the relative residual ``||b - (K+V) x|| / ||b||``, as ``cg_tol`` does,
+so **MINRES solutions change**. MINRES's own stopping test is relative to ``||K+V|| ||x||``, looser by up to the
+condition number of K+V: measured on sparse Wendland K+V (N = 8000, 3-d), the default 1e-5 left relative residuals
+of 5e-4 to 3e-3, solutions 6% to 89% off, and a likelihood error of up to 113 nats, where CG at 1e-5 was within
+0.3%. MINRES now checks the true residual and restarts from its result with a tolerance scaled by the shortfall,
+on the CPU and the GPU, and warns if it ends above the tolerance; the same matrices then solve to 2e-6 to 5e-6 (0.01%
+to 0.5% error), at roughly CG's cost (0.2-0.7 s -> 0.6-15 s; CG 0.4-13 s). This is the default solver of a sparse K
+above N = 2000 and the fallback of CG.
+
 ``compute_device="gpu"`` now also moves the sparse MINRES solves to the GPU, on pytorch or cupy, whichever
 ``options.gpu.engine`` selects (one implementation, scipy's MINRES written with array operators, runs on both). K+V
 is copied to the device for each solve and its memory released afterwards, for imate's log-determinant, which

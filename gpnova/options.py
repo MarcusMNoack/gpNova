@@ -141,7 +141,9 @@ class KrylovOptions:
     Attributes
     ----------
     cg_tol, minres_tol : float
-        Relative residual tolerances. Default 1e-5 each.
+        Relative residual tolerances, ``||b - (K+V) x|| / ||b||``. Default 1e-5 each.
+        MINRES's own stopping test is looser (relative to ``||K+V|| ||x||``), so it
+        restarts until the relative residual is within ``minres_tol``.
     cg_maxiter : int, None or "auto"
         CG iteration cap. ``"auto"`` (the default) is 5000 for plain CG and 500 with a
         preconditioner (a working one converges in tens of iterations); None is scipy's
@@ -149,7 +151,8 @@ class KrylovOptions:
         non-finite iterate (a broken preconditioner), is redone with unpreconditioned
         MINRES, with a warning.
     minres_maxiter : int or None
-        MINRES iteration cap. None (the default) is scipy's default.
+        MINRES iteration cap, per run (see ``minres_tol``). None (the default) is scipy's
+        default.
     block : bool
         Solve several right-hand sides with block CG instead of one by one. Default False.
     block_size : int or None
