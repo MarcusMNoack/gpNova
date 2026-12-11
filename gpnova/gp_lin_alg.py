@@ -196,11 +196,18 @@ def _imate_gpu_unavailable_reason():
     one. Ask imate itself, and ask the right question: ``imate.device`` counts the
     machine's GPUs whether or not imate was compiled for them, and the PyPI wheels are
     CPU-only, so a device count alone sent such an imate into ``gpu=True`` and an
-    ImportError. Only a CUDA build has the compiled ``imate._cu_trace_estimator``.
+    ImportError. Only a CUDA build has the compiled ``imate._cu_trace_estimator``, and
+    having it is not enough: a build against other CUDA libraries than the installed ones
+    is there and does not load (an undefined symbol), so the backend is imported here.
     """
     try:
         if importlib.util.find_spec("imate._cu_trace_estimator") is None:
             return "imate was built without CUDA support (rebuild it from source with USE_CUDA=1)"
+        try:
+            importlib.import_module("imate._cu_trace_estimator")
+        except ImportError as error:
+            return (f"imate's CUDA backend does not load ({error}); rebuild imate from source "
+                    f"with USE_CUDA=1")
         from imate.device import get_num_gpu_devices
         if int(get_num_gpu_devices()) > 0:  # pragma: no cover - needs a CUDA build of imate and a GPU
             return None
@@ -1450,9 +1457,17 @@ def _import_imate_logdet():
 
     Only a change imate actually made is undone, and it is restored to whatever was in
     place before, so a caller who set up their own ``showwarning`` keeps it.
+
+    imate is not a dependency of gpNova, so its absence is reported with what to do about it:
+    a sparse K reaches this point without ``gp2Scale``, whose own check never ran then.
     """
     showwarning_before = warnings.showwarning
-    from imate import logdet as imate_logdet
+    try:
+        from imate import logdet as imate_logdet
+    except ImportError as error:
+        raise ImportError("The stochastic log-determinant of a sparse K + V needs the imate package, which "
+                          "gpNova does not install: `pip install imate`. Without it, linalg_mode='sparseLU' "
+                          "computes the log-determinant exactly.") from error
     if warnings.showwarning is not showwarning_before:
         warnings.showwarning = showwarning_before
     return imate_logdet

@@ -7878,6 +7878,11 @@ def test_imate_gpu_gate_does_not_consult_torch_or_cupy():
         import importlib
         from imate.device import get_num_gpu_devices
         cuda_build = importlib.util.find_spec("imate._cu_trace_estimator") is not None
+        if cuda_build:                                    # a CUDA build counts only if its backend loads
+            try:
+                importlib.import_module("imate._cu_trace_estimator")
+            except ImportError:
+                cuda_build = False
         assert enabled == (cuda_build and int(get_num_gpu_devices()) > 0)
     except ImportError:                                   # pragma: no cover
         assert enabled is False
@@ -7949,6 +7954,53 @@ def test_imate_import_does_not_silence_every_later_warning():
         la._import_imate_logdet()
         warnings.warn("still visible", UserWarning)
     assert any("still visible" in str(w.message) for w in caught)
+
+
+def test_imate_cuda_backend_that_does_not_load_is_not_sent_to_the_gpu(monkeypatch):
+    """A CUDA build of imate whose backend fails to import (built against other CUDA libraries:
+    an undefined symbol) is present but unusable. gpu=True then raised an ImportError inside
+    imate; the log-determinant is computed on the CPU instead, with a warning naming the cause."""
+    import importlib
+    import gpnova.gp_lin_alg as la
+
+    la._import_imate_logdet()
+    backend = "imate._cu_trace_estimator"
+    real_find_spec, real_import_module = importlib.util.find_spec, importlib.import_module
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k:
+                        object() if name == backend else real_find_spec(name, *a, **k))
+
+    def broken(name, *a, **k):
+        if name == backend: raise ImportError("undefined symbol: cuCSCMatrix")
+        return real_import_module(name, *a, **k)
+
+    monkeypatch.setattr(importlib, "import_module", broken)
+    reason = la._imate_gpu_unavailable_reason()
+    assert "does not load" in reason and "undefined symbol: cuCSCMatrix" in reason
+    assert la._imate_gpu_enabled() is False
+    KV = sparse.csr_matrix(_spd(20, seed=53))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        logdet = la.calculate_random_logdet(KV, "gpu")
+    assert np.isfinite(logdet)
+    assert any("does not load" in str(w.message) for w in caught)
+
+    # a backend that loads on a machine without a device: imate's own count decides
+    import imate.device
+    monkeypatch.setattr(importlib, "import_module", lambda name, *a, **k:
+                        None if name == backend else real_import_module(name, *a, **k))
+    monkeypatch.setattr(imate.device, "get_num_gpu_devices", lambda: 0)
+    assert la._imate_gpu_unavailable_reason() == "imate reports no usable GPU device"
+
+
+def test_stochastic_logdet_without_imate_says_what_to_install(monkeypatch):
+    """A sparse K reaches the stochastic log-determinant without gp2Scale, whose imate check
+    never ran then: a clean install must say what is missing, not raise a bare import error."""
+    import gpnova.gp_lin_alg as la
+
+    monkeypatch.setitem(sys.modules, "imate", None)   # makes `from imate import ...` raise ImportError
+    with pytest.raises(ImportError, match="pip install imate") as raised:
+        la.calculate_random_logdet(sparse.csr_matrix(_spd(20, seed=52)), "cpu")
+    assert "sparseLU" in str(raised.value)
 
 
 def test_stochastic_logdet_warning_survives_the_imate_import():
