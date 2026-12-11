@@ -1,11 +1,10 @@
 [build-system]
-requires = ["hatchling", "hatch-vcs"]
+requires = ["hatchling >= 1.27", "hatch-vcs"]  # 1.27: SPDX license expressions (PEP 639)
 build-backend = "hatchling.build"
 
 [project]
 name = "gpnova"
 dependencies = [
-    "wheel",
     # Ranges, not `~=` pins: gpNova supports Python 3.10 through 3.14, and no single
     # scipy/numpy release covers that span. scipy 1.16 requires >=3.11 and has no cp314
     # wheel, while scipy 1.18 requires >=3.12 -- a `~=` pin therefore makes both ends of
@@ -31,12 +30,16 @@ maintainers = [
 ]
 description = "Python package for highly flexible function-valued Gaussian processes (gpNova)"
 readme = "README.md"
-license = { file = "LICENSE" }
-keywords = ["autonomous", "self driving", "adaptive", "gui", "qt"]
+# LBNL's modified BSD license. LICENSE adds a notice on AI-assisted development to its text.
+license = "BSD-3-Clause-LBNL"
+license-files = ["LICENSE", "LEGAL.md"]
+keywords = ["gaussian process", "machine learning", "uncertainty quantification", "kernel methods",
+            "multi-task", "sparse linear algebra", "high-performance computing"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
+    'Intended Audience :: Science/Research',
     'Intended Audience :: Developers',
-    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    'Topic :: Scientific/Engineering :: Mathematics',
     "Programming Language :: Python :: 3",
     'Programming Language :: Python :: 3.10',
     'Programming Language :: Python :: 3.11',
@@ -62,7 +65,7 @@ Homepage = "https://github.com/MarcusMNoack/gpNova"
 Documentation = "https://gpnova.readthedocs.io/"
 Repository = "https://github.com/MarcusMNoack/gpNova.git"
 "Bug Tracker" = "https://github.com/MarcusMNoack/gpNova/issues"
-Changelog = "https://github.com/MarcusMNoack/gpNova/commits/master/"
+Changelog = "https://github.com/MarcusMNoack/gpNova/blob/master/HISTORY.rst"
 
 [tool.hatch.version]
 source = "vcs"
@@ -76,11 +79,19 @@ exclude = [
     "/docs",
     "/examples",
     "/tests",
-    "/obsolete",
+    "/dev",
+    "/logo",
+    "/CLAUDE.md",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = ["gpnova"]
+exclude = [
+    # template leftovers inside the package directory (.editorconfig, .travis.yml, .github, ...)
+    "/gpnova/.*",
+    # the front-end classes being designed: placeholders that raise NotImplementedError
+    "/gpnova/gpnova.py",
+]
 
 [tool.coverage.run]
 source = ["gpnova"]

@@ -6,10 +6,10 @@
 
 ## 1. Decisions so far
 
-- **gpNova is internal for now.** Nothing user-facing has changed. The repository is `github.com/MarcusMNoack/gpNova`, private since 2026-11-02. The import and PyPI name is `gpnova`.
+- **gpNova is public (2026-12-11).** The repository is `github.com/MarcusMNoack/gpNova`. The import and PyPI name is `gpnova`; nothing is on PyPI or Read the Docs yet (both names are free).
 - **gpNova 1.0.0 is the final API, so every breaking change has to land before it.**
 - **No backward compatibility, no deprecations (decided 2026-11-06).** gpNova is new software, rolled out as part of a major gpCAM update that carries a clear warning and a summary of the changes. Breaking changes land directly: no FutureWarnings, no aliases for old arguments. What is needed instead is that the new API is correctly documented (docstrings, `HISTORY.rst`), and that removed inputs fail with a clear error rather than being ignored.
-- **Waiting for the license (as of 2026-11-04).** The software disclosure form is the related paperwork. gpNova stays private until the license arrives; other work can continue in the meantime.
+- **License: Berkeley Lab's modified BSD license (`BSD-3-Clause-LBNL`), since 2026-12-11.** `LICENSE` holds it, with a notice on AI-assisted development; `LEGAL.md` holds the copyright notice.
 - **Open:** the timing.
 - **No shim.** At the moment of the switch, the predecessor package gets a final release from the same code, and there is never another one. All development continues in gpNova. Consequences:
   - It works because almost all users come through gpCAM: once gpCAM depends on `gpnova`, they move with that major gpCAM update, whose warning and summary of changes tell them what is different.
@@ -44,6 +44,8 @@ Capabilities relevant to the framing:
 4. **Adam settings and result.** Adam is unconstrained by design (results outside the bounds are kept, with a warning). Two limitations remain: its learning rate is fixed at 0.01 and cannot be set through `train`, and it returns the last iterate rather than the best one seen.
 
 ### 3.2 Non-breaking: any release, ideally before 1.0.0
+
+The solver issues found in the SPARKLE experiments are tracked on GitHub (#1–#6), not here. Two meet this list: #5 (a seed for the stochastic log-determinant) is item 2, and #4 and #5 both need the trace estimator of §6.1.
 
 1. **Matrix-free low-rank mode for kernels without explicit features.** A kernel that knows its features returns `LowRank` and never forms K (done). `linalg_mode="low_rank_<r>"`, for low-rank kernels without explicit features, still forms the full N × N matrix before its pivoted Cholesky, so it stops near the dense limit (N ≈ 2–5·10⁴). The pivoted Cholesky could instead ask the kernel for K's diagonal and individual rows on demand: O(N r) memory (`dev/kernel_return_types.md` §5.2). The gradient there would need the same treatment.
 2. **Reuse stochastic-Lanczos probes across MCMC steps** (common random numbers). Measured at N = 8000: log-determinant *differences* to ±1.6 with 10 fixed probes, against ±47 with independent ones. Blocker: multithreaded imate is not reproducible with a fixed seed. Options: gpNova's own trace estimator (§6.1), which would let us fix the probes or seed each probe independently of the thread and GPU count, or deterministic per-probe seeding upstream in imate.
@@ -101,9 +103,8 @@ Items 1–4 build on each other. The theory and a validated reference implementa
 
 1. Make the remaining breaking changes in §3.1, directly (§1).
 2. Non-breaking features as wanted (§3.2, §3.3).
-3. Receive the license (§1), which is required before anything goes public.
-4. Release gpNova 1.0.0, the final API. The predecessor gets its final release from the same code, with no shim.
-5. A major gpCAM update switches its dependency, with a clear warning and a summary of the changes; that moves almost all users.
+3. Release gpNova 1.0.0, the final API. The predecessor gets its final release from the same code, with no shim.
+4. A major gpCAM update switches its dependency, with a clear warning and a summary of the changes; that moves almost all users.
 
 ---
 

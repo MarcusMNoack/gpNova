@@ -27,6 +27,16 @@ constrained optimization for training.
 
 The gpNova package holds the world record for scaling up exact GPs!
 
+## Installation
+
+```bash
+pip install gpnova
+pip install imate                       # optional but needed for gp2Scale
+pip install "gpnova[preconditioners]"   # optional: pyamg and ilupp
+```
+
+gpNova runs on Python 3.10–3.14. For GPUs, install `torch` or `cupy` yourself and pass `compute_device="gpu"`.
+
 ## See Also
 
 * [gpCAM](https://gpcam.readthedocs.io)

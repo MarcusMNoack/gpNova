@@ -34,7 +34,8 @@ def setup(app):
     app.connect("builder-inited", _sync_example_notebooks)
 
 project = 'gpNova'
-copyright = '2024, Marcus Michael Noack'
+copyright = ('2026, The Regents of the University of California, '
+             'through Lawrence Berkeley National Laboratory')
 author = 'Marcus Michael Noack'
 version = __version__
 release = __version__

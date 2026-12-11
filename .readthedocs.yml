@@ -11,6 +11,10 @@ build:
   tools:
     python: "3.11"
   jobs:
+    post_checkout:
+      # The version comes from the git tags (hatch-vcs); Read the Docs clones shallowly,
+      # without them, and the pages would be labeled 0.1.devN.
+      - git fetch --unshallow --tags || git fetch --tags
     pre_build:
       # Mirror authoritative notebooks from examples/ into docs/source/examples/
       # so Sphinx finds them.  `docs/source/examples/*.ipynb` is gitignored.
@@ -23,7 +27,11 @@ build:
 sphinx:
   configuration: docs/source/conf.py
 
-formats: all
+# No PDF: the docstrings use Unicode math (⊗, ᵀ, Σ), which the default LaTeX engine does not
+# typeset, and the PDF build has not been tried. To enable it, set latex_engine = 'xelatex'
+# in conf.py, check `make -C docs latexpdf`, and add `pdf` here.
+formats:
+  - htmlzip
 
 # Optionally declare the Python requirements required to build your docs
 python:
