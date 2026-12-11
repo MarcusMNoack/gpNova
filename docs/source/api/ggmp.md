@@ -5,19 +5,11 @@ as Gaussian mixture models, fitting one GP per mixture component.
 
 ```{eval-rst}
 .. autoclass:: gpnova.ggmp.GGMP
-    :members:
+    :members: initLikelihoods, initGPs, train, posterior_mean, posterior_variance
 ```
 
 ## hyperparameters
 
 ```{eval-rst}
 .. autoclass:: gpnova.ggmp.hyperparameters
-    :members:
-```
-
-## NormalLikelihood
-
-```{eval-rst}
-.. autoclass:: gpnova.ggmp.NormalLikelihood
-    :members:
 ```

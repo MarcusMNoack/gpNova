@@ -2,7 +2,6 @@
 
 ```{eval-rst}
 .. autoclass:: gpnova.gpMCMC
-    :members:
+    :members: run_mcmc
 .. autoclass:: gpnova.ProposalDistribution
-    :members:
 ```

@@ -560,7 +560,7 @@ def wendland_anisotropic_gp2Scale_gpu(x1, x2, hps, options=None):  # pragma: no 
     options : gpnova.options.GPOptions or dict, optional
         ``options.gpu.engine`` ("torch"/"pytorch" or "cupy") and ``options.gpu.device``
         select the backend; an unsatisfiable request warns. A GP passes its own
-        ``options`` (see :py:class:`WithGPOptions`).
+        ``options``.
 
     Return
     ------
@@ -1021,9 +1021,8 @@ class KroneckerKernel:
     Notes
     -----
     The likelihood gradient applies the product rule: per hyperparameter, every factor's
-    derivative is contracted with the likelihood's gradient with respect to that factor
-    (:py:meth:`hyperparameter_gradient`). A subclass may replace that by an exact map, as
-    :py:class:`CoregionalizationKernel` does.
+    derivative is contracted with the likelihood's gradient with respect to that factor.
+    :py:class:`CoregionalizationKernel` replaces that by an exact map.
     """
 
     def __init__(self, input_kernel, output_factors, input_kernel_grad=None, output_factor_grads=None):
@@ -1122,10 +1121,11 @@ class CoregionalizationKernel(KroneckerKernel):
 
         [l_1, ..., l_D, W (row-major, n_out * rank), kappa_1, ..., kappa_n_out]
 
-    The default kernel of ``GP(multi_task_mode='kronecker')`` up to ``COREGIONALIZATION_MAX_OUTPUTS``
-    outputs, and usable explicitly as ``kernel_function`` (e.g. with another rank). Its
-    likelihood gradient is exact and nearly free: :py:meth:`hyperparameter_gradient` maps the
-    gradient of the likelihood with respect to K_x and B to the hyperparameters directly.
+    The default kernel of ``GP(multi_task_mode='kronecker')`` up to
+    ``options.kronecker.coregionalization_max_outputs`` outputs (500), and usable explicitly
+    as ``kernel_function`` (e.g. with another rank). Its likelihood gradient is exact and
+    nearly free: the gradient of the likelihood with respect to K_x and B is mapped to the
+    hyperparameters directly.
 
     Parameters
     ----------
@@ -1242,25 +1242,9 @@ FOURIER_SAMPLERS = ("orthogonal", "iid", "sobol")
 def fourier_directions(n_frequencies, input_dim, method="orthogonal", nu=None, seed=0):
     """The fixed frequency directions of :py:class:`FourierKernel`, one per row: (M, D).
 
-    Parameters
-    ----------
-    n_frequencies : int
-        M, the number of frequencies.
-    input_dim : int
-        D, the input dimension.
-    method : str, optional
-        ``"orthogonal"`` (the default): orthogonal random features, blocks of D mutually
-        orthogonal rows with chi_D-distributed norms (Yu et al., 2016), which lowers the
-        variance of the kernel approximation without changing its distribution.
-        ``"iid"``: independent standard normal rows. ``"sobol"``: scrambled Sobol points
-        through the inverse normal CDF (choose M a power of 2).
-    nu : float, optional
-        None (the default) for the squared exponential kernel (Gaussian spectral density);
-        a number for the Matern kernel of smoothness nu, by rescaling every row to a
-        multivariate Student-t vector with 2 nu degrees of freedom.
-    seed : int, optional
-        The random seed. The directions must stay fixed for the life of a GP: drawing new
-        ones would make the likelihood a random function of the hyperparameters.
+    The arguments are FourierKernel's, described there. ``nu`` rescales every row to a
+    multivariate Student-t vector with 2 nu degrees of freedom (the Matern spectral
+    density); None leaves the Gaussian one (squared exponential).
     """
     from scipy.stats import norm, qmc
     rng = np.random.default_rng(seed)
@@ -1385,7 +1369,7 @@ class FourierKernel(LowRankKernel):
 
         k(x, x') = sigma^2 / M  sum_j cos(w_j^T (x - x')),   w_j = z_j / l  (elementwise),
 
-    with M fixed directions z_j (:py:func:`fourier_directions`) and the hyperparameters
+    with M fixed random directions z_j and the hyperparameters
     ``[sigma^2, l_1, ..., l_D]``: D + 1, like the default kernel; any further ones (noise, mean)
     are left alone. Through cos(a - b) = cos a cos b + sin a sin b the kernel is the inner
     product of the basis functions
@@ -1410,9 +1394,20 @@ class FourierKernel(LowRankKernel):
         D, the input dimension.
     n_frequencies : int, optional
         M; the rank is 2M. Default 200. Useful when N is much larger than 2M.
-    method, nu, seed
-        Passed to :py:func:`fourier_directions`: the sampler (``"orthogonal"`` by default),
-        the Matern smoothness (None, squared exponential), and the seed (0).
+    method : str, optional
+        How the directions are drawn. ``"orthogonal"`` (the default): orthogonal random
+        features, blocks of D mutually orthogonal directions with chi_D-distributed norms
+        (Yu et al., 2016), which lowers the variance of the kernel approximation without
+        changing its distribution. ``"iid"``: independent standard normal directions.
+        ``"sobol"``: scrambled Sobol points through the inverse normal CDF (choose M a
+        power of 2).
+    nu : float, optional
+        None (the default) for the squared exponential kernel; a number for the Matern
+        kernel of smoothness nu.
+    seed : int, optional
+        The random seed of the directions. Default 0. The directions stay fixed for the life
+        of the kernel: drawing new ones would make the likelihood a random function of the
+        hyperparameters.
     """
 
     def __init__(self, input_dim, n_frequencies=200, method="orthogonal", nu=None, seed=0):
@@ -1609,9 +1604,10 @@ def distance_support(x1, x2=None, radius=1.0, tree1=None):
         returning one radius per point, for non-stationary kernels. With radii per point, a
         pair is in the support when its distance is at most the larger of its two radii.
     tree1 : scipy.spatial.cKDTree, optional
-        ``support_tree(x1, radius)``, reused across calls with the same x1 and radius (x2
-        given, scalar or per-dimension radius); x2's points are then searched in it, and x1
-        is not read.
+        A KD-tree of x1 that gpNova keeps for repeated searches against the same points
+        (``gpnova.kernels.support_tree(x1, radius)``; x2 given, scalar or per-dimension
+        radius): x2's points are then searched in it, and x1 is not read. Not needed in a
+        support function.
 
     Returns
     -------
@@ -1886,7 +1882,7 @@ class SparsePlusLowRankKernel:
 
     The near field is a :py:class:`SparseKernel`, evaluated on its mask exactly as a
     ``SparseKernel`` alone would be -- the same support, distribution and appends; the far
-    field is a :py:class:`LowRankKernel`. K is a :py:class:`gpnova.SparsePlusLowRank`: the GP
+    field is a :py:class:`LowRankKernel`. K is kept as these two parts, never added up: the GP
     solves with the sparse part plus the noise and corrects for the far field exactly, by the
     Woodbury identity and the determinant lemma. The far field carries the long-range
     correlation, so the near field can keep a much shorter support. Training is

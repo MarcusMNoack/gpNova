@@ -21,7 +21,7 @@ Either way, an unknown group or field raises (a ``TypeError`` from the dataclass
 ``ValueError`` naming the known fields from the dict form), and values are checked when
 the options are built, not when they are first used. They replace the settings that
 used to be keys of ``GP(..., args=...)``; ``args`` is now only user data for the kernel,
-mean and noise callables, and a former settings key in it raises (:py:func:`check_user_args`).
+mean and noise callables, and a former settings key in it raises.
 
 The dataclasses are frozen. Derive a variant with :py:func:`dataclasses.replace`.
 """
@@ -98,8 +98,7 @@ class LogdetOptions:
     min_num_samples, max_num_samples : int
         Fewest and most Hutchinson probes (defaults 10 and 5000). The probe count is the
         fidelity dial of this estimator: its variance falls as 1/t while its cost grows as
-        t. The variance achieved is reported by
-        :py:meth:`gpnova.gp_marginal_likelihood.GPMarginalLikelihood.log_likelihood_variance`.
+        t. ``train(method='bo')`` reads the variance achieved as its observation noise.
     jacobi : bool
         Jacobi-scale K+V before the estimate: imate estimates log|A| for A = D^-1/2 (K+V) D^-1/2,
         D = diag(K+V), whose diagonal is one, and the exact sum(log D) is added back. The

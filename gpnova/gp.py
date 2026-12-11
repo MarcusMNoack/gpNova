@@ -88,12 +88,9 @@ class GP:
       (both) and :py:class:`KroneckerKernel <gpnova.kernels.KroneckerKernel>` (separable, for
       Kronecker mode). ``kernel_function`` describes them all; ``kernel_function_grad`` and the
       classes say how to give gradients.
-    * **Sparse kernels and the mask**: the support searches
-      :py:func:`distance_support <gpnova.kernels.distance_support>` and
-      :py:func:`support_tree <gpnova.kernels.support_tree>`; how to set up a ``SparseKernel``
-      is in the Notes below, "Sparse kernels and the mask".
-    * **Covariance structures** the kernel classes produce, which K is stored as:
-      :py:class:`gpnova.LowRank` and :py:class:`gpnova.SparsePlusLowRank`.
+    * **Sparse kernels and the mask**: how to set up a ``SparseKernel`` is in the Notes
+      below, "Sparse kernels and the mask"; the radius search for a support function is
+      :py:func:`distance_support <gpnova.kernels.distance_support>`.
     * **Settings**: :py:class:`gpnova.GPOptions` and its groups, passed as ``options``.
     * **MCMC**: :py:class:`gpnova.gpMCMC` and :py:class:`gpnova.ProposalDistribution`, the
       sampler behind ``train(method='mcmc')``, usable on its own.
@@ -619,8 +616,10 @@ class GP:
         Current hyperparameters in use.
     K : np.ndarray, scipy.sparse.csr_matrix, LowRank, SparsePlusLowRank or list
         Current prior covariance of the data, as the kernel returned it (see
-        ``kernel_function``): a dense array, a CSR matrix, a :py:class:`gpnova.LowRank`, a
-        :py:class:`gpnova.SparsePlusLowRank`, or the Kronecker factors.
+        ``kernel_function``): a dense array, a CSR matrix, the Kronecker factors, or, from a
+        ``LowRankKernel`` or ``SparsePlusLowRankKernel``, an object that keeps the parts
+        without multiplying them out (``gpnova.LowRank``, ``gpnova.SparsePlusLowRank``);
+        its ``toarray()`` is the dense matrix.
     m : np.ndarray
         Current prior mean vector.
     V : np.ndarray
@@ -1399,8 +1398,7 @@ class GP:
               float for the same thing when it is constant. **Neither is usually needed.**
               With the default objective the observation noise is supplied automatically:
               in the sparse modes the log-determinant is a stochastic-Lanczos estimate that
-              reports its own precision, which is read straight off
-              :py:meth:`gpnova.gp_marginal_likelihood.GPmarginalLikelihood.log_likelihood_variance`.
+              reports its own precision, which gpNova passes on by itself.
               Set these only to override that, or when passing a custom
               ``objective_function`` whose noise you can characterize. Returning ``None``
               means "unknown" and falls back to learning the level.

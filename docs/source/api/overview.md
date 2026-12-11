@@ -8,7 +8,6 @@ GP.md
 options.md
 ggmp.md
 kernels.md
-covariances.md
 gpMCMC.md
 logging.md
 ```
