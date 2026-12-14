@@ -1894,6 +1894,32 @@ class SparsePlusLowRankKernel:
         The near field, with its worst-case support.
     low_rank_kernel : LowRankKernel
         The far field, given by its basis functions.
+    operator : bool, optional
+        How the GP solves with K + V = (S + V) + Phi Phi^T. False (the default): the Woodbury
+        identity, one solve with S + V per basis function for every new set of
+        hyperparameters, exact when ``linalg_mode`` names an exact solver for S + V. True:
+        K + V is applied as an operator, one sparse product plus two products with Phi, and
+        solved by one preconditioned conjugate-gradient run per right-hand side, whatever the
+        rank; the preconditioner holds the far field exactly and the diagonal of S + V. The
+        log-determinant is then the preconditioner's, exact, plus a stochastic estimate of
+        the rest (``options.logdet``; a ``seed`` makes it a deterministic function of the
+        hyperparameters). Only the linear algebra changes, not the model. Choose it for
+        training with hundreds of basis functions or a dense near field, where the solves
+        with S + V per basis function dominate. The preconditioner does nothing for the near
+        field, so a solve takes as many iterations as conjugate gradients without a
+        preconditioner on S + V: tens when the noise is comparable to the signal, hundreds
+        when it is much smaller. ``options.preconditioner.type`` ``"ichol"`` or ``"ichol0"``
+        (the ilupp package; no other type applies) puts the incomplete Cholesky factor of
+        S + V in the place of its diagonal, on the CPU only: a few iterations per solve at
+        any noise, and a log-determinant estimate 10 to 2000 times more precise per probe,
+        for one factorization per set of hyperparameters; where that factorization breaks
+        down, the diagonal is used, with a warning. The measurements are in the
+        :py:class:`gpnova.GP` Notes ("Sparse plus low rank"). Several
+        right-hand sides (posterior covariances) are solved in blocks of
+        ``options.krylov.block_size`` (32 when not set). ``linalg_mode`` names the solver for
+        K + V: ``"sparseCGpre"`` (the default), ``"sparseCG"``, ``"sparseMINRESpre"`` or
+        ``"sparseMINRES"``; with ``compute_device="gpu"`` the conjugate gradients and the
+        log-determinant run on the GPUs.
 
     Examples
     --------
@@ -1908,7 +1934,7 @@ class SparsePlusLowRankKernel:
     >>> kernel = SparsePlusLowRankKernel(SparseKernel(near, support_radius=0.01), LowRankKernel(far))
     """
 
-    def __init__(self, sparse_kernel, low_rank_kernel):
+    def __init__(self, sparse_kernel, low_rank_kernel, operator=False):
         if not isinstance(sparse_kernel, SparseKernel):
             raise TypeError("The near field of a SparsePlusLowRankKernel is a SparseKernel (a paired kernel "
                             "with its support).")
@@ -1917,6 +1943,7 @@ class SparsePlusLowRankKernel:
                             "functions).")
         self.sparse_kernel = sparse_kernel
         self.low_rank_kernel = low_rank_kernel
+        self.operator = bool(operator)
 
     # the mask machinery reads the near field
     @property
@@ -1929,7 +1956,8 @@ class SparsePlusLowRankKernel:
 
     def with_radius(self, support_radius):
         """A copy whose near field has another support radius."""
-        return SparsePlusLowRankKernel(self.sparse_kernel.with_radius(support_radius), self.low_rank_kernel)
+        return SparsePlusLowRankKernel(self.sparse_kernel.with_radius(support_radius), self.low_rank_kernel,
+                                       self.operator)
 
     def pairs(self, x1, x2=None, tree1=None):
         return self.sparse_kernel.pairs(x1, x2, tree1=tree1)
@@ -1947,11 +1975,12 @@ class SparsePlusLowRankKernel:
 
     def covariance(self, S, x1, x2, hps, args=None):
         """The covariance from the near field's values on the mask, S: S plus the far field."""
-        return SparsePlusLowRank(S, self.low_rank_kernel(x1, x2, hps, args))
+        return SparsePlusLowRank(S, self.low_rank_kernel(x1, x2, hps, args), self.operator)
 
     def __call__(self, x1, x2, hps, args=None):
         """k(x1, x2) with the near field on all pairs (a reference; a GP uses the mask)."""
-        return SparsePlusLowRank(self.sparse_kernel(x1, x2, hps, args), self.low_rank_kernel(x1, x2, hps, args))
+        return SparsePlusLowRank(self.sparse_kernel(x1, x2, hps, args), self.low_rank_kernel(x1, x2, hps, args),
+                                 self.operator)
 
     def __repr__(self):
         return f"SparsePlusLowRankKernel({self.sparse_kernel!r}, {self.low_rank_kernel!r})"

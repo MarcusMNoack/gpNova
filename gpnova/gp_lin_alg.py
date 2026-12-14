@@ -11,15 +11,17 @@ with ILU, incomplete Cholesky, block Jacobi, additive Schwarz, and AMG
 backends, along with a block conjugate-gradient solver for multi-RHS systems.
 """
 import importlib
+import threading
 import time
 import warnings
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import numpy as np
 from loguru import logger
 from scipy import sparse
-from scipy.linalg import cho_factor, cho_solve, solve_triangular
+from scipy.linalg import cho_factor, cho_solve, eigh_tridiagonal, solve_triangular
 from scipy.sparse import identity
 from scipy.sparse.linalg import cg, minres, onenormest, splu, spsolve, spsolve_triangular
 
@@ -433,7 +435,7 @@ def spai(A, m, options=None):
 # Sparse preconditioner framework
 #
 # `calculate_sparse_preconditioner(KV, options)` dispatches on
-# options.preconditioner.type (default "ilu") and returns
+# options.preconditioner.type (default "ichol" with ilupp, else "ilu") and returns
 # (factor, operator). The factor is implementation-specific; the operator
 # is a scipy.sparse.linalg.LinearOperator suitable for passing as M to
 # cg/minres. `resolve_gp2scale_linalg_mode` lets a mode string like
@@ -649,6 +651,38 @@ class SparsePlusLowRankFactorization:
     def logdet(self):
         if self._logdet is None:
             self._logdet = float(self._logdet_A() + 2.0 * np.sum(np.log(np.diag(self._C_factor[0]))))
+        return self._logdet
+
+
+class SparsePlusLowRankOperatorFactorization:
+    """A + U U^T with A = S + V sparse, applied as an operator and never factored (SPARKLE,
+    operator mode): what :py:class:`SparsePlusLowRankFactorization` is to the Woodbury form.
+
+    ``solve_KV(b, x0)`` solves with K + V = A + U U^T itself -- preconditioned CG on the
+    :py:func:`sparse_plus_low_rank_operator`, by default -- and ``logdet_KV()`` estimates
+    its log-determinant, called only when one is asked for. Nothing is computed up front,
+    so a factorization costs nothing and a solve one Krylov run per right-hand side, whatever
+    the rank. ``last_A_solution`` keeps the last solution to warm-start the next solve;
+    ``AinvU``, the Woodbury form's other warm start, is None.
+    """
+    AinvU = None
+
+    def __init__(self, solve_KV, logdet_KV, U):
+        self.rank = U.shape[1]
+        self._solve_KV = solve_KV
+        self._logdet_KV = logdet_KV
+        self._logdet = None
+        self.last_A_solution = None
+
+    def solve(self, b, x0=None):
+        if sparse.issparse(b): b = b.toarray()
+        b = np.asarray(b, dtype=float)
+        B = b.reshape(len(b), -1)
+        self.last_A_solution = np.asarray(self._solve_KV(B, x0), dtype=float).reshape(B.shape)
+        return self.last_A_solution.reshape(b.shape)
+
+    def logdet(self):
+        if self._logdet is None: self._logdet = float(self._logdet_KV())
         return self._logdet
 
 
@@ -1165,6 +1199,10 @@ def _build_ilu_preconditioner(KV, options=None):
     return factor, operator
 
 
+#: ilupp's message when the factor outgrows the storage it reserved: not a pivot failure
+_ILUPP_STORAGE_ERROR = "insufficient memory reserved"
+
+
 def _shift_retry_ilupp_factor(A, build_fn, label, options):
     """Try ``build_fn(A)`` with progressively larger diagonal shifts.
 
@@ -1172,6 +1210,12 @@ def _shift_retry_ilupp_factor(A, build_fn, label, options):
     (:func:`_build_ic0_factor`) using the shared ``options.preconditioner.shift`` /
     ``shift_growth`` / ``shift_attempts`` (defaults: 0.0 / 10.0 / 5). Useful when an
     ``ilupp`` factorization fails because of a non-PD or near-singular pivot in K+V.
+
+    Not every failure is a pivot: ilupp can run out of the storage it reserves for the
+    factor ("insufficient memory reserved"; seen at N = 300,000 with 1455 nonzeros per row,
+    not at N = 20,000 with 1276), which no shift changes. That one is raised at once, so a
+    doomed build is attempted once instead of ``shift_attempts`` times; the caller then
+    solves without a preconditioner.
     """
     settings = _options(options).preconditioner
     shift = float(settings.shift)
@@ -1184,6 +1228,11 @@ def _shift_retry_ilupp_factor(A, build_fn, label, options):
         try:
             return build_fn(A_try)
         except Exception as exc:
+            if _ILUPP_STORAGE_ERROR in str(exc):
+                raise np.linalg.LinAlgError(
+                    f"{label} preconditioner: ilupp ran out of the storage it reserves for the factor "
+                    f"(N = {n}, {A.nnz / n:.0f} nonzeros per row; ilupp: {exc}). A diagonal shift does "
+                    f"not change that, so the build was not retried.") from exc
             last_exc = exc
             shift = max(shift * growth, 1e-12)
     raise np.linalg.LinAlgError(
@@ -1198,7 +1247,7 @@ def _build_ichol0_preconditioner(KV, options=None):
     except ImportError as exc:
         _raise_missing_ilupp("ichol0", exc)
 
-    A = _as_symmetric_csr(KV).astype(np.float64)
+    A = sparse.csr_matrix(_as_symmetric_csr(KV))  # ilupp takes scipy's matrix classes only, not a sparse array
     factor = _shift_retry_ilupp_factor(A, ilupp.IChol0Preconditioner, "IChol0", options)
     operator = _build_dtype_adapted_operator(A.shape, factor.dot, factor_dtype=np.float64)
     return factor, operator
@@ -1211,7 +1260,7 @@ def _build_ichol_preconditioner(KV, options=None):
     except ImportError as exc:
         _raise_missing_ilupp("ichol", exc)
 
-    A = _as_symmetric_csr(KV).astype(np.float64)
+    A = sparse.csr_matrix(_as_symmetric_csr(KV))  # ilupp takes scipy's matrix classes only, not a sparse array
     add_fill_in = int(options.preconditioner.ichol_fill_in)
     threshold = float(options.preconditioner.ichol_threshold)
 
@@ -1246,13 +1295,17 @@ def _build_amg_preconditioner(KV, options=None):
 
 
 def _preconditioner_is_finite(factor):
-    """Whether every stored number of a preconditioner factor is finite.
+    """Whether every stored number of a preconditioner factor is finite, and an ilupp
+    incomplete Cholesky factor has a positive diagonal.
 
     An incomplete factorization can break down without raising: ilupp's IC(0) on a smooth
     covariance matrix in random point order returns a factor full of NaN, and every CG
-    iteration with it is NaN. Inspected per factor type -- sparse and dense arrays, the
-    dicts of the native IC / block-Jacobi / Schwarz builders, SuperLU's L and U, ilupp's
-    ``factors()``, and the matrices on every pyamg level; anything else counts as finite.
+    iteration with it is NaN; its thresholded IC on a dense K+V with small noise (N = 20,000,
+    439 entries per row, noise a fiftieth of the signal) returns finite numbers with zeros on
+    most of L's diagonal, and CG with it runs to its iteration cap. Inspected per factor
+    type -- sparse and dense arrays, the dicts of the native IC / block-Jacobi / Schwarz
+    builders, SuperLU's L and U, ilupp's ``factors()``, and the matrices on every pyamg
+    level; anything else counts as finite.
     """
     if factor is None or isinstance(factor, (str, bytes, bool)):
         return True
@@ -1266,8 +1319,9 @@ def _preconditioner_is_finite(factor):
         return all(_preconditioner_is_finite(value) for value in factor.values())
     if isinstance(factor, (list, tuple)):
         return all(_preconditioner_is_finite(value) for value in factor)
-    if callable(getattr(factor, "factors", None)):                      # ilupp
-        return _preconditioner_is_finite(list(factor.factors()))
+    if callable(getattr(factor, "factors", None)):                      # ilupp: [L] of an incomplete Cholesky
+        factors = list(factor.factors())
+        return _preconditioner_is_finite(factors) and all(np.all(L.diagonal() > 0.0) for L in factors)
     if hasattr(factor, "L") and hasattr(factor, "U"):                   # scipy SuperLU (spilu)
         return _preconditioner_is_finite([factor.L, factor.U])
     if hasattr(factor, "levels"):                                       # pyamg multilevel solver
@@ -1281,7 +1335,7 @@ def calculate_sparse_preconditioner(KV, options=None):
 
     The ``operator`` is a ``scipy.sparse.linalg.LinearOperator`` ready to pass
     as the ``M=`` argument to ``cg`` / ``minres``.  The type is selected by
-    ``options.preconditioner.type`` (default ``"ilu"``); supported values are listed in
+    ``options.preconditioner.type`` (default ``"ichol"`` with ilupp, else ``"ilu"``); supported values are listed in
     :py:class:`gpnova.options.PreconditionerOptions`.
     """
     options = _options(options)
@@ -1312,8 +1366,8 @@ def calculate_sparse_preconditioner(KV, options=None):
         # a factorization that broke down silently; callers treat this as a failed build
         # and solve without a preconditioner, with MINRES
         raise np.linalg.LinAlgError(
-            f"{preconditioner_type} preconditioner contains non-finite values: the incomplete "
-            f"factorization broke down (common for an incomplete Cholesky of a smooth, "
+            f"{preconditioner_type} preconditioner contains non-finite values or zero pivots: the "
+            f"incomplete factorization broke down (common for an incomplete Cholesky of a smooth, "
             f"non-diagonally-dominant K+V)")
     if isinstance(factor, dict):
         factor.setdefault("type", preconditioner_type)
@@ -1386,63 +1440,671 @@ def _apply_preconditioner(M, residual):
     return _apply_linear_operator(M, residual)
 
 
-def _block_conjugate_gradient(KV, vec, cg_tol, x0=None, M=None, maxiter=None):
-    """Block conjugate gradient for symmetric PD systems with multiple RHS.
+# --------------------------------------------------------------------------
+# Array engines and operators
+# --------------------------------------------------------------------------
+# CG, MINRES and the Lanczos log-determinant are each written once, with array operators
+# (@, +, -, *, .T) and the few reductions an engine provides, so the same code runs on numpy,
+# pytorch and cupy arrays. A matrix enters them as a function X -> A X on an (n, k) block;
+# an Operator builds that function for whichever engine asks.
 
+class Operator:
+    """A symmetric linear map, given by its action on a block of vectors, for any array engine.
+
+    ``build(*arrays)`` returns the function ``X -> A X`` for an (n, k) block X. It is written
+    with array operators only (``@``, ``+``, ``-``, ``*``, ``.T``), so that one ``build`` serves
+    numpy, pytorch and cupy arrays: ``arrays`` holds the host's (numpy arrays, scipy sparse
+    matrices), and an engine moves them to its device before it calls ``build``.
+
+    Parameters
+    ----------
+    build : callable
+        ``build(*arrays) -> apply``, with ``apply(X)`` the product for an (n, k) block.
+    arrays : sequence
+        The numpy arrays and scipy sparse matrices ``build`` needs, in its argument order.
+    n : int
+        The size of the map, (n, n).
+    host_only : bool, optional
+        True when ``build`` needs the host's arrays (a compiled factor, say): such an
+        operator is applied on the CPU, whatever ``compute_device`` says.
+    """
+
+    def __init__(self, build, arrays, n, host_only=False):
+        self.build, self.arrays, self.shape, self.host_only = build, tuple(arrays), (n, n), host_only
+
+    def on(self, engine):
+        """``X -> A X`` on the engine's arrays."""
+        return self.build(*[engine.operand(a) for a in self.arrays])
+
+    def linear_operator(self):
+        """The same map as a scipy ``LinearOperator`` (the host's arrays)."""
+        apply = self.on(_HOST)
+
+        def matvec(v):
+            return apply(np.asarray(v, dtype=np.float64).reshape(-1, 1))[:, 0]
+
+        return sparse.linalg.LinearOperator(self.shape, matvec=matvec, rmatvec=matvec, matmat=apply,
+                                            dtype=np.float64)
+
+
+def matrix_operator(KV):
+    """A stored matrix (scipy sparse or dense) as an :py:class:`Operator`."""
+    return Operator(lambda A: (lambda X: A @ X), [KV], KV.shape[0])
+
+
+def sparse_plus_low_rank_operator(A, U):
+    """``A + U U^T`` as an :py:class:`Operator`, never added up: A sparse (N, N), U dense (N, r)."""
+    return Operator(lambda A, U: (lambda X: A @ X + U @ (U.T @ X)), [A, U], A.shape[0])
+
+
+def _as_operator(KV):
+    return KV if isinstance(KV, Operator) else matrix_operator(KV)
+
+
+class _NumpyArrays:
+    """The host engine: numpy arrays and scipy sparse matrices.
+
+    An engine moves arrays to its device (``array``) and back (``host``), and provides the
+    reductions the iterative methods need, each returning a numpy array on the host:
+    ``dots`` (column-wise inner products), ``gram`` (A^T B), and the products with a small
+    host matrix or a host vector of column factors, ``mix`` (A C) and ``scaled`` (A * c).
+    """
+
+    def array(self, a):
+        return a if sparse.issparse(a) else np.asarray(a, dtype=np.float64)
+
+    def operand(self, a):
+        """An operator's array on the device, moved once however many operators share it."""
+        if self is _HOST: return self.array(a)
+        if not hasattr(self, "_operands"): self._operands = {}
+        if id(a) not in self._operands: self._operands[id(a)] = (a, self.array(a))  # a is kept: its id stays its own
+        return self._operands[id(a)][1]
+
+    def host(self, a):
+        return a
+
+    def dots(self, A, B):
+        return np.einsum("i...,i...->...", A, B)
+
+    def gram(self, A, B):
+        return A.T @ B
+
+    def mix(self, A, C):
+        return A @ C
+
+    def scaled(self, A, c):
+        return A * c
+
+    def release(self):
+        """Drop the device's arrays and return its memory."""
+        self._operands = {}
+
+
+_HOST = _NumpyArrays()
+
+
+class _TorchArrays(_NumpyArrays):
+    """The pytorch engine, on one device."""
+
+    def __init__(self, device):
+        import torch
+        self.torch, self.device = torch, device
+
+    def array(self, a):
+        torch = self.torch
+        if sparse.issparse(a):
+            a = sparse.csr_matrix(a)
+            # torch labels its CSR tensors "beta" with a UserWarning on first use, and warns that it
+            # does not check their invariants; the one operation used here, CSR @ dense, is mature,
+            # the arrays are scipy's own CSR, and the methods are checked against scipy's
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state",
+                                        category=UserWarning)
+                warnings.filterwarnings("ignore", message="Sparse invariant checks are implicitly disabled",
+                                        category=UserWarning)
+                return torch.sparse_csr_tensor(torch.from_numpy(a.indptr), torch.from_numpy(a.indices),
+                                               torch.from_numpy(np.asarray(a.data, dtype=np.float64)),
+                                               size=a.shape, device=self.device, check_invariants=False)
+        a = np.asarray(a, dtype=np.float64)
+        if not a.flags.writeable: a = a.copy()  # torch warns about read-only memory
+        return torch.as_tensor(a, device=self.device)
+
+    def host(self, a):
+        return a.cpu().numpy()
+
+    def dots(self, A, B):
+        return (A * B).sum(dim=0).cpu().numpy()
+
+    def gram(self, A, B):
+        return (A.T @ B).cpu().numpy()
+
+    def mix(self, A, C):
+        return A @ self.array(C)
+
+    def scaled(self, A, c):
+        return A * self.array(c)
+
+    def release(self):
+        self._operands = {}
+        if self.device.type == "cuda": self.torch.cuda.empty_cache()  # pragma: no cover - needs a GPU
+
+
+class _CupyArrays(_NumpyArrays):  # pragma: no cover - needs a GPU
+    """The cupy engine, on one device, which stays the current one until ``release``."""
+
+    def __init__(self, index):
+        import cupy
+        import cupyx.scipy.sparse
+        self.cp, self.csr_matrix = cupy, cupyx.scipy.sparse.csr_matrix
+        self.device = cupy.cuda.Device(cupy.cuda.runtime.getDevice() if index is None else index)
+        self.device.__enter__()
+
+    def array(self, a):
+        cp = self.cp
+        if sparse.issparse(a):
+            a = sparse.csr_matrix(a)
+            return self.csr_matrix((cp.asarray(a.data, dtype=cp.float64), cp.asarray(a.indices),
+                                    cp.asarray(a.indptr)), shape=a.shape)
+        return cp.asarray(a, dtype=cp.float64)
+
+    def host(self, a):
+        return self.cp.asnumpy(a)
+
+    def dots(self, A, B):
+        return self.cp.asnumpy((A * B).sum(axis=0))
+
+    def gram(self, A, B):
+        return self.cp.asnumpy(A.T @ B)
+
+    def mix(self, A, C):
+        return A @ self.array(C)
+
+    def scaled(self, A, c):
+        return A * self.array(c)
+
+    def release(self):
+        self._operands = {}
+        self.cp.get_default_memory_pool().free_all_blocks()
+        self.device.__exit__(None, None, None)
+
+
+def gpu_device_count(options=None):
+    """The number of GPUs gpNova's iterative methods use: every CUDA device the engine
+    :py:func:`get_gpu_engine` selects can see, or one when ``options.gpu.device`` or
+    ``device_index`` names it (or pytorch runs on MPS); 0 without an engine (warned)."""
+    options = _options(options)
+    engine = get_gpu_engine(options)
+    if engine is None: return 0
+    return _gpu_device_count(engine, options)  # pragma: no cover - needs a GPU
+
+
+def _gpu_device_count(engine, options):  # pragma: no cover - needs a GPU
+    if options.gpu.device is not None or options.gpu.device_index is not None: return 1
+    if engine == "cupy":
+        import cupy
+        return cupy.cuda.runtime.getDeviceCount()
+    import torch
+    return torch.cuda.device_count() if _torch_gpu_device(options).type == "cuda" else 1
+
+
+def _gpu_engine_arrays(engine, options, index=None):  # pragma: no cover - needs a GPU
+    """The engine's arrays on its device; ``index`` names one of several CUDA devices."""
+    if engine == "cupy":
+        return _CupyArrays(options.gpu.device_index if index is None else index)
+    import torch
+    return _TorchArrays(_torch_gpu_device(options) if index is None else torch.device(f"cuda:{index}"))
+
+
+def _on_gpus(make_runs, what, options):
+    """Run on the GPUs: ``make_runs(count)`` returns at most ``count`` functions ``run(arrays)``,
+    one per device, which run at the same time, each on its own device with its own copies.
+    Returns their results in order, or None when the GPU cannot be used at all, with a
+    warning, so that the caller computes on the CPU: no usable engine, or pytorch without
+    float64 (MPS). A run that does not fit on its device gives None in its place (warned).
+
+    A run gets the engine's arrays and must return host data only: every device array is
+    then out of scope when the device memory is released, not merely dereferenced. Both
+    engines keep freed blocks in a cache that another library (imate) could not use.
+    """
+    options = _options(options)
+    engine = get_gpu_engine(options)  # warns itself when no engine is usable
+    if engine is None: return None
+    return _run_on_gpus(make_runs, what, engine, options)  # pragma: no cover - needs a GPU
+
+
+def _run_on_gpus(make_runs, what, engine, options):  # pragma: no cover - needs a GPU
+    if engine == "torch" and _torch_gpu_device(options).type != "cuda":
+        warnings.warn(f"{what} on the GPU needs float64, which pytorch supports on CUDA devices only; "
+                      f"computing on the CPU.")
+        return None
+    runs = make_runs(_gpu_device_count(engine, options))
+
+    def on_device(index, run):
+        arrays = None
+        try:
+            arrays = _gpu_engine_arrays(engine, options, index)
+            return run(arrays)
+        except (MemoryError, RuntimeError) as error:  # cupy's OutOfMemoryError, torch's
+            if "out of memory" not in str(error).lower(): raise
+            warnings.warn(f"{what} does not fit on the GPU ({error}); computing on the CPU.")
+            return None
+        finally:
+            if arrays is not None: arrays.release()
+
+    if len(runs) == 1: return [on_device(None, runs[0])]
+    with ThreadPoolExecutor(len(runs)) as pool:
+        return list(pool.map(on_device, range(len(runs)), runs))
+
+
+def _shares(items, count):
+    """``items`` dealt to at most ``count`` devices, in turn: the non-empty shares."""
+    return [items[i::count] for i in range(min(count, len(items)))]
+
+
+def _host_apply(A):
+    """``X -> A X`` on the host for a matrix, an :py:class:`Operator` or a scipy ``LinearOperator``."""
+    if isinstance(A, Operator): return A.on(_HOST)
+    if sparse.issparse(A) or isinstance(A, np.ndarray): return lambda X: np.asarray(A @ X, dtype=np.float64)
+    return partial(_apply_linear_operator, A)
+
+
+def _scipy_operand(A):
+    """What scipy's solvers take: a matrix or ``LinearOperator`` as it is, an :py:class:`Operator` converted."""
+    return A.linear_operator() if isinstance(A, Operator) else A
+
+
+def _runs_on_gpu(*operators):
+    """Whether these can be applied on a device: matrices and operators that are not host-only
+    (None is skipped). A scipy ``LinearOperator`` -- a factor preconditioner -- cannot."""
+    return all(A is None or sparse.issparse(A) or (isinstance(A, Operator) and not A.host_only)
+               for A in operators)
+
+
+def _block_cg(apply, B, arrays, tol, maxiter, X0=None, precondition=None):
+    """Block conjugate gradients for ``A X = B`` with a symmetric positive definite A, on any
+    array engine.
+
+    ``apply(X)`` is A X for an (n, k) block and ``precondition(R)`` an approximation of
+    A^-1 R (None: none); B and ``X0`` (None: zero) are the engine's arrays. The k x k systems
+    of the block recurrence are solved on the host. Returns ``(X, exit_code, iterations)``:
+    0 converged (every column's relative residual at most ``tol``), 1 ``maxiter`` reached,
+    2 or 3 a singular block system (linearly dependent residuals or directions), 4 a
+    non-finite residual.
+    """
+    b_norm = np.sqrt(arrays.dots(B, B))
+    b_norm = np.where(b_norm == 0.0, 1.0, b_norm)
+    X, R = (0.0 * B, B) if X0 is None else (X0, B - apply(X0))
+    if np.max(np.sqrt(arrays.dots(R, R)) / b_norm) <= tol:
+        return X, 0, 0
+    Z = R if precondition is None else precondition(R)
+    P, G = Z, arrays.gram(R, Z)
+    for iteration in range(1, max(maxiter, 1) + 1):
+        AP = apply(P)
+        try:
+            alpha = np.linalg.solve(arrays.gram(P, AP), G)
+        except np.linalg.LinAlgError:
+            return X, 2, iteration
+        X = X + arrays.mix(P, alpha)
+        R = R - arrays.mix(AP, alpha)
+        residual = np.max(np.sqrt(arrays.dots(R, R)) / b_norm)
+        if residual <= tol:
+            return X, 0, iteration
+        if not np.isfinite(residual):
+            return X, 4, iteration
+        Z = R if precondition is None else precondition(R)
+        G_new = arrays.gram(R, Z)
+        try:
+            beta = np.linalg.solve(G, G_new)
+        # a rank-deficient block usually breaks down in the alpha solve above first
+        except np.linalg.LinAlgError:  # pragma: no cover - numerical breakdown
+            return X, 3, iteration
+        P = Z + arrays.mix(P, beta)
+        G = G_new
+    return X, 1, max(maxiter, 1)
+
+
+def _block_conjugate_gradient(KV, vec, cg_tol, x0=None, M=None, maxiter=None):
+    """Block conjugate gradient on the CPU for symmetric PD systems with multiple RHS.
+
+    KV and M are matrices, :py:class:`Operator` objects or scipy ``LinearOperator`` objects.
     Falls back to scipy's single-RHS ``cg`` when there is only one column.
-    Returns ``(X, exit_code)`` where ``exit_code == 0`` means converged.
+    Returns ``(X, exit_code, iterations)`` where ``exit_code == 0`` means converged
+    (:py:func:`_block_cg`).
     """
     vec = _normalize_rhs(vec)
     x0 = _normalize_initial_guess(x0, vec.shape)
     n, rhs_count = vec.shape
     if rhs_count == 1:
-        rhs = vec[:, 0]
-        initial_guess = None if x0 is None else x0[:, 0]
-        solution, exit_code = cg(KV, rhs, M=M, rtol=cg_tol, x0=initial_guess, maxiter=maxiter)
-        return solution.reshape(n, 1), exit_code
+        x, reason, iterations = _cg_column(KV, vec[:, 0], M, cg_tol, None if x0 is None else x0[:, 0], maxiter)
+        return x.reshape(n, 1), 0 if reason is None else 1, iterations
+    return _block_cg(_host_apply(KV), vec, _HOST, cg_tol, 10 * n if maxiter is None else maxiter, X0=x0,
+                     precondition=None if M is None else _host_apply(M))
 
-    X = np.zeros((n, rhs_count), dtype=np.float64) if x0 is None else x0.copy()
-    R = vec - _apply_linear_operator(KV, X)
-    rhs_norm = np.linalg.norm(vec, axis=0)
-    rhs_norm[rhs_norm == 0.0] = 1.0
-    rel_residual = np.linalg.norm(R, axis=0) / rhs_norm
-    if np.max(rel_residual) <= cg_tol:
-        return X, 0
 
-    Z = _apply_preconditioner(M, R)
-    P = Z.copy()
-    G = R.T @ Z
-    if maxiter is None:
-        maxiter = 10 * n
-    last_exit_code = 1
+class FactoredPreconditioner:
+    """A preconditioner P = G G^T with a known factor: what CG and the log-determinant share.
 
-    for _ in range(max(maxiter, 1)):
-        AP = _apply_linear_operator(KV, P)
-        H = P.T @ AP
+    CG uses ``solve`` as its preconditioner. The log-determinant uses all three:
+    log|A| = log|P| + log|G^-1 A G^-T|, the first term exact and the second, of a matrix
+    whose eigenvalues cluster near 1, estimated by :py:func:`lanczos_logdet` with far
+    fewer probes and Lanczos steps than log|A| itself.
+
+    Attributes
+    ----------
+    solve : Operator
+        ``X -> P^-1 X``.
+    factor : Operator
+        ``Z -> G Z``.
+    logdet : float
+        log|P|.
+    """
+
+    def __init__(self, solve, factor, logdet):
+        self.solve, self.factor, self.logdet = solve, factor, float(logdet)
+
+
+def _positive_diagonal(d, what):
+    d = np.asarray(d, dtype=np.float64).ravel()
+    if not np.all(d > 0.0):
+        raise NonPositiveDefiniteError(f"{what} needs a positive diagonal; its smallest entry is {d.min():.3e}.")
+    return d.reshape(-1, 1)
+
+
+def jacobi_preconditioner(d):
+    """The diagonal preconditioner P = diag(d), d the diagonal of the matrix."""
+    d = _positive_diagonal(d, "The Jacobi preconditioner")
+    return FactoredPreconditioner(Operator(lambda inverse: (lambda X: inverse * X), [1.0 / d], len(d)),
+                                  Operator(lambda root: (lambda Z: root * Z), [np.sqrt(d)], len(d)),
+                                  np.log(d).sum())
+
+
+def jacobi_low_rank_preconditioner(d, U):
+    """P = diag(d) + U U^T for a matrix A + U U^T whose sparse part A has the diagonal d.
+
+    With W = D^-1/2 U = Q s V^T (thin SVD, O(N r^2) once), P = D^1/2 (I + Q s^2 Q^T) D^1/2, so
+    P^-1, the factor G = D^1/2 (I + Q s^2 Q^T)^1/2 and log|P| = sum(log d) + sum(log(1 + s^2))
+    are all explicit: two products with Q (N, r) per application and no triangular solve,
+    which is what a GPU wants. The low-rank term is in P exactly; only the off-diagonal
+    part of A is left to CG.
+    """
+    d = _positive_diagonal(d, "The Jacobi + low-rank preconditioner")
+    n = len(d)
+    W = _dense(U) / np.sqrt(d)
+    eigenvalues, V = np.linalg.eigh(W.T @ W)
+    keep = eigenvalues > 1e-14 * max(eigenvalues.max(), 1e-300)
+    s2 = eigenvalues[keep]
+    Q = (W @ V[:, keep]) / np.sqrt(s2)
+    inverse_root, root = 1.0 / np.sqrt(d), np.sqrt(d)
+    shrink = (s2 / (1.0 + s2)).reshape(-1, 1)       # (I + Q s^2 Q^T)^-1  = I - Q shrink Q^T
+    grow = (np.sqrt(1.0 + s2) - 1.0).reshape(-1, 1)  # (I + Q s^2 Q^T)^1/2 = I + Q grow Q^T
+
+    def build_solve(inverse_root, Q, shrink):
+        def solve(X):
+            Y = inverse_root * X
+            return inverse_root * (Y - Q @ (shrink * (Q.T @ Y)))
+        return solve
+
+    def build_factor(root, Q, grow):
+        return lambda Z: root * (Z + Q @ (grow * (Q.T @ Z)))
+
+    return FactoredPreconditioner(Operator(build_solve, [inverse_root, Q, shrink], n),
+                                  Operator(build_factor, [root, Q, grow], n),
+                                  np.log(d).sum() + np.log1p(s2).sum())
+
+
+def _ilupp_solve(factor, X):
+    """(L L^T)^-1 X by an ilupp factor, which takes one vector at a time."""
+    return np.column_stack([factor.dot(np.ascontiguousarray(X[:, i])) for i in range(X.shape[1])])
+
+
+def ichol_factored_preconditioner(factor):
+    """An ilupp incomplete Cholesky factor (``"ichol"``, ``"ichol0"``) as a
+    :py:class:`FactoredPreconditioner`: P = L L^T, applied by the compiled factor on the CPU."""
+    L = sparse.csr_matrix(factor.factors()[0])
+    n = L.shape[0]
+    return FactoredPreconditioner(Operator(lambda: partial(_ilupp_solve, factor), [], n, host_only=True),
+                                  Operator(lambda L: (lambda Z: L @ Z), [L], n),
+                                  2.0 * np.log(L.diagonal()).sum())
+
+
+def ichol_low_rank_preconditioner(factor, U):
+    """P = L L^T + U U^T for a matrix A + U U^T, L the ilupp incomplete Cholesky factor of the
+    sparse part A (``"ichol"``, ``"ichol0"``).
+
+    P = L (I + W W^T) L^T with W = L^-1 U, which is L^T (L L^T)^-1 U: r applications of the
+    factor, no solve with A and no triangular solve. With W = Q s V^T, as in
+    :py:func:`jacobi_low_rank_preconditioner`, P^-1 = (L L^T)^-1 - T (s^2 / (1 + s^2)) T^T for
+    T = L^-T Q, the factor is G = L (I + Q (sqrt(1 + s^2) - 1) Q^T), and
+    log|P| = 2 sum(log L_ii) + sum(log(1 + s^2)). The far field is in P exactly and the near
+    field as well as the incomplete factor holds it. Applied on the CPU (the compiled
+    factor); two (N, r) arrays.
+    """
+    L = sparse.csr_matrix(factor.factors()[0])
+    n = L.shape[0]
+    T = _ilupp_solve(factor, _dense(U))              # (L L^T)^-1 U = L^-T W
+    W = L.T @ T
+    eigenvalues, V = np.linalg.eigh(W.T @ W)
+    keep = eigenvalues > 1e-14 * max(eigenvalues.max(), 1e-300)
+    s2 = eigenvalues[keep]
+    V = V[:, keep] / np.sqrt(s2)
+    Q, T = W @ V, T @ V
+    shrink = (s2 / (1.0 + s2)).reshape(-1, 1)
+    grow = (np.sqrt(1.0 + s2) - 1.0).reshape(-1, 1)
+
+    def solve(X):
+        return _ilupp_solve(factor, X) - T @ (shrink * (T.T @ X))
+
+    def build_factor(L, Q, grow):
+        return lambda Z: L @ (Z + Q @ (grow * (Q.T @ Z)))
+
+    return FactoredPreconditioner(Operator(lambda: solve, [], n, host_only=True),
+                                  Operator(build_factor, [L, Q, grow], n),
+                                  2.0 * np.log(L.diagonal()).sum() + np.log1p(s2).sum())
+
+
+#: Entries of one block of probes in the Lanczos log-determinant, (N, block): on the CPU a
+#: block that stays near the cache, on a GPU one product for many probes.
+_LOGDET_BLOCK_ENTRIES = {"cpu": 1 << 21, "gpu": 1 << 26}
+#: the confidence factor of the error targets, 95%, as imate's
+_LOGDET_CONFIDENCE = 1.959963984540054
+
+
+def _rademacher_probes(n, seed, first, count):
+    """Probes ``first`` ... ``first + count - 1``, one per column, entries +-1.
+
+    Probe i comes from its own generator, seeded with (seed, i): the probes are then the
+    same whatever the block size, the engine, or the number of threads and devices.
+    """
+    Z = np.empty((n, count))
+    for c in range(count):
+        Z[:, c] = np.random.default_rng([seed, first + c]).integers(0, 2, n) * 2.0 - 1.0
+    return Z
+
+
+def _lanczos_logdet_samples(apply, R, arrays, degree, precondition=None):
+    """One sample ``z^T log(B) z`` per column, by Lanczos quadrature, on any array engine.
+
+    Without ``precondition``, B = A and the columns of R are the probes z. With
+    ``precondition``, P^-1 for P = G G^T, B = G^-1 A G^-T and R = G Z: the Lanczos
+    recurrence of B is run in the variables r = G v and u = G^-T v, where it needs only
+    products with A (``apply``) and P^-1, never G^-1 itself -- the recurrence of
+    preconditioned CG. Each column runs ``degree`` steps or until its Krylov space is
+    exhausted (B = I ends after one), without reorthogonalization: three blocks in memory.
+    Raises ``NonPositiveDefiniteError`` if a Ritz value is not positive.
+    """
+    k = R.shape[1]
+    U = R if precondition is None else precondition(R)
+    norm2 = arrays.dots(R, U)                    # z^T z
+    R = arrays.scaled(R, 1.0 / np.sqrt(norm2))
+    U = R if precondition is None else arrays.scaled(U, 1.0 / np.sqrt(norm2))
+    R_previous, beta = None, np.zeros(k)
+    alphas, betas = np.zeros((degree, k)), np.zeros((degree, k))
+    steps, active, size = np.full(k, degree), np.ones(k, dtype=bool), np.zeros(k)
+    for j in range(degree):
+        W = apply(U)
+        alpha = arrays.dots(U, W)
+        W = W - arrays.scaled(R, alpha)
+        if R_previous is not None: W = W - arrays.scaled(R_previous, beta)
+        Y = W if precondition is None else precondition(W)
+        beta = np.sqrt(np.maximum(arrays.dots(W, Y), 0.0))
+        alphas[j], betas[j] = alpha, beta
+        size = np.maximum(size, np.maximum(np.abs(alpha), beta))
+        exhausted = active & (beta <= 1e-10 * size)
+        steps[exhausted] = j + 1
+        active &= ~exhausted
+        if j == degree - 1 or not active.any(): break
+        beta = np.where(active, beta, 0.0)       # an exhausted column continues as zeros
+        inverse = np.where(active, 1.0 / np.where(active, beta, 1.0), 0.0)
+        R_previous, R = R, arrays.scaled(W, inverse)
+        U = R if precondition is None else arrays.scaled(Y, inverse)
+    samples = np.empty(k)
+    for c in range(k):
+        m = steps[c]
+        if m == 1: theta, weights = alphas[:1, c], np.ones(1)
+        else:
+            theta, vectors = eigh_tridiagonal(alphas[:m, c], betas[:m - 1, c])
+            weights = vectors[0] ** 2
+        if not theta.min() > 0.0:
+            raise NonPositiveDefiniteError(f"The Lanczos log-determinant found a non-positive Ritz value "
+                                           f"({theta.min():.3e}): the matrix is not positive definite.")
+        samples[c] = norm2[c] * np.sum(weights * np.log(theta))
+    return samples
+
+
+class _ProbeSchedule:
+    """Which probes to draw next, and the samples so far, for one or several engines at once.
+
+    ``take(block)`` hands out the next range of probe indices, ``(first, count)``, or None
+    when sampling is over: the error target is met (``target(samples)``, checked from
+    ``min_samples`` on), or ``max_samples`` are out. ``add`` returns a range's samples;
+    ``give_back`` a range its engine could not finish. Samples are kept by probe index, so
+    their order, and with a seed the estimate, do not depend on which engine was faster.
+    """
+
+    def __init__(self, min_samples, max_samples, target):
+        self.min_samples, self.max_samples, self.target = min_samples, max_samples, target
+        self.lock, self.next, self.returned, self.by_probe, self.done = threading.Lock(), 0, [], {}, False
+
+    def take(self, block):
+        with self.lock:
+            if self.done: return None
+            if self.returned: return self.returned.pop()
+            count = min(block, self.max_samples - self.next)
+            if self.next < self.min_samples: count = min(count, self.min_samples - self.next)  # none beyond the first check
+            if count <= 0: return None
+            self.next += count
+            return self.next - count, count
+
+    def add(self, first, samples):
+        with self.lock:
+            self.by_probe.update(zip(range(first, first + len(samples)), samples))
+            if len(self.by_probe) >= self.min_samples and self.target(self.samples): self.done = True
+
+    def give_back(self, first, count):
+        with self.lock:
+            self.returned.append((first, count))
+
+    @property
+    def samples(self):
+        return np.array([self.by_probe[i] for i in sorted(self.by_probe)])
+
+    @property
+    def finished(self):
+        return self.done or (len(self.by_probe) >= self.max_samples and not self.returned)
+
+
+def _lanczos_logdet_run(A, preconditioner, n, degree, seed, schedule, block, arrays):
+    """The samples of :py:func:`lanczos_logdet` on one array engine, block by block, for as
+    long as the schedule hands out probes. Returns True; the samples go to the schedule."""
+    apply = _as_operator(A).on(arrays)
+    precondition = factor = None
+    if preconditioner is not None:
+        precondition, factor = preconditioner.solve.on(arrays), preconditioner.factor.on(arrays)
+    while True:
+        probes = schedule.take(block)
+        if probes is None: return True
         try:
-            alpha = np.linalg.solve(H, G)
-        except np.linalg.LinAlgError:
-            last_exit_code = 2
-            break
+            R = arrays.array(_rademacher_probes(n, seed, *probes))
+            if factor is not None: R = factor(R)
+            samples = _lanczos_logdet_samples(apply, R, arrays, degree, precondition)
+        except BaseException:
+            schedule.give_back(*probes)
+            raise
+        schedule.add(probes[0], samples)
 
-        X = X + P @ alpha
-        R = R - AP @ alpha
-        rel_residual = np.linalg.norm(R, axis=0) / rhs_norm
-        if np.max(rel_residual) <= cg_tol:
-            return X, 0
 
-        Z = _apply_preconditioner(M, R)
-        G_new = R.T @ Z
-        try:
-            beta = np.linalg.solve(G, G_new)
-        # a rank-deficient block usually breaks down in the alpha solve above first
-        except np.linalg.LinAlgError:  # pragma: no cover - numerical breakdown
-            last_exit_code = 3
-            break
-        P = Z + P @ beta
-        G = G_new
+def lanczos_logdet(A, options=None, compute_device="cpu", preconditioner=None, info_out=None):
+    """log|A| of a symmetric positive definite matrix by stochastic Lanczos quadrature.
 
-    return X, last_exit_code
+    gpNova's own estimator: Hutchinson's trace estimator of log(A) with Rademacher probes,
+    each quadratic form by Gauss quadrature from ``options.logdet.lanczos_degree`` Lanczos
+    steps, all probes of a block in one product with A. It needs only that product, so A
+    may be an :py:class:`Operator` as well as a stored sparse matrix, on the CPU or a GPU.
+
+    Parameters
+    ----------
+    A : sparse matrix or Operator
+        The matrix, (n, n).
+    options : GPOptions or dict, optional
+        ``options.logdet``: ``lanczos_degree``, the error targets ``error_rtol`` (0.01 when
+        neither is given) and ``error_atol`` (the looser applies) at 95% confidence, the
+        probe-count bounds ``min_num_samples`` / ``max_num_samples``, and ``seed``: with a
+        seed, the same ``min_num_samples`` probes at every call and no stopping rule.
+    compute_device : str
+        ``"gpu"`` runs on the engine :py:func:`get_gpu_engine` selects; a host-only
+        operator, or one that does not fit on the device, runs on the CPU.
+    preconditioner : FactoredPreconditioner, optional
+        P = G G^T close to A: the result is log|P| plus the estimate of log|G^-1 A G^-T|.
+    info_out : dict, optional
+        Filled with ``variance`` (of the returned estimate; None from a single probe),
+        ``num_samples_used``, ``absolute_error`` and ``relative_error`` (95%), ``samples``
+        and ``exact_part`` (log|P|, 0.0 without a preconditioner).
+
+    Returns
+    -------
+    logdet : float
+    """
+    options = _options(options)
+    settings = options.logdet
+    n = A.shape[0]
+    exact = 0.0 if preconditioner is None else preconditioner.logdet
+    atol, rtol = settings.error_atol, settings.error_rtol
+    if atol is None and rtol is None: rtol = 0.01
+    atol, rtol = 0.0 if atol is None else float(atol), 0.0 if rtol is None else float(rtol)
+
+    def error(samples):
+        if len(samples) < 2: return np.inf
+        return _LOGDET_CONFIDENCE * np.std(samples, ddof=1) / np.sqrt(len(samples))
+
+    def target(samples):
+        return error(samples) <= max(atol, rtol * abs(np.mean(samples) + exact))
+
+    if settings.seed is None:
+        seed = np.random.SeedSequence().entropy
+        min_samples, max_samples = settings.min_num_samples, settings.max_num_samples
+    else:
+        seed, min_samples, max_samples = settings.seed, settings.min_num_samples, settings.min_num_samples
+    st = time.time()
+    schedule = _ProbeSchedule(min_samples, max_samples, target)
+    operators = [A] if preconditioner is None else [A, preconditioner.solve, preconditioner.factor]
+    if compute_device == "gpu" and _runs_on_gpu(*operators):
+        # every device takes blocks of probes from the same schedule, with its own copy of the operators
+        _on_gpus(lambda count: [partial(_lanczos_logdet_run, A, preconditioner, n, settings.lanczos_degree, seed,
+                                        schedule, max(1, min(_LOGDET_BLOCK_ENTRIES["gpu"] // n, max_samples)))
+                                ] * min(count, max_samples), "The log-determinant", options)
+    if not schedule.finished:  # the CPU, or what a device could not finish
+        _lanczos_logdet_run(A, preconditioner, n, settings.lanczos_degree, seed, schedule,
+                            max(1, min(_LOGDET_BLOCK_ENTRIES["cpu"] // n, 64, max_samples)), _HOST)
+    samples = schedule.samples
+    logdet = float(np.mean(samples) + exact)
+    logger.debug("Lanczos logdet() compute time: {} seconds, {} probes.", time.time() - st, len(samples))
+    if info_out is not None:
+        absolute = error(samples)
+        info_out.update({"variance": float(np.var(samples, ddof=1) / len(samples)) if len(samples) > 1 else None,
+                         "num_samples_used": len(samples), "absolute_error": float(absolute),
+                         "relative_error": float(absolute / abs(logdet)) if logdet != 0.0 else np.inf,
+                         "samples": samples, "exact_part": exact})
+    return logdet
 
 
 def _import_imate_logdet():
@@ -1490,15 +2152,23 @@ def _jacobi_scaled(KV):
     return A, float(np.sum(np.log(d)))
 
 
-def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
-    """Estimate log|det KV| for a sparse matrix via stochastic Lanczos quadrature (imate).
+def calculate_random_logdet(KV, compute_device, options=None, info_out=None, preconditioner=None):
+    """Estimate log|det KV| via stochastic Lanczos quadrature.
+
+    A stored sparse matrix goes to imate, unless ``options.logdet.estimator`` or a ``seed``
+    selects gpNova's own estimator, :py:func:`lanczos_logdet`; an :py:class:`Operator`, and
+    any matrix with a ``preconditioner``, always goes there.
 
     Parameters
     ----------
-    KV : sparse matrix
+    KV : sparse matrix or Operator
         The matrix whose log-determinant is estimated.
     compute_device : str
         ``"cpu"`` or ``"gpu"``.
+    preconditioner : FactoredPreconditioner, optional
+        For gpNova's estimator: P = G G^T close to KV, whose log-determinant is exact, so that
+        only log|G^-1 KV G^-T| is estimated. Without one, a stored matrix gets the Jacobi
+        preconditioner when ``options.logdet.jacobi`` is on.
     options : GPOptions or dict, optional
         ``options.logdet`` (:py:class:`gpnova.options.LogdetOptions`): ``lanczos_degree``,
         the accuracy targets ``error_rtol`` (relative to |log|KV||; 0.01 when neither target
@@ -1516,8 +2186,18 @@ def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
     logdet : float
     """
     options = _options(options)
-    assert sparse.issparse(KV), "KV must be sparse for stochastic logdet"
+    assert sparse.issparse(KV) or isinstance(KV, Operator), "KV must be a sparse matrix or an Operator"
     logger.debug("calculate_random_logdet")
+    if isinstance(KV, Operator) or preconditioner is not None or options.logdet.resolved_estimator == "gpnova":
+        if preconditioner is None and sparse.issparse(KV) and options.logdet.jacobi and np.all(KV.diagonal() > 0.0):
+            preconditioner = jacobi_preconditioner(KV.diagonal())
+        info = {}
+        logdet = lanczos_logdet(KV, options, compute_device, preconditioner, info)
+        if info_out is not None:
+            info_out.update({key: info[key] for key in ("variance", "num_samples_used", "absolute_error",
+                                                        "relative_error")})
+            info_out["jacobi_shift"] = info["exact_part"]
+        return logdet
     imate_logdet = _import_imate_logdet()
     st = time.time()
     reason = _imate_gpu_unavailable_reason() if compute_device == "gpu" else None
@@ -1596,11 +2276,12 @@ def calculate_random_logdet(KV, compute_device, options=None, info_out=None):
 def calculate_sparse_minres(KV, vec, x0=None, M=None, options=None, compute_device="cpu"):
     """Solve the sparse symmetric system ``KV x = vec`` with MINRES.
 
-    Honors ``options.krylov.minres_tol`` and ``options.krylov.minres_maxiter``.  ``x0`` is reshaped /
-    zero-padded to match ``vec`` before each per-column solve. ``minres_tol`` bounds the
-    relative residual ``||b - KV x|| / ||b||``, as ``cg_tol`` does for CG: MINRES's own
-    stopping test is looser, so it restarts until that holds
-    (:py:func:`_minres_to_tolerance`); ``minres_maxiter`` applies to each run.
+    KV is a sparse matrix or an :py:class:`Operator`. Honors ``options.krylov.minres_tol``
+    and ``options.krylov.minres_maxiter``.  ``x0`` is reshaped / zero-padded to match ``vec``
+    before each per-column solve. ``minres_tol`` bounds the relative residual
+    ``||b - KV x|| / ||b||``, as ``cg_tol`` does for CG: MINRES's own stopping test is
+    looser, so it restarts until that holds (:py:func:`_minres_to_tolerance`);
+    ``minres_maxiter`` applies to each run.
 
     With ``compute_device="gpu"`` and no preconditioner, the solve runs on the GPU engine
     :py:func:`get_gpu_engine` selects (pytorch or cupy): KV is copied to the device once for
@@ -1611,7 +2292,7 @@ def calculate_sparse_minres(KV, vec, x0=None, M=None, options=None, compute_devi
     matrix that does not fit on the device (a warning says so).
     """
     options = _options(options)
-    assert sparse.issparse(KV), "KV must be sparse for MINRES"
+    assert sparse.issparse(KV) or isinstance(KV, Operator), "KV must be a sparse matrix or an Operator for MINRES"
     st = time.time()
     minres_tol = options.krylov.minres_tol
     maxiter = options.krylov.minres_maxiter
@@ -1619,24 +2300,40 @@ def calculate_sparse_minres(KV, vec, x0=None, M=None, options=None, compute_devi
     vec = _normalize_rhs(vec)
     x0 = _normalize_initial_guess(x0, vec.shape)
     res = None
-    if compute_device == "gpu" and M is None:
-        engine = get_gpu_engine(options)  # warns itself when no engine is usable
-        if engine is not None:  # pragma: no cover - needs a GPU
-            logger.debug("MINRES solve in progress on the GPU ({}, {}) ...", engine,
-                         "cold start" if x0 is None else "warm start")
-            res = _gpu_minres(KV, vec, x0, minres_tol, maxiter, engine, options)
+    if compute_device == "gpu" and M is None and _runs_on_gpu(KV):
+        columns = list(range(vec.shape[1]))
+        parts = _on_gpus(lambda count: [partial(_minres_columns, KV, vec[:, share], None if x0 is None
+                                                else x0[:, share], minres_tol, maxiter)
+                                        for share in _shares(columns, count)], "MINRES", options)
+        res = _joined(parts, lambda count: _shares(columns, count), vec.shape)
     if res is None:
         logger.debug("MINRES solve in progress ({}) ...", "cold start" if x0 is None else "warm start")
         res = np.zeros(vec.shape)
+        matvec = _host_matvec(KV)
         for i in range(vec.shape[1]):
             b = vec[:, i]
             run = partial(_scipy_minres_run, KV, b, M, maxiter)
-            res[:, i], exit_code = _minres_to_tolerance(run, KV.dot, np.dot, b, _column_initial_guess(x0, i),
+            res[:, i], exit_code = _minres_to_tolerance(run, matvec, np.dot, b, _column_initial_guess(x0, i),
                                                         minres_tol)
             if exit_code != 0: warnings.warn(f"MINRES not successful (exit_code={exit_code})")
     logger.debug("MINRES compute time: {} seconds.", time.time() - st)
     assert np.ndim(res) == 2, "MINRES result must be 2-d"
     return res
+
+
+def _joined(parts, shares, shape):
+    """The columns the devices solved, in their places; None unless every device returned its share."""
+    if parts is None or any(part is None for part in parts): return None
+    res = np.zeros(shape)  # pragma: no cover - needs a GPU
+    for share, part in zip(shares(len(parts)), parts): res[:, share] = part  # pragma: no cover - needs a GPU
+    return res  # pragma: no cover - needs a GPU
+
+
+def _host_matvec(KV):
+    """``v -> KV v`` for one vector on the host."""
+    if not isinstance(KV, Operator): return KV.dot
+    apply = KV.on(_HOST)
+    return lambda v: apply(v.reshape(-1, 1))[:, 0]
 
 
 #: Restarts of :py:func:`_minres_to_tolerance` after the first MINRES run; one is usually enough.
@@ -1645,7 +2342,7 @@ _MINRES_RESTARTS = 4
 
 def _scipy_minres_run(KV, b, M, maxiter, x, rtol):
     """One run of scipy's MINRES from ``x``: (x, info)."""
-    return minres(KV, b, M=M, rtol=rtol, x0=x, maxiter=maxiter)
+    return minres(_scipy_operand(KV), b, M=_scipy_operand(M), rtol=rtol, x0=x, maxiter=maxiter)
 
 
 def _minres_to_tolerance(run, matvec, inner, b, x, rtol):
@@ -1753,86 +2450,27 @@ def _minres(matvec, inner, b, x=None, rtol=1e-5, maxiter=None):
     return x, (maxiter if istop == 6 else 0)
 
 
-def _gpu_minres(KV, vec, x0, rtol, maxiter, engine, options):  # pragma: no cover - needs a GPU
-    """The columns of ``KV x = vec`` by :py:func:`_minres` on the GPU; None when KV does not
-    fit on the device (warned), so that the caller solves on the CPU."""
-    if engine == "torch" and _torch_gpu_device(options).type != "cuda":
-        warnings.warn("GPU MINRES needs float64, which pytorch supports on CUDA devices only; solving on the CPU.")
-        return None
-    try:
-        with _gpu_csr(KV, engine, options) as (matvec, inner, to_device, to_host):
-            res = np.zeros(vec.shape)
-            for i in range(vec.shape[1]):
-                guess = _column_initial_guess(x0, i)
-                b = to_device(vec[:, i])
-                x, exit_code = _minres_to_tolerance(
-                    lambda x, run_rtol: _minres(matvec, inner, b, x, rtol=run_rtol, maxiter=maxiter),
-                    matvec, inner, b, None if guess is None else to_device(guess), rtol)
-                res[:, i], x = to_host(x), None  # no device vector left when the memory is released
-                if exit_code != 0: warnings.warn(f"MINRES not successful (exit_code={exit_code})")
-            return res
-    except (MemoryError, RuntimeError) as error:  # cupy's OutOfMemoryError, torch's
-        if "out of memory" not in str(error).lower(): raise
-        warnings.warn(f"K+V ({KV.nnz} stored entries) does not fit on the GPU for MINRES ({error}); "
-                      f"solving on the CPU.")
-        return None
+def _minres_columns(KV, vec, x0, rtol, maxiter, arrays):
+    """The columns of ``KV x = vec`` by :py:func:`_minres` on an array engine; the result on the host."""
+    logger.debug("MINRES solve in progress on the GPU ({}) ...", "cold start" if x0 is None else "warm start")
+    apply = _as_operator(KV).on(arrays)
 
+    def matvec(v):
+        return apply(v[:, None])[:, 0]
 
-class _gpu_csr:  # pragma: no cover - needs a GPU
-    """A context manager: KV on the GPU as a CSR matrix, for pytorch or cupy, with the
-    matrix-vector product, the dot product and the transfers :py:func:`_minres` needs.
-    On exit the device memory is released, not only dereferenced: both engines keep
-    freed blocks in a cache that another library (imate) cannot use."""
+    def inner(a, b):
+        return float(arrays.dots(a, b))
 
-    def __init__(self, KV, engine, options):
-        self.KV, self.engine, self.options = KV, engine, _options(options)
-
-    def __enter__(self):
-        try:
-            return self._to_device()
-        except BaseException:  # an allocation that failed half-way: release what was allocated
-            self.__exit__(None, None, None)
-            raise
-
-    def _to_device(self):
-        KV = self.KV
-        self.device = None
-        if self.engine == "torch":
-            import torch
-            device = _torch_gpu_device(self.options)
-            # torch labels its CSR tensors "beta" with a UserWarning on first use; the one operation
-            # used here, CSR @ dense vector, is mature, and the solver is checked against scipy's
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state",
-                                        category=UserWarning)
-                self.A = torch.sparse_csr_tensor(torch.from_numpy(KV.indptr), torch.from_numpy(KV.indices),
-                                                 torch.from_numpy(np.asarray(KV.data, dtype=np.float64)),
-                                                 size=KV.shape, device=device)
-            # through self.A, never a captured A: __exit__ must drop the last reference
-            return (lambda v: self.A @ v, lambda a, b: float(torch.dot(a, b)),
-                    lambda x: torch.as_tensor(np.asarray(x, dtype=np.float64), device=device),
-                    lambda t: t.cpu().numpy())
-        import cupy as cp
-        import cupyx.scipy.sparse as cusparse
-        index = self.options.gpu.device_index
-        device = cp.cuda.Device(cp.cuda.runtime.getDevice() if index is None else index)
-        device.__enter__()
-        self.device = device
-        self.A = cusparse.csr_matrix((cp.asarray(KV.data, dtype=cp.float64), cp.asarray(KV.indices),
-                                      cp.asarray(KV.indptr)), shape=KV.shape)
-        return (lambda v: self.A @ v, lambda a, b: float(cp.dot(a, b)),
-                lambda x: cp.asarray(x, dtype=cp.float64), cp.asnumpy)
-
-    def __exit__(self, *exc):
-        self.A = None
-        if self.engine == "torch":
-            import torch
-            torch.cuda.empty_cache()
-        else:
-            import cupy as cp
-            cp.get_default_memory_pool().free_all_blocks()
-            if self.device is not None: self.device.__exit__(*exc)
-        return False
+    res = np.zeros(vec.shape)
+    for i in range(vec.shape[1]):
+        guess = _column_initial_guess(x0, i)
+        b = arrays.array(vec[:, i])
+        x, exit_code = _minres_to_tolerance(
+            lambda x, run_rtol: _minres(matvec, inner, b, x, rtol=run_rtol, maxiter=maxiter),
+            matvec, inner, b, None if guess is None else arrays.array(guess), rtol)
+        res[:, i] = arrays.host(x)
+        if exit_code != 0: warnings.warn(f"MINRES not successful (exit_code={exit_code})")
+    return res
 
 
 #: CG iteration caps for ``options.krylov.cg_maxiter="auto"``, the default (scipy's
@@ -1853,44 +2491,76 @@ def _raise_if_not_finite(xk):
         raise _NonFiniteIterate
 
 
-def _cg_with_minres_fallback(KV, rhs, M, cg_tol, x0, maxiter, options, label="CG"):
-    """One CG solve; on any failure, the same system with unpreconditioned MINRES.
+def _cg_column(KV, rhs, M, cg_tol, x0, maxiter):
+    """scipy's CG for one right-hand side: ``(x, reason, iterations)``.
 
-    Failure is a non-zero exit code (not converged within ``maxiter``), or a non-finite
-    iterate or result, which ends the CG run at the iteration it appears instead of
-    letting it run on NaN to ``maxiter``.
+    ``reason`` is None when it converged, else why it failed: not converged within
+    ``maxiter``, or a non-finite iterate or result, which ends the run at the iteration it
+    appears instead of letting it run on NaN to ``maxiter``.
     """
+    iterations = [0]
+
+    def callback(xk):
+        iterations[0] += 1
+        _raise_if_not_finite(xk)
+
     try:
-        x, exit_code = cg(KV, rhs, M=M, rtol=cg_tol, x0=x0, maxiter=maxiter,
-                          callback=_raise_if_not_finite)
+        x, exit_code = cg(_scipy_operand(KV), rhs, M=_scipy_operand(M), rtol=cg_tol, x0=x0, maxiter=maxiter,
+                          callback=callback)
         reason = None if exit_code == 0 else f"not converged within {maxiter} iterations (exit_code={exit_code})"
         if reason is None and not np.all(np.isfinite(x)):  # pragma: no cover - the callback sees every iterate
             reason = "non-finite solution"
     except _NonFiniteIterate:
-        reason = "non-finite iterate"
-    if reason is None:
-        return x
-    warnings.warn(f"{label}{' (preconditioned)' if M is not None else ''} failed: {reason}. "
-                  f"Falling back to unpreconditioned MINRES.")
-    return calculate_sparse_minres(KV, rhs, x0=x0, M=None, options=options)[:, 0]
+        x, reason = np.full(rhs.shape, np.nan), "non-finite iterate"
+    return x, reason, iterations[0]
 
 
-def calculate_sparse_conj_grad(KV, vec, x0=None, M=None, options=None):
+def _cg_blocks(KV, vec, x0, M, cg_tol, maxiter, blocks, arrays):
+    """:py:func:`_block_cg` for every block of right-hand sides on an array engine:
+    ``[(X, reason, iterations)]`` with X on the host and ``reason`` None when it converged."""
+    logger.debug("CG solve in progress on the GPU ({}) ...", "cold start" if x0 is None else "warm start")
+    apply = _as_operator(KV).on(arrays)
+    precondition = None if M is None else _as_operator(M).on(arrays)
+    outcomes = []
+    for a, b in blocks:
+        X, exit_code, iterations = _block_cg(apply, arrays.array(vec[:, a:b]), arrays, cg_tol,
+                                             10 * vec.shape[0] if maxiter is None else maxiter,
+                                             X0=None if x0 is None else arrays.array(x0[:, a:b]),
+                                             precondition=precondition)
+        outcomes.append((arrays.host(X), None if exit_code == 0 else f"exit_code={exit_code}", iterations))
+    return outcomes
+
+
+def calculate_sparse_conj_grad(KV, vec, x0=None, M=None, options=None, compute_device="cpu", info_out=None):
     """Solve the sparse SPD system ``KV x = vec`` with conjugate gradients.
 
-    Honors ``options.krylov.cg_tol``, ``options.krylov.cg_maxiter``, and block CG for
-    several right-hand sides, ``options.krylov.block`` / ``block_size``.  ``x0`` is
-    reshaped / zero-padded to match ``vec`` before each per-column solve.
+    KV is a sparse matrix or an :py:class:`Operator`; the preconditioner ``M`` a scipy
+    ``LinearOperator`` or an :py:class:`Operator`. Honors ``options.krylov.cg_tol``,
+    ``options.krylov.cg_maxiter``, and block CG for several right-hand sides,
+    ``options.krylov.block`` / ``block_size``.  ``x0`` is reshaped / zero-padded to match
+    ``vec`` before each per-column solve.
 
     Capped at 5000 iterations, or 500 with a preconditioner, for ``cg_maxiter="auto"``
     (the default); ``cg_maxiter=None`` is scipy's default. A CG solve that fails -- not
     converged, or a non-finite iterate, as a broken preconditioner produces -- is redone
     with unpreconditioned MINRES, with a warning.
+
+    With ``compute_device="gpu"`` the solve runs on the GPU engine :py:func:`get_gpu_engine`
+    selects, by :py:func:`_block_cg`: one product with KV per iteration for all
+    right-hand sides of a block (``options.krylov.block``; otherwise one column at a
+    time). KV and an :py:class:`Operator` preconditioner are copied to the device once and
+    released afterwards. A ``LinearOperator`` preconditioner (the factor preconditioners)
+    is a CPU object, so with one the solve stays on the CPU; so does a system that does
+    not fit on the device (a warning says so).
+
+    ``info_out``, a dict, is filled with ``iterations`` (one count per column, or per block
+    with block CG), ``fallback`` (per column or block: None, or why it was redone with
+    MINRES) and ``relative_residual`` (``||b - KV x|| / ||b||`` of the returned solution,
+    per column; one extra product with KV).
     """
     options = _options(options)
-    assert sparse.issparse(KV), "KV must be sparse for CG"
+    assert sparse.issparse(KV) or isinstance(KV, Operator), "KV must be a sparse matrix or an Operator for CG"
     st = time.time()
-    logger.debug("CG solve in progress ({}) ...", "cold start" if x0 is None else "warm start")
     settings = options.krylov
     cg_tol = settings.cg_tol
     maxiter = settings.cg_maxiter
@@ -1898,44 +2568,61 @@ def calculate_sparse_conj_grad(KV, vec, x0=None, M=None, options=None):
         maxiter = _DEFAULT_CG_MAXITER if M is None else _DEFAULT_PRECONDITIONED_CG_MAXITER
     vec = _normalize_rhs(vec)
     x0 = _normalize_initial_guess(x0, vec.shape)
+    n, rhs_count = vec.shape
+    blockwise = settings.block and rhs_count > 1
+    size = 1
+    if blockwise:
+        size = max(1, min(rhs_count if settings.block_size is None else settings.block_size, rhs_count))
+    blocks = [(a, min(a + size, rhs_count)) for a in range(0, rhs_count, size)]
 
-    if settings.block and vec.shape[1] > 1:
-        block_size = vec.shape[1] if settings.block_size is None else settings.block_size
-        block_size = max(1, min(block_size, vec.shape[1]))
-        res = np.zeros(vec.shape)
-        for start in range(0, vec.shape[1], block_size):
-            stop = min(start + block_size, vec.shape[1])
-            block_x0 = None if x0 is None else x0[:, start:stop]
-            try:
-                block_solution, exit_code = _block_conjugate_gradient(
-                    KV,
-                    vec[:, start:stop],
-                    cg_tol,
-                    x0=block_x0,
-                    M=M,
-                    maxiter=maxiter,
-                )
-                reason = None if exit_code == 0 else f"exit_code={exit_code}"
-                if reason is None and not np.all(np.isfinite(block_solution)):
-                    reason = "non-finite solution"
-            except Exception as exc:
-                reason = f"{type(exc).__name__}: {exc}"
-            if reason is not None:
-                warnings.warn(f"Block CG failed ({reason}); falling back to unpreconditioned "
-                              f"MINRES for this RHS block.")
-                block_solution = calculate_sparse_minres(KV, vec[:, start:stop], x0=block_x0,
-                                                         M=None, options=options)
-            res[:, start:stop] = block_solution
-        logger.debug("CG compute time: {} seconds.", time.time() - st)
-        assert np.ndim(res) == 2, "CG result must be 2-d"
-        return res
+    def on_host(a, b):
+        guess = None if x0 is None else x0[:, a:b]
+        if not blockwise:
+            x, reason, iterations = _cg_column(KV, vec[:, a], M, cg_tol, None if guess is None else guess[:, 0],
+                                               maxiter)
+            return x.reshape(n, 1), reason, iterations
+        try:
+            X, exit_code, iterations = _block_conjugate_gradient(KV, vec[:, a:b], cg_tol, x0=guess, M=M,
+                                                                 maxiter=maxiter)
+            return X, None if exit_code == 0 else f"exit_code={exit_code}", iterations
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}", 0
+
+    outcomes = None
+    if compute_device == "gpu" and _runs_on_gpu(KV, M):
+        parts = _on_gpus(lambda count: [partial(_cg_blocks, KV, vec, x0, M, cg_tol, maxiter, share)
+                                        for share in _shares(blocks, count)], "CG", options)
+        if parts is not None and all(part is not None for part in parts):  # pragma: no cover - needs a GPU
+            solved = dict(zip([block for share in _shares(blocks, len(parts)) for block in share],
+                              [outcome for part in parts for outcome in part]))
+            outcomes = [solved[block] for block in blocks]
+    if outcomes is None:
+        logger.debug("CG solve in progress ({}) ...", "cold start" if x0 is None else "warm start")
+        outcomes = [on_host(a, b) for a, b in blocks]
 
     res = np.zeros(vec.shape)
-    for i in range(vec.shape[1]):
-        initial_guess = _column_initial_guess(x0, i)
-        res[:, i] = _cg_with_minres_fallback(KV, vec[:, i], M, cg_tol, initial_guess, maxiter, options)
-    logger.debug("CG compute time: {} seconds.", time.time() - st)
-    assert np.ndim(res) == 2, "CG result must be 2-d"
+    iterations, fallbacks = [], []
+    for (a, b), (X, reason, count) in zip(blocks, outcomes):
+        if reason is None and not np.all(np.isfinite(X)):
+            reason = "non-finite solution"
+        if reason is not None:
+            if blockwise:
+                warnings.warn(f"Block CG failed ({reason}); falling back to unpreconditioned "
+                              f"MINRES for this RHS block.")
+            else:
+                warnings.warn(f"CG{' (preconditioned)' if M is not None else ''} failed: {reason}. "
+                              f"Falling back to unpreconditioned MINRES.")
+            X = calculate_sparse_minres(KV, vec[:, a:b], x0=None if x0 is None else x0[:, a:b], M=None,
+                                        options=options, compute_device=compute_device)
+        res[:, a:b] = X
+        iterations.append(count)
+        fallbacks.append(reason)
+    logger.debug("CG compute time: {} seconds; iterations {}.", time.time() - st, iterations)
+    if info_out is not None:
+        b_norm = np.linalg.norm(vec, axis=0)
+        info_out.update({"iterations": iterations, "fallback": fallbacks,
+                         "relative_residual": np.linalg.norm(vec - _host_apply(KV)(res), axis=0)
+                         / np.where(b_norm == 0.0, 1.0, b_norm)})
     return res
 
 

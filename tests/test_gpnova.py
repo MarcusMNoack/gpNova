@@ -6590,17 +6590,17 @@ def test_block_conjugate_gradient_single_and_multi_rhs():
     dense = A.toarray()
 
     single = np.ones((15, 1))
-    X, code = _block_conjugate_gradient(A, single, 1e-10)
+    X, code, _ = _block_conjugate_gradient(A, single, 1e-10)
     assert X.shape == (15, 1)
     assert np.allclose(dense @ X, single, atol=1e-6)
 
     multi = np.random.default_rng(4).random((15, 3))
-    X, code = _block_conjugate_gradient(A, multi, 1e-10)
+    X, code, _ = _block_conjugate_gradient(A, multi, 1e-10)
     assert X.shape == (15, 3)
     assert np.allclose(dense @ X, multi, atol=1e-6)
 
     # an exactly-solved right-hand side returns immediately
-    X0, code0 = _block_conjugate_gradient(A, np.zeros((15, 2)), 1e-10)
+    X0, code0, _ = _block_conjugate_gradient(A, np.zeros((15, 2)), 1e-10)
     assert np.allclose(X0, 0.0) and code0 == 0
 
 
@@ -6652,6 +6652,8 @@ def test_a_broken_preconditioner_is_never_used(monkeypatch):
     assert not finite(nan_sparse) and not finite(np.array([1., np.inf])) and not finite(float("nan"))
     assert not finite({"local": [{"factor": (np.array([[np.nan]]), True)}]})
     assert not finite(_Ilupp(nan_sparse)) and not finite(_SuperLU(nan_sparse)) and not finite(_AMG(nan_sparse))
+    # ilupp's thresholded IC breaks down with finite numbers and zeros on L's diagonal
+    assert not finite(_Ilupp(sparse.csr_matrix(np.diag([1., 0.]))))
 
     # a builder that "succeeds" with a NaN factor
     def broken_builder(KV, options=None):
@@ -6792,8 +6794,8 @@ def test_block_cg_failures_fall_back_to_minres(monkeypatch):
     import gpnova.gp_lin_alg as la
     A = sparse.csr_matrix(_spd(10, seed=6))
     b = np.random.default_rng(7).random((10, 2))
-    for failing, message in ((lambda *a, **k: (np.zeros((10, 2)), 3), "exit_code=3"),
-                             (lambda *a, **k: (np.full((10, 2), np.nan), 0), "non-finite solution")):
+    for failing, message in ((lambda *a, **k: (np.zeros((10, 2)), 3, 1), "exit_code=3"),
+                             (lambda *a, **k: (np.full((10, 2), np.nan), 0, 1), "non-finite solution")):
         monkeypatch.setattr(la, "_block_conjugate_gradient", failing)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -6956,6 +6958,43 @@ def test_ilupp_shift_retry_gives_up_with_a_labelled_error():
         assert "ICholT" in str(e) and "shifted retries" in str(e)
     else:
         raise AssertionError("an unbuildable preconditioner must report the label and retries")
+
+
+def test_the_default_preconditioner_is_ichol_with_ilupp_and_ilu_without(monkeypatch):
+    import importlib
+    from gpnova.options import PreconditionerOptions
+    real_find_spec = importlib.util.find_spec
+    for found, expected in ((object(), "ichol"), (None, "ilu")):
+        monkeypatch.setattr(importlib.util, "find_spec",
+                            lambda name, *a, found=found, **k: found if name == "ilupp" else real_find_spec(name, *a, **k))
+        assert PreconditionerOptions().resolved_type == expected
+        assert PreconditionerOptions(type="block_jacobi").resolved_type == "block_jacobi"
+
+
+def test_ilupp_preconditioners_take_a_sparse_array():
+    """ilupp accepts scipy's matrix classes only; gp2Scale's K + V can be a sparse array."""
+    pytest.importorskip("ilupp")
+    from gpnova.gp_lin_alg import calculate_sparse_preconditioner
+    A = sparse.csr_array(_spd(30, seed=3))
+    for kind in ("ichol", "ichol0"):
+        _, operator = calculate_sparse_preconditioner(A, options={'preconditioner': {'type': kind}})
+        assert np.allclose(operator.matvec(A @ np.ones(30)), np.ones(30), atol=1e-6)
+
+
+def test_ilupp_storage_error_is_not_retried_with_shifts():
+    """ilupp running out of its factor storage is not a pivot failure: one attempt, and an
+    error that says so (a shift cannot help; the caller solves without a preconditioner)."""
+    from gpnova.gp_lin_alg import _shift_retry_ilupp_factor
+    attempts = []
+
+    def out_of_storage(A):
+        attempts.append(A)
+        raise RuntimeError("append_row: insufficient memory reserved")
+
+    A = sparse.csr_matrix(_spd(5, seed=12))
+    with pytest.raises(np.linalg.LinAlgError, match=r"ran out of the storage.*N = 5, 5 nonzeros per row.*not retried"):
+        _shift_retry_ilupp_factor(A, out_of_storage, "ICholT", {'preconditioner': {'shift_attempts': 5}})
+    assert len(attempts) == 1
 
 
 def test_ic0_rejects_a_non_positive_pivot():
@@ -7519,7 +7558,7 @@ def test_block_cg_reports_a_breakdown_on_dependent_right_hand_sides():
     A = sparse.csr_matrix(_spd(12, seed=31))
     column = np.random.default_rng(32).random((12, 1))
     dependent = np.hstack([column, column, column])
-    X, exit_code = _block_conjugate_gradient(A, dependent, 1e-14, maxiter=50)
+    X, exit_code, _ = _block_conjugate_gradient(A, dependent, 1e-14, maxiter=50)
     assert X.shape == (12, 3)
     assert exit_code in (0, 2, 3)
 
@@ -7602,7 +7641,7 @@ def test_block_cg_breaks_down_in_the_beta_solve():
     A = sparse.csr_matrix(_spd(20, seed=41))
     column = np.random.default_rng(42).random((20, 1))
     dependent = np.hstack([column] * 4)
-    X, exit_code = _block_conjugate_gradient(A, dependent, 1e-16, maxiter=200)
+    X, exit_code, _ = _block_conjugate_gradient(A, dependent, 1e-16, maxiter=200)
     assert X.shape == (20, 4) and exit_code in (0, 2, 3)
 
 
@@ -8064,7 +8103,7 @@ def test_a_reused_preconditioner_says_so_instead_of_going_quiet():
     """A cached preconditioner produces no construction time. Without a line saying it
     was reused, that gap reads as a preconditioner that never ran."""
     gp = _tiny_gp(linalg_mode="sparseCGpre",
-                  options={'preconditioner': {'refresh_interval': 5}})
+                  options={'preconditioner': {'refresh_interval': 5, 'type': "ilu"}})
     K, V, m = gp.kv._get_KVm()
     KV = sparse.csr_matrix(gp.kv.addKV(K, V))
 
@@ -8821,7 +8860,7 @@ def test_options_defaults_coercion_and_replace():
     defaults = GPOptions()
     assert defaults == GPOptions.coerce(None) == GPOptions.coerce({})
     assert GPOptions.coerce(defaults) is defaults
-    assert defaults.krylov.cg_maxiter == "auto" and defaults.preconditioner.resolved_type == "ilu"
+    assert defaults.krylov.cg_maxiter == "auto" and defaults.preconditioner.type is None
     # the dict form and the dataclass form are the same thing; a group may itself be either
     as_dict = GPOptions.coerce({"preconditioner": {"type": "schwarz", "lazy": False},
                                 "logdet": LogdetOptions(error_rtol=0.02)})
@@ -10474,3 +10513,642 @@ def test_minres_on_the_gpu_matches_the_cpu(monkeypatch):  # pragma: no cover - n
         with pytest.warns(UserWarning, match="does not fit on the GPU"):
             assert np.allclose(la.calculate_sparse_minres(A, b, options=o, compute_device="gpu"), cpu)
     assert in_use() == baseline
+
+
+# --------------------------------------------------------------------------
+# Operators and array engines: CG, MINRES and the log-determinant written once
+# --------------------------------------------------------------------------
+
+def _sparse_plus_low_rank(n=200, r=5, seed=0):
+    """A = S + V sparse with a spread diagonal, U (n, r), and the dense K + V = A + U U^T."""
+    rng = np.random.default_rng(seed)
+    A = _make_test_spd_sparse(n=n, seed=seed) + sparse.diags(rng.uniform(0.0, 5.0, n))
+    U = 3.0 * rng.standard_normal((n, r))
+    return A.tocsr(), U, A.toarray() + U @ U.T
+
+
+def _array_engines():
+    """The host engine and, where pytorch is installed, the pytorch engine on the CPU."""
+    import gpnova.gp_lin_alg as la
+    engines = [la._HOST]
+    try:
+        import torch
+        engines.append(la._TorchArrays(torch.device("cpu")))
+    except ImportError:                                   # pragma: no cover
+        pass
+    return engines
+
+
+def test_operator_is_its_matrix_on_every_engine():
+    import gpnova.gp_lin_alg as la
+    A, U, dense = _sparse_plus_low_rank()
+    X = np.random.default_rng(1).standard_normal((200, 3))
+    operator = la.sparse_plus_low_rank_operator(A, U)
+    assert operator.shape == (200, 200) and not operator.host_only
+    for arrays in _array_engines():
+        assert np.allclose(arrays.host(operator.on(arrays)(arrays.array(X))), dense @ X)
+        assert np.allclose(arrays.host(la.matrix_operator(A).on(arrays)(arrays.array(X))), A @ X)
+        arrays.release()
+    linear = operator.linear_operator()
+    assert np.allclose(linear @ X[:, 0], dense @ X[:, 0]) and np.allclose(linear @ X, dense @ X)
+    assert la._as_operator(operator) is operator
+    # the host applications gpNova's CPU solvers use: a matrix in one product, operators of both kinds
+    assert np.allclose(la._host_apply(A)(X), A @ X) and np.allclose(la._host_apply(dense)(X), dense @ X)
+    assert np.allclose(la._host_apply(operator)(X), dense @ X) and np.allclose(la._host_apply(linear)(X), dense @ X)
+    assert np.allclose(la._host_matvec(operator)(X[:, 0]), dense @ X[:, 0])
+    assert np.allclose(la._host_matvec(A)(X[:, 0]), A @ X[:, 0])
+    assert la._scipy_operand(A) is A and la._scipy_operand(None) is None
+    # what can go to a device: matrices and operators, not a compiled factor or a scipy LinearOperator
+    assert la._runs_on_gpu(A, None, operator)
+    assert not la._runs_on_gpu(A, linear)
+    assert not la._runs_on_gpu(la.Operator(lambda: (lambda X: X), [], 200, host_only=True))
+
+
+def test_array_engines_agree():
+    import gpnova.gp_lin_alg as la
+    rng = np.random.default_rng(2)
+    A, B, C, c = rng.random((30, 4)), rng.random((30, 4)), rng.random((4, 4)), rng.random(4)
+    S = _make_test_spd_sparse(n=30)
+    readonly = np.broadcast_to(np.arange(4.0), (30, 4))
+    for arrays in _array_engines():
+        a, b = arrays.array(A), arrays.array(B)
+        assert np.allclose(arrays.dots(a, b), np.sum(A * B, axis=0))
+        assert np.isclose(float(arrays.dots(a[:, 0], b[:, 0])), A[:, 0] @ B[:, 0])   # vectors too
+        assert np.allclose(arrays.gram(a, b), A.T @ B)
+        assert np.allclose(arrays.host(arrays.mix(a, C)), A @ C)
+        assert np.allclose(arrays.host(arrays.scaled(a, c)), A * c)
+        assert np.allclose(arrays.host(arrays.array(S) @ a), S @ A)
+        assert np.allclose(arrays.host(arrays.array(readonly)), readonly)
+        # an operator's array is moved once per session, and dropped with it
+        assert arrays.operand(A) is arrays.operand(A) or arrays is la._HOST
+        arrays.release()
+        assert not getattr(arrays, "_operands", {})
+
+
+def test_block_cg_on_every_engine():
+    import gpnova.gp_lin_alg as la
+    A, U, dense = _sparse_plus_low_rank()
+    B = np.random.default_rng(3).standard_normal((200, 3))
+    exact = np.linalg.solve(dense, B)
+    operator = la.sparse_plus_low_rank_operator(A, U)
+    preconditioner = la.jacobi_low_rank_preconditioner(A.diagonal(), U)
+    for arrays in _array_engines():
+        apply, b = operator.on(arrays), arrays.array(B)
+        X, code, plain = la._block_cg(apply, b, arrays, 1e-10, 2000)
+        assert code == 0 and np.allclose(arrays.host(X), exact, atol=1e-7)
+        X, code, preconditioned = la._block_cg(apply, b, arrays, 1e-10, 2000,
+                                                precondition=preconditioner.solve.on(arrays))
+        assert code == 0 and np.allclose(arrays.host(X), exact, atol=1e-7)
+        assert preconditioned < plain          # the low-rank term is in the preconditioner exactly
+        # a start at the solution returns at once; the iteration limit and a NaN are reported
+        assert la._block_cg(apply, b, arrays, 1e-8, 2000, X0=arrays.array(exact))[1:] == (0, 0)
+        assert la._block_cg(apply, b, arrays, 1e-14, 2)[1:] == (1, 2)
+        assert la._block_cg(apply, b, arrays, 1e-10, 50, precondition=lambda R: R * float("nan"))[1] == 4
+        # one column: the block recurrence is plain CG
+        x, code, _ = la._block_cg(apply, b[:, :1], arrays, 1e-10, 2000)
+        assert code == 0 and np.allclose(arrays.host(x)[:, 0], exact[:, 0], atol=1e-7)
+
+
+def test_cg_takes_an_operator_and_reports_its_iterations():
+    import gpnova.gp_lin_alg as la
+    A, U, dense = _sparse_plus_low_rank()
+    B = np.random.default_rng(4).standard_normal((200, 3))
+    exact = np.linalg.solve(dense, B)
+    operator = la.sparse_plus_low_rank_operator(A, U)
+    M = la.jacobi_low_rank_preconditioner(A.diagonal(), U).solve
+    options = {"krylov": {"cg_tol": 1e-10}}
+    plain, preconditioned, block = {}, {}, {}
+    assert np.allclose(la.calculate_sparse_conj_grad(operator, B, options=options, info_out=plain), exact, atol=1e-7)
+    assert np.allclose(la.calculate_sparse_conj_grad(operator, B, M=M, options=options, info_out=preconditioned),
+                       exact, atol=1e-7)
+    assert len(plain["iterations"]) == 3 and plain["fallback"] == [None] * 3
+    assert all(p < q for p, q in zip(preconditioned["iterations"], plain["iterations"]))
+    assert np.all(plain["relative_residual"] <= 1e-9) and plain["relative_residual"].shape == (3,)
+    # block CG: one count and one fallback entry per block
+    blockwise = {"krylov": {"cg_tol": 1e-10, "block": True, "block_size": 2}}
+    assert np.allclose(la.calculate_sparse_conj_grad(operator, B, M=M, options=blockwise, info_out=block),
+                       exact, atol=1e-7)
+    assert len(block["iterations"]) == 2 and block["fallback"] == [None, None]
+    # the same with a stored matrix, a warm start, and a zero right-hand side
+    info = {}
+    x = la.calculate_sparse_conj_grad(A, B[:, 0], x0=np.linalg.solve(A.toarray(), B[:, 0]), info_out=info)
+    assert info["iterations"] == [0] and np.allclose(A @ x[:, 0], B[:, 0])
+    la.calculate_sparse_conj_grad(A, np.zeros(200), info_out=info)
+    assert info["relative_residual"][0] == 0.0
+    # a failed solve is redone with MINRES, on the operator too, and the info says why
+    for o in ({"krylov": {"cg_maxiter": 1}}, {"krylov": {"cg_maxiter": 1, "block": True}}):
+        failed = {}
+        with pytest.warns(UserWarning, match="MINRES"):
+            x = la.calculate_sparse_conj_grad(operator, B, options=o, info_out=failed)
+        assert all(reason is not None for reason in failed["fallback"])
+        assert np.all(failed["relative_residual"] <= 1e-4)
+    # MINRES itself takes the operator
+    assert np.allclose(la.calculate_sparse_minres(operator, B, options={"krylov": {"minres_tol": 1e-10}}),
+                       exact, atol=1e-6)
+    with pytest.raises(AssertionError):
+        la.calculate_sparse_conj_grad(dense, B)
+
+
+def test_device_solvers_run_on_the_pytorch_engine():
+    """The functions gpNova runs on a GPU, on pytorch's CPU device: the same code, no GPU needed."""
+    torch = pytest.importorskip("torch")
+    import gpnova.gp_lin_alg as la
+    arrays = la._TorchArrays(torch.device("cpu"))
+    A, U, dense = _sparse_plus_low_rank()
+    B = np.random.default_rng(5).standard_normal((200, 3))
+    exact = np.linalg.solve(dense, B)
+    operator = la.sparse_plus_low_rank_operator(A, U)
+    M = la.jacobi_low_rank_preconditioner(A.diagonal(), U).solve
+    outcomes = la._cg_blocks(operator, B, None, M, 1e-10, 500, [(0, 2), (2, 3)], arrays)
+    assert [reason for _, reason, _ in outcomes] == [None, None]
+    assert np.allclose(np.hstack([X for X, _, _ in outcomes]), exact, atol=1e-7)
+    # a warm start, no iteration limit given, and a failure reported as a reason
+    assert la._cg_blocks(A, B, np.linalg.solve(A.toarray(), B), None, 1e-8, None, [(0, 3)], arrays)[0][2] == 0
+    assert la._cg_blocks(operator, B, None, None, 1e-14, 1, [(0, 3)], arrays)[0][1] == "exit_code=1"
+    assert np.allclose(la._minres_columns(operator, B, None, 1e-10, None, arrays), exact, atol=1e-6)
+    assert np.allclose(la._minres_columns(operator, B, exact, 1e-10, None, arrays), exact, atol=1e-6)
+    with pytest.warns(UserWarning, match="MINRES not successful"):
+        la._minres_columns(operator, B, None, 1e-12, 2, arrays)
+
+
+def test_gpu_requests_for_the_iterative_methods_fall_back_without_a_backend(monkeypatch):
+    import gpnova.gp_lin_alg as la
+    try:
+        import torch
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        if getattr(torch.backends, "mps", None) is not None:
+            monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    except ImportError:                                   # pragma: no cover
+        pass
+    monkeypatch.setattr(la, "_cupy_device_count_positive", lambda: False)
+    A, U, dense = _sparse_plus_low_rank()
+    b = np.ones(200)
+    operator = la.sparse_plus_low_rank_operator(A, U)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert la.gpu_device_count() == 0
+        assert la._on_gpus(lambda count: [lambda arrays: 1], "A test", None) is None
+        assert la._joined(None, None, (2, 2)) is None and la._joined([None], None, (2, 2)) is None
+        assert la._shares([1, 2, 3], 2) == [[1, 3], [2]] and la._shares([1], 4) == [[1]]
+        x = la.calculate_sparse_conj_grad(operator, b, compute_device="gpu", options={"krylov": {"cg_tol": 1e-10}})
+        assert np.allclose(dense @ x[:, 0], b, atol=1e-6)
+        x = la.calculate_sparse_minres(operator, b, compute_device="gpu")
+        assert np.allclose(dense @ x[:, 0], b, atol=1e-3)
+        value = la.lanczos_logdet(operator, {"logdet": {"seed": 0}}, compute_device="gpu")
+        assert value == la.lanczos_logdet(operator, {"logdet": {"seed": 0}})
+
+
+def test_factored_preconditioners():
+    import gpnova.gp_lin_alg as la
+    A, U, dense = _sparse_plus_low_rank()
+    X = np.random.default_rng(6).standard_normal((200, 2))
+    d = A.diagonal()
+    jacobi = la.jacobi_preconditioner(d)
+    low_rank = la.jacobi_low_rank_preconditioner(d, np.hstack([U, U[:, :1]]))   # a dependent column is dropped
+    for preconditioner, P in ((jacobi, np.diag(d)), (low_rank, np.diag(d) + U @ U.T + np.outer(U[:, 0], U[:, 0]))):
+        for arrays in _array_engines():
+            solve, factor = preconditioner.solve.on(arrays), preconditioner.factor.on(arrays)
+            x = arrays.array(X)
+            assert np.allclose(arrays.host(solve(x)), np.linalg.solve(P, X))
+            G = arrays.host(factor(arrays.array(np.eye(200))))
+            assert np.allclose(G @ G.T, P)
+            arrays.release()
+        assert np.isclose(preconditioner.logdet, np.linalg.slogdet(P)[1])
+    with pytest.raises(la.NonPositiveDefiniteError, match="positive diagonal"):
+        la.jacobi_preconditioner(np.array([1.0, 0.0]))
+
+
+def test_ichol_as_a_factored_preconditioner():
+    pytest.importorskip("ilupp")
+    import gpnova.gp_lin_alg as la
+    A = _spd_with_a_spread_diagonal()
+    factor, _ = la.calculate_sparse_preconditioner(A, {"preconditioner": {"type": "ichol"}})
+    preconditioner = la.ichol_factored_preconditioner(factor)
+    X = np.random.default_rng(7).standard_normal((A.shape[0], 2))
+    G = preconditioner.factor.on(la._HOST)
+    assert preconditioner.solve.host_only
+    assert np.allclose(preconditioner.solve.on(la._HOST)(G(G(X) * 0 + X)), np.linalg.solve(
+        (sparse.csr_matrix(factor.factors()[0]) @ sparse.csr_matrix(factor.factors()[0]).T).toarray(), G(X)))
+    # the factor is close to A: few probes and few Lanczos steps give the log-determinant
+    info = {}
+    options = {"logdet": {"seed": 1, "min_num_samples": 8, "lanczos_degree": 10}}
+    value = la.calculate_random_logdet(A, "cpu", options, info, preconditioner=preconditioner)
+    assert abs(value - _exact_logdet(A)) < 4 * max(info["absolute_error"], 1e-6)
+    assert info["jacobi_shift"] == preconditioner.logdet
+
+
+def test_lanczos_quadrature_is_exact_at_full_degree():
+    """With as many Lanczos steps as the matrix has rows, each sample is z^T log(B) z exactly:
+    plain, and for B = G^-1 A G^-T computed from A and P^-1 alone."""
+    import gpnova.gp_lin_alg as la
+    from scipy.linalg import logm
+    A, U, dense = _sparse_plus_low_rank(n=14, r=2)
+    operator = la.sparse_plus_low_rank_operator(A, U)
+    Z = la._rademacher_probes(14, 5, 0, 3)
+    for arrays in _array_engines():
+        samples = la._lanczos_logdet_samples(operator.on(arrays), arrays.array(Z), arrays, 14)
+        assert np.allclose(samples, np.einsum("ij,ij->j", Z, logm(dense).real @ Z))
+        # the preconditioned recurrence, with a Jacobi factor: B = D^-1/2 A D^-1/2
+        P = la.jacobi_preconditioner(A.diagonal())
+        root = 1.0 / np.sqrt(A.diagonal())
+        B = root[:, None] * dense * root
+        samples = la._lanczos_logdet_samples(operator.on(arrays), P.factor.on(arrays)(arrays.array(Z)), arrays, 14,
+                                             P.solve.on(arrays))
+        assert np.allclose(samples, np.einsum("ij,ij->j", Z, logm(B).real @ Z))
+    # the probes do not depend on how they are grouped into blocks
+    assert np.array_equal(la._rademacher_probes(14, 5, 1, 2), Z[:, 1:])
+    assert set(np.unique(Z)) == {-1.0, 1.0}
+    # a preconditioner equal to the matrix leaves B = I: one step, and the estimate is exact
+    exact_P = la.jacobi_low_rank_preconditioner(A.diagonal(), U)
+    diagonal_plus_low_rank = la.sparse_plus_low_rank_operator(sparse.diags(A.diagonal()).tocsr(), U)
+    info = {}
+    value = la.lanczos_logdet(diagonal_plus_low_rank, {"logdet": {"seed": 0, "min_num_samples": 2}},
+                              preconditioner=exact_P, info_out=info)
+    assert np.isclose(value, np.linalg.slogdet(np.diag(A.diagonal()) + U @ U.T)[1]) and info["absolute_error"] < 1e-8
+    # a matrix that is not positive definite is reported as such
+    with pytest.raises(la.NonPositiveDefiniteError, match="Ritz value"):
+        la.lanczos_logdet(-sparse.identity(14, format="csr"), {"logdet": {"seed": 0}})
+
+
+def test_lanczos_logdet_sampling_and_seed():
+    import gpnova.gp_lin_alg as la
+    A = _spd_with_a_spread_diagonal()
+    exact = _exact_logdet(A)
+    # fresh probes: the stopping rule, between the bounds
+    info = {}
+    value = la.lanczos_logdet(A, {"logdet": {"error_atol": 1e9}}, info_out=info)
+    assert info["num_samples_used"] == 10 and info["exact_part"] == 0.0 and len(info["samples"]) == 10
+    assert abs(value - exact) < 5 * info["absolute_error"]
+    assert np.isclose(info["variance"], np.var(info["samples"], ddof=1) / 10)
+    assert np.isclose(info["relative_error"], info["absolute_error"] / abs(value))
+    la.lanczos_logdet(A, {"logdet": {"error_rtol": 1e-12, "max_num_samples": 70}}, info_out=info)
+    assert info["num_samples_used"] == 70                # never met: all probes, in blocks
+    tight = {}
+    la.lanczos_logdet(A, {"logdet": {"error_rtol": 0.02, "error_atol": 1e-12}}, info_out=tight)
+    assert 10 <= tight["num_samples_used"] < 5000 and tight["relative_error"] <= 0.02
+    # a seed: the same probes, exactly min_num_samples of them, the same value on every call
+    seeded = {"logdet": {"seed": 11, "min_num_samples": 12, "error_rtol": 1e-12}}
+    first = la.lanczos_logdet(A, seeded, info_out=info)
+    assert info["num_samples_used"] == 12 and first == la.lanczos_logdet(A, seeded)
+    assert first != la.lanczos_logdet(A, {"logdet": {"seed": 12, "min_num_samples": 12}})
+    # one probe has no variance
+    la.lanczos_logdet(A, {"logdet": {"seed": 0, "min_num_samples": 1}}, info_out=info)
+    assert info["variance"] is None and info["absolute_error"] == np.inf
+    # on the pytorch engine: the same probes, the same samples
+    def samples_on(*engines, block=3):
+        schedule = la._ProbeSchedule(4, 4, lambda s: True)
+        for arrays in engines:
+            assert la._lanczos_logdet_run(A, None, A.shape[0], 20, 11, schedule, block, arrays)
+        assert schedule.finished and schedule.take(3) is None
+        return schedule.samples
+    host = samples_on(la._HOST)
+    for arrays in _array_engines()[1:]:
+        assert np.allclose(samples_on(arrays), host)
+    assert np.allclose(samples_on(la._HOST, block=1), host)      # the same probes in other blocks
+
+    # several engines share one schedule: each probe once, kept by its index; a range an engine
+    # could not finish is given back and done by another
+    schedule = la._ProbeSchedule(2, 7, lambda s: len(s) >= 5)
+    assert schedule.take(3) == (0, 2) and schedule.take(3) == (2, 3) and not schedule.finished
+    schedule.add(2, [2.0, 3.0, 4.0])
+    schedule.give_back(0, 2)
+    assert schedule.take(3) == (0, 2)
+    schedule.add(0, [0.0, 1.0])
+    assert schedule.finished and schedule.take(3) is None and np.array_equal(schedule.samples, np.arange(5.0))
+    exhausted = la._ProbeSchedule(1, 2, lambda s: False)
+    assert exhausted.take(5) == (0, 1) and exhausted.take(5) == (1, 1) and exhausted.take(5) is None
+
+    class _Broken(la._NumpyArrays):
+        def dots(self, A, B):
+            raise RuntimeError("out of memory (simulated)")
+    schedule = la._ProbeSchedule(4, 4, lambda s: True)
+    with pytest.raises(RuntimeError):
+        la._lanczos_logdet_run(A, None, A.shape[0], 20, 11, schedule, 4, _Broken())
+    assert not schedule.finished and la._lanczos_logdet_run(A, None, A.shape[0], 20, 11, schedule, 4, la._HOST)
+    assert np.allclose(schedule.samples, host)
+
+
+def test_random_logdet_selects_its_estimator(monkeypatch):
+    import gpnova.gp_lin_alg as la
+    from gpnova.options import LogdetOptions
+    A = _spd_with_a_spread_diagonal()
+    exact = _exact_logdet(A)
+    monkeypatch.setattr(la, "_import_imate_logdet", lambda: pytest.fail("imate must not be used here"))
+    # gpNova's estimator on a stored matrix: asked for, or implied by a seed; Jacobi scaling as with imate
+    for logdet in ({"estimator": "gpnova"}, {"seed": 3, "min_num_samples": 20}):
+        info = {}
+        value = la.calculate_random_logdet(A, "cpu", {"logdet": logdet}, info)
+        assert abs(value - exact) < 5 * info["absolute_error"]
+        assert np.isclose(info["jacobi_shift"], np.log(A.diagonal()).sum())
+        assert set(info) == {"variance", "num_samples_used", "absolute_error", "relative_error", "jacobi_shift"}
+    info = {}
+    la.calculate_random_logdet(A, "cpu", {"logdet": {"seed": 3, "jacobi": False}}, info)
+    assert info["jacobi_shift"] == 0.0
+    # an operator always goes to gpNova's estimator
+    value = la.calculate_random_logdet(la.matrix_operator(A), "cpu", {"logdet": {"error_atol": 1e9}})
+    assert abs(value - exact) < 0.2 * abs(exact)
+    assert LogdetOptions().resolved_estimator == "imate" and LogdetOptions(seed=1).resolved_estimator == "gpnova"
+    assert LogdetOptions(estimator="gpnova").resolved_estimator == "gpnova"
+    for bad in ({"estimator": "slq"}, {"seed": -1}, {"seed": 1.5}, {"seed": 1, "estimator": "imate"}):
+        with pytest.raises(ValueError):
+            LogdetOptions(**bad)
+
+
+@pytest.mark.skipif(not _usable_gpu_engines(), reason="needs a CUDA GPU with pytorch or cupy")
+def test_cg_and_the_logdet_on_the_gpu_match_the_cpu(monkeypatch):  # pragma: no cover - needs a GPU
+    import gpnova.gp_lin_alg as la
+    A, U, dense = _sparse_plus_low_rank(n=3000, r=20)
+    B = np.random.default_rng(8).standard_normal((3000, 4))
+    exact = np.linalg.solve(dense, B)
+    operator = la.sparse_plus_low_rank_operator(A, U)
+    preconditioner = la.jacobi_low_rank_preconditioner(A.diagonal(), U)
+    seeded = {"seed": 2, "min_num_samples": 8, "lanczos_degree": 20}
+    cpu_logdet = la.lanczos_logdet(operator, {"logdet": seeded}, preconditioner=preconditioner)
+    assert la.gpu_device_count() >= 1 and la.gpu_device_count({"gpu": {"device_index": 0}}) == 1
+    for engine in _usable_gpu_engines():
+        one_device = {"logdet": seeded, "gpu": {"engine": engine, "device_index": 0}}
+        assert np.isclose(la.lanczos_logdet(operator, one_device, "gpu", preconditioner), cpu_logdet, rtol=1e-10)
+        for block in (False, True):
+            o = {"krylov": {"cg_tol": 1e-10, "block": block}, "gpu": {"engine": engine}}
+            info = {}
+            x = la.calculate_sparse_conj_grad(operator, B, M=preconditioner.solve, options=o, compute_device="gpu",
+                                              info_out=info)
+            assert np.allclose(x, exact, atol=1e-7) and info["fallback"] == [None] * (1 if block else 4)
+            assert np.allclose(la.calculate_sparse_conj_grad(A, B, options=o, compute_device="gpu"),
+                               np.linalg.solve(A.toarray(), B), atol=1e-7)
+        o = {"logdet": seeded, "gpu": {"engine": engine}}
+        assert np.isclose(la.lanczos_logdet(operator, o, "gpu", preconditioner), cpu_logdet, rtol=1e-10)
+        assert np.isclose(la.calculate_random_logdet(A, "gpu", o), la.calculate_random_logdet(A, "cpu", o), rtol=1e-10)
+        assert np.allclose(la.calculate_sparse_minres(operator, B[:, 0], options={"gpu": {"engine": engine},
+                           "krylov": {"minres_tol": 1e-10}}, compute_device="gpu")[:, 0], exact[:, 0], atol=1e-6)
+        # a compiled-factor preconditioner keeps the solve on the CPU; a failed CG is redone by MINRES
+        host_only = la.jacobi_preconditioner(A.diagonal()).solve.linear_operator()
+        assert np.allclose(la.calculate_sparse_conj_grad(A, B, M=host_only, options=o, compute_device="gpu"),
+                           np.linalg.solve(A.toarray(), B), atol=1e-7)
+        with pytest.warns(UserWarning, match="MINRES"):
+            la.calculate_sparse_conj_grad(operator, B[:, 0], options={"krylov": {"cg_maxiter": 1},
+                                          "gpu": {"engine": engine}}, compute_device="gpu")
+
+    # a system that does not fit: the CPU, with a warning
+    def out_of_memory(*args, **kwargs):
+        raise RuntimeError("CUDA out of memory (simulated)")
+    monkeypatch.setattr(la, "_block_cg", out_of_memory)
+    with pytest.warns(UserWarning, match="does not fit on the GPU"):
+        x = la.calculate_sparse_conj_grad(A, B[:, 0], compute_device="gpu")
+    assert np.allclose(A @ x[:, 0], B[:, 0], atol=1e-3)
+
+
+# ---------------------------------------------------------------- SPARKLE, operator mode
+_SPARKLE_OPERATOR_KERNEL = SparsePlusLowRankKernel(_SPARKLE_KERNEL.sparse_kernel, _SPARKLE_KERNEL.low_rank_kernel,
+                                                   operator=True)
+_TIGHT_SEEDED = {"krylov": {"minres_tol": 1e-11, "cg_tol": 1e-11}, "logdet": {"seed": 1, "min_num_samples": 30}}
+
+
+def test_sparse_plus_low_rank_operator_factorization_solves_with_the_whole_matrix():
+    from gpnova.gp_lin_alg import SparsePlusLowRankOperatorFactorization
+    A, U, dense = _sparse_plus_low_rank(n=60, r=3)
+    calls = []
+
+    def solve(b, x0=None):
+        calls.append(x0)
+        return np.linalg.solve(dense, b)
+
+    f = SparsePlusLowRankOperatorFactorization(solve, lambda: calls.append("logdet") or 7.0, U)
+    b = np.random.default_rng(0).random((60, 2))
+    assert f.rank == 3 and f.AinvU is None and f.last_A_solution is None and calls == []   # nothing up front
+    assert np.allclose(f.solve(b), np.linalg.solve(dense, b)) and f.last_A_solution.shape == (60, 2)
+    assert np.allclose(f.solve(sparse.csr_matrix(b)), np.linalg.solve(dense, b))
+    x = f.solve(b[:, 0], x0="guess")
+    assert x.shape == (60,) and calls[-1] == "guess" and f.last_A_solution.shape == (60, 1)
+    assert f.logdet() == 7.0 and f.logdet() == 7.0 and calls.count("logdet") == 1
+
+
+def test_the_operator_flag_travels_with_the_kernel_and_its_covariance():
+    x = _sparkle_data(30)[0]
+    kernel = _SPARKLE_OPERATOR_KERNEL
+    assert kernel.operator and not _SPARKLE_KERNEL.operator
+    assert kernel.with_radius(np.array([0.2, 0.2])).operator
+    K = kernel(x, x, _SPARKLE_H)
+    assert K.operator and K.T.operator and K[np.arange(5), :].operator and K[:, np.arange(5)].operator
+    assert not _SPARKLE_KERNEL(x, x, _SPARKLE_H).operator
+    assert np.allclose(K.toarray(), _SPARKLE_KERNEL(x, x, _SPARKLE_H).toarray())      # the same matrix
+
+
+def test_sparkle_operator_mode_equals_the_woodbury_mode():
+    """operator=True changes the linear algebra, not the model: the posterior equals the
+    Woodbury form's to the solver tolerance, the likelihood within the log-determinant's
+    own error (seeded, so the comparison is deterministic); appends, other hyperparameters
+    and a pickle round trip included."""
+    import pickle
+    x, y, nv = _sparkle_data()
+    xp = np.random.default_rng(3).random((25, 2))
+    xn, yn, nn = _sparkle_data(15, seed=4)
+    ref = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseLU")
+    mean, var = ref.posterior_mean(xp)["m(x)"], ref.posterior_covariance(xp, variance_only=True)["v(x)"]
+
+    def close_likelihoods(gp):                                    # three standard errors of -1/2 log|K+V|
+        error = 0.5 * 3.0 * np.sqrt(gp.kv.last_logdet_info["variance"])
+        return abs(gp.log_likelihood() - ref.log_likelihood()) < error
+
+    for mode in (None, "sparseCGpre", "sparseCG", "sparseMINRESpre", "sparseMINRES"):
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL, linalg_mode=mode,
+                options=_TIGHT_SEEDED)
+        assert gp.kv.mode == "sparse_plus_low_rank" and gp.kv.sparse_mode == (mode or "sparseCGpre")
+        assert gp.prior.K.operator and gp.kv.sparse_plus_low_rank_factor.AinvU is None
+        assert close_likelihoods(gp)
+        # seeded: the likelihood is deterministic, so no variance is reported to BO or the rollback guard
+        assert gp.kv.last_logdet_variance is None and gp.marginal_likelihood.log_likelihood_variance() is None
+        assert np.allclose(gp.posterior_mean(xp)["m(x)"], mean, atol=1e-8)
+        assert np.allclose(gp.posterior_covariance(xp, variance_only=True)["v(x)"], var, atol=1e-8)
+    assert np.allclose(gp.posterior_covariance(xp)["S"], ref.posterior_covariance(xp)["S"], atol=1e-8)
+
+    # a seed makes the likelihood a deterministic function of the hyperparameters
+    h2 = 1.1 * _SPARKLE_H
+    assert gp.log_likelihood(hyperparameters=h2) == gp.log_likelihood(hyperparameters=h2)
+    fresh = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL)   # no seed: noise
+    assert fresh.kv.last_logdet_variance > 0 and fresh.marginal_likelihood.log_likelihood_variance() > 0
+    assert abs(gp.log_likelihood(hyperparameters=h2) - ref.log_likelihood(hyperparameters=h2)) < 2.0
+    assert np.allclose(gp.posterior_mean(xp, hyperparameters=h2)["m(x)"],
+                       ref.posterior_mean(xp, hyperparameters=h2)["m(x)"], atol=1e-8)
+
+    copy = pickle.loads(pickle.dumps(gp))
+    assert copy.kv.sparse_plus_low_rank_factor is None
+    assert np.allclose(copy.posterior_covariance(xp, variance_only=True)["v(x)"], var, atol=1e-8)
+    assert copy.kv.sparse_plus_low_rank_factor is not None
+
+    gp.update_gp_data(xn, yn, noise_variances_new=nn)
+    ref.update_gp_data(xn, yn, noise_variances_new=nn)
+    assert gp.prior.K.operator and gp.prior.K.shape == (265, 265) and close_likelihoods(gp)
+    assert np.allclose(gp.posterior_mean(xp)["m(x)"], ref.posterior_mean(xp)["m(x)"], atol=1e-8)
+
+
+def test_sparkle_operator_mode_says_what_it_ignores():
+    x, y, nv = _sparkle_data(80)
+    with pytest.warns(UserWarning, match="linalg_mode='sparseLU' is ignored in favor of 'sparseCGpre'"):
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL, linalg_mode="sparseLU")
+    assert gp.kv.sparse_mode == "sparseCGpre"
+    with pytest.warns(UserWarning, match="options.preconditioner.type='ilu' is ignored"):
+        GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL,
+           options={"preconditioner": {"type": "ilu"}})
+    with warnings.catch_warnings():                       # the Woodbury form keeps both settings, silently
+        warnings.simplefilter("error")
+        GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseLU",
+           options={"preconditioner": {"type": "ilu"}})
+
+
+def test_sparkle_operator_mode_trains_and_warm_starts(monkeypatch):
+    """Training is derivative-free as for any sparse K; with options.krylov.warm_start the
+    previous (K+V)^-1 y is the next solve's guess."""
+    import gpnova.gp_kv as kv_module
+    x, y, nv = _sparkle_data(120)
+    bounds = np.array([[0.1, 2.], [0.02, 0.15], [0.02, 0.15], [0.1, 5.], [0.1, 2.], [0.1, 2.]])
+    guesses = []
+    real = kv_module.calculate_sparse_conj_grad
+    monkeypatch.setattr(kv_module, "calculate_sparse_conj_grad",
+                        lambda KV, b, x0=None, **kw: guesses.append(x0) or real(KV, b, x0=x0, **kw))
+    gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL,
+            options={"krylov": {"warm_start": True}, "logdet": {"seed": 0}})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gp.train(hyperparameter_bounds=bounds, max_iter=15, mcmc_args={"seed": 0})
+    assert gp.mcmc_info is not None and gp.prior.K.operator
+    assert any(g is not None for g in guesses) and gp.kv.Sparkle_solutions[0] is None
+
+    # several right-hand sides, the posterior's, are solved in blocks: 32 columns, or the user's block size
+    blocks = []
+    monkeypatch.setattr(kv_module, "calculate_sparse_conj_grad",
+                        lambda KV, b, options=None, **kw: blocks.append((options.krylov.block, options.krylov.block_size))
+                        or real(KV, b, options=options, **kw))
+    xp = np.random.default_rng(1).random((40, 2))
+    gp.posterior_covariance(xp, variance_only=True)
+    sized = GP(x, y, gp.hyperparameters, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL,
+               options={"krylov": {"block_size": 8}, "logdet": {"seed": 0}})
+    assert np.allclose(sized.posterior_covariance(xp, variance_only=True)["v(x)"],
+                       gp.posterior_covariance(xp, variance_only=True)["v(x)"], atol=1e-4)
+    assert (True, 32) in blocks and (True, 8) in blocks and all(block for block, size in blocks)
+    with pytest.raises(Exception, match="SparsePlusLowRank"):
+        gp.marginal_likelihood.neg_log_likelihood_gradient()
+
+
+class _CompleteCholesky:
+    """What gpNova uses of an ilupp incomplete Cholesky factor, ``factors()`` and ``dot``, from
+    the complete factorization of a matrix: the ichol + low-rank code runs without ilupp."""
+
+    def __init__(self, M):
+        self.L = np.linalg.cholesky(M.toarray() if sparse.issparse(M) else M)
+
+    def factors(self):
+        return [sparse.csr_matrix(self.L)]
+
+    def dot(self, v):
+        return np.linalg.solve(self.L.T, np.linalg.solve(self.L, v))
+
+
+def test_ichol_low_rank_preconditioner_is_its_factor_plus_the_far_field():
+    """P = L L^T + U U^T, whatever L L^T is: solve, factor and log-determinant agree with the
+    dense matrix. With a factor that is exact for A, P is K + V itself, so CG takes one
+    iteration and the log-determinant has no stochastic part left."""
+    import gpnova.gp_lin_alg as la
+    A, U, dense = _sparse_plus_low_rank()
+    X = np.random.default_rng(6).standard_normal((200, 3))
+    M = 0.5 * (A + sparse.diags(A.diagonal()))                          # a stand-in for an incomplete factor's L L^T
+    preconditioner = la.ichol_low_rank_preconditioner(_CompleteCholesky(M), np.hstack([U, U[:, :1]]))
+    P = M.toarray() + U @ U.T + np.outer(U[:, 0], U[:, 0])               # a dependent column is dropped
+    assert preconditioner.solve.host_only and not preconditioner.factor.host_only
+    assert np.allclose(preconditioner.solve.on(la._HOST)(X), np.linalg.solve(P, X))
+    for arrays in _array_engines():
+        G = arrays.host(preconditioner.factor.on(arrays)(arrays.array(np.eye(200))))
+        assert np.allclose(G @ G.T, P)
+        arrays.release()
+    assert np.isclose(preconditioner.logdet, np.linalg.slogdet(P)[1])
+
+    exact = la.ichol_low_rank_preconditioner(_CompleteCholesky(A), U)
+    KV = la.sparse_plus_low_rank_operator(A, U)
+    info, logdet_info = {}, {}
+    x = la.calculate_sparse_conj_grad(KV, X[:, 0], M=exact.solve, options={"krylov": {"cg_tol": 1e-10}}, info_out=info)
+    assert info["iterations"] == [1] and np.allclose(x.ravel(), np.linalg.solve(dense, X[:, 0]))
+    value = la.calculate_random_logdet(KV, "cpu", {"logdet": {"seed": 0}}, logdet_info, preconditioner=exact)
+    assert np.isclose(value, np.linalg.slogdet(dense)[1]) and logdet_info["variance"] < 1e-16
+
+
+def test_sparkle_operator_mode_with_ichol_plus_low_rank(monkeypatch):
+    """options.preconditioner.type 'ichol'/'ichol0' puts the incomplete Cholesky factor of the
+    near field into operator mode's preconditioner: the same results; on the CPU, said once.
+    A factorization that fails gives the Jacobi + low-rank preconditioner, with a warning, and
+    is not tried again for the same matrix."""
+    import gpnova.gp_kv as kv_module
+    x, y, nv = _sparkle_data()
+    xp = np.random.default_rng(3).random((25, 2))
+    ref = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseLU")
+    mean, var = ref.posterior_mean(xp)["m(x)"], ref.posterior_covariance(xp, variance_only=True)["v(x)"]
+    built, preconditioners = [], []
+    real = kv_module.ichol_low_rank_preconditioner
+    monkeypatch.setattr(kv_module, "calculate_sparse_preconditioner",
+                        lambda A, options=None: built.append(options.preconditioner.type)
+                        or (_CompleteCholesky(A + sparse.diags(0.1 * A.diagonal())), None))
+    monkeypatch.setattr(kv_module, "ichol_low_rank_preconditioner",
+                        lambda factor, U: preconditioners.append(real(factor, U)) or preconditioners[-1])
+
+    def operator_gp(**kwargs):
+        return GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL, **kwargs)
+
+    jacobi = operator_gp(options=_TIGHT_SEEDED)
+    assert not built
+    for kind, mode in (("ichol", None), ("ichol0", "sparseMINRESpre"), ("ichol", "sparseCG")):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            gp = operator_gp(linalg_mode=mode, options=dict(_TIGHT_SEEDED, preconditioner={"type": kind}))
+        assert built[-1] == kind and gp.kv.sparse_mode == (mode or "sparseCGpre")
+        assert gp.kv.last_logdet_info["jacobi_shift"] == preconditioners[-1].logdet
+        # a preconditioner close to K + V leaves the estimator little to estimate
+        assert gp.kv.last_logdet_info["variance"] < 0.1 * jacobi.kv.last_logdet_info["variance"]
+        assert abs(gp.log_likelihood() - ref.log_likelihood()) < 0.5 * 3.0 * np.sqrt(gp.kv.last_logdet_info["variance"])
+        assert np.allclose(gp.posterior_mean(xp)["m(x)"], mean, atol=1e-8)
+        assert np.allclose(gp.posterior_covariance(xp, variance_only=True)["v(x)"], var, atol=1e-8)
+
+    # the factor is the host's: a GPU request is answered at construction, and the results are the CPU's
+    with pytest.warns(UserWarning, match="options.preconditioner.type='ichol' is applied on the CPU"):
+        gpu = operator_gp(compute_device="gpu", options=dict(_TIGHT_SEEDED, preconditioner={"type": "ichol"}))
+    assert np.isclose(gpu.log_likelihood(), gp.log_likelihood(), rtol=1e-9)
+
+    def broken(A, options=None):
+        built.append("broken")
+        raise np.linalg.LinAlgError("the incomplete factorization broke down")
+    monkeypatch.setattr(kv_module, "calculate_sparse_preconditioner", broken)
+    del built[:]
+    with pytest.warns(UserWarning, match="Failed to build the ichol \\+ low-rank preconditioner; using the diagonal"):
+        gp = operator_gp(options=dict(_TIGHT_SEEDED, preconditioner={"type": "ichol"}))
+    assert built == ["broken"] and "broke down" in gp.kv.Last_preconditioner_error
+    assert gp.log_likelihood() == jacobi.log_likelihood()
+    with warnings.catch_warnings():                       # the same matrix again: no second attempt
+        warnings.simplefilter("error")
+        assert gp.log_likelihood(hyperparameters=_SPARKLE_H) == jacobi.log_likelihood()
+    assert built == ["broken"]
+    with pytest.warns(UserWarning, match="Failed to build"):          # another matrix: tried again
+        gp.log_likelihood(hyperparameters=3.0 * _SPARKLE_H)
+    assert built == ["broken", "broken"]
+
+
+def test_sparkle_operator_mode_with_ilupp():
+    pytest.importorskip("ilupp")
+    x, y, nv = _sparkle_data()
+    ref = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_KERNEL, linalg_mode="sparseLU")
+    for kind in ("ichol", "ichol0"):
+        gp = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL,
+                options=dict(_TIGHT_SEEDED, preconditioner={"type": kind}))
+        assert abs(gp.log_likelihood() - ref.log_likelihood()) < 1e-2
+        assert np.allclose(gp.kv.KVinvY, ref.kv.KVinvY, atol=1e-8)
+
+
+@pytest.mark.skipif(not _usable_gpu_engines(), reason="needs a CUDA GPU with pytorch or cupy")
+def test_sparkle_operator_mode_on_the_gpu_matches_the_cpu():  # pragma: no cover - needs a GPU
+    x, y, nv = _sparkle_data()
+    xp = np.random.default_rng(3).random((25, 2))
+    cpu = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL, options=_TIGHT_SEEDED)
+    for engine in _usable_gpu_engines():
+        gpu = GP(x, y, _SPARKLE_H, noise_variances=nv, kernel_function=_SPARKLE_OPERATOR_KERNEL,
+                 compute_device="gpu", options=dict(_TIGHT_SEEDED, gpu={"engine": engine}))
+        assert np.isclose(gpu.log_likelihood(), cpu.log_likelihood(), rtol=1e-9)
+        assert np.allclose(gpu.posterior_mean(xp)["m(x)"], cpu.posterior_mean(xp)["m(x)"], atol=1e-8)
+        assert np.allclose(gpu.posterior_covariance(xp, variance_only=True)["v(x)"],
+                           cpu.posterior_covariance(xp, variance_only=True)["v(x)"], atol=1e-8)

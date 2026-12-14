@@ -142,8 +142,11 @@ class GP:
     compute_device : str, optional
         One of ``cpu`` or ``gpu``, determines how linear algebra computations are executed. The default is ``cpu``.
         For ``gpu``, pytorch or cupy has to be installed manually. GPU engine and device: ``options.gpu``.
-        With a sparse K, ``gpu`` moves the MINRES solves (pytorch or cupy) and the stochastic
-        log-determinant to the GPU; the latter needs imate built with CUDA, and warns and computes on the CPU otherwise.
+        With a sparse K, ``gpu`` moves the iterative solves (MINRES, and conjugate gradients
+        without a factor preconditioner; pytorch or cupy) and the stochastic log-determinant to
+        the GPU, on every visible GPU unless ``options.gpu`` names one. imate's log-determinant
+        needs imate built with CUDA, and warns and computes on the CPU otherwise; gpNova's own
+        (``options.logdet.estimator``) uses pytorch or cupy.
         If ``gp2Scale`` is enabled but no kernel is provided, the choice of the ``compute_device``
         will be particularly important. In that case, the default Wendland kernel will be computed on
         the cpu or the gpu which will significantly change the compute time depending on the compute
@@ -182,7 +185,9 @@ class GP:
           ``LowRankKernel`` far field. The near field is evaluated on its mask exactly as a
           ``SparseKernel`` alone; gpNova solves with it plus the noise and corrects for the far
           field exactly by the Woodbury identity and the determinant lemma; ``linalg_mode`` names
-          the solver for the near field. Training is derivative-free.
+          the solver for the near field. With ``operator=True`` K + V is instead applied as an
+          operator and solved by preconditioned conjugate gradients, one run per right-hand
+          side whatever the rank (see Notes, "Sparse plus low rank"). Training is derivative-free.
         * :py:class:`KroneckerKernel <gpnova.kernels.KroneckerKernel>` **(separable)**:
           K = K_x ⊗ F_1 ⊗ ... ⊗ F_m from an input kernel and output factors, for
           ``multi_task_mode='kronecker'``, which requires it and which it requires. K is never
@@ -412,8 +417,8 @@ class GP:
           as a :py:class:`LowRankKernel <gpnova.kernels.LowRankKernel>`: K is then never formed,
           and this mode is selected without a ``linalg_mode`` (see ``kernel_function``).
         * ``"sparseCGpre"`` — preconditioned conjugate-gradient. The preconditioner type
-          is selected by ``options.preconditioner.type`` (default ``"ilu"``;
-          also compiled incomplete Cholesky ``"ichol"``/``"ic"``/``"incomplete_cholesky"``,
+          is selected by ``options.preconditioner.type`` (default: compiled incomplete
+          Cholesky ``"ichol"``/``"ic"``/``"incomplete_cholesky"`` when ilupp is installed, else ``"ilu"``; also
           zero-fill ``"ichol0"``, legacy Python IC(0) ``"native_ic"``/``"native_ichol"``,
           ``"block_jacobi"``, ``"schwarz"``/``"additive_schwarz"``, or ``"amg"``
           (requires pyamg). The compiled IC options require the optional ``ilupp`` package.
@@ -723,8 +728,8 @@ class GP:
     and a ``dask_client`` its pairs are distributed in parts of ``gp2Scale_batch_size`` (a
     small mask stays on the host); that is the only difference gp2Scale makes, and it then
     trains synchronously. Training on the mask is derivative-free (``method='mcmc'``, the
-    default then, or ``'bo'``). ``compute_device='gpu'`` moves the MINRES solves and the
-    stochastic log-determinant (imate built with CUDA) to the GPU.
+    default then, or ``'bo'``). ``compute_device='gpu'`` moves the iterative solves and the
+    stochastic log-determinant to the GPU (see ``compute_device``).
 
     **Sparse plus low rank.** A
     :py:class:`SparsePlusLowRankKernel <gpnova.kernels.SparsePlusLowRankKernel>` adds a
@@ -733,6 +738,57 @@ class GP:
     field is evaluated on its mask exactly as above; the far field carries the long-range
     correlation, so the near field can keep a much shorter support. The gp2Scale notebook
     shows each kind of support and SPARKLE.
+
+    Two ways to solve with K + V = (S + V) + Phi Phi^T, the same model either way:
+
+    * ``operator=False`` (the default), the Woodbury identity: one solve with S + V per basis
+      function for every new set of hyperparameters, then one per right-hand side.
+      ``linalg_mode`` names the solver for S + V; with ``"sparseLU"`` the likelihood is exact.
+    * ``SparsePlusLowRankKernel(..., operator=True)``: K + V is applied as an operator (one
+      sparse product and two products with Phi) and solved by preconditioned conjugate
+      gradients, one run per right-hand side whatever the rank. The preconditioner is the far
+      field plus the diagonal of S + V, exact in the far field, so the iteration count follows
+      the near field alone. The log-determinant is the preconditioner's, exact, plus a
+      stochastic estimate of the rest (``options.logdet``; with a ``seed`` the likelihood is a
+      deterministic function of the hyperparameters). ``linalg_mode`` names the solver for
+      K + V: ``"sparseCGpre"`` (the default), ``"sparseCG"``, ``"sparseMINRESpre"`` or
+      ``"sparseMINRES"``. With ``compute_device='gpu'`` the conjugate gradients and the
+      log-determinant run on the GPUs. ``options.preconditioner.type`` ``"ichol"`` or
+      ``"ichol0"`` (the ilupp package) puts the incomplete Cholesky factor of S + V in the
+      place of its diagonal, on the CPU only; no other type applies.
+
+    Choose the operator form for training with hundreds of basis functions or a dense near
+    field, where the Woodbury form's solves with S + V per basis function dominate. Its
+    default preconditioner does nothing for the near field, so a solve takes as many
+    iterations as conjugate gradients without a preconditioner on S + V: tens when the noise
+    is comparable to the signal, hundreds when it is much smaller. With ``"ichol"`` the near
+    field is preconditioned too, and the log-determinant's estimate has little left to
+    estimate. Measured at N = 20,000, rank 200, a solve to 1e-5 and the spread (standard
+    deviation) of the log-determinant's probes, default and ``"ichol"``:
+
+    ===============  ==============  ==========  ==========  ============  ==========
+    entries per row  noise / signal  iterations  with ichol  probe spread  with ichol
+    ===============  ==============  ==========  ==========  ============  ==========
+    27               1               18          2           108           0.06
+    27               1/50            124         4           291           1.2
+    136              1               30          3           124           1.1
+    136              1/50            225         17          351           36
+    439              1               49          3           108           2.4
+    439              1/50            374         broke down  303           --
+    ===============  ==============  ==========  ==========  ============  ==========
+
+    The factorization is redone for every set of hyperparameters (0.4 s, 1.8 s and 6.6 s for
+    the three densities, against 0.1 s) and each application costs more than the default's, so
+    for a single solve at noise comparable to the signal the default is as fast; what
+    ``"ichol"`` buys is the solves at small noise and a log-determinant that is 10 to 2000
+    times more precise per probe and needs 5 to 10 Lanczos steps
+    (``options.logdet.lanczos_degree``) where the default needs 20 to 50. Where the
+    factorization breaks down, as in the last row, the default preconditioner is used, with a
+    warning. Several right-hand sides (posterior covariances) are
+    solved in blocks of ``options.krylov.block_size`` (32 when not set). The Woodbury form is
+    the choice when S + V factors or preconditions well, when the noise is small, and with
+    ``"sparseLU"`` when an exact likelihood matters; once it is set up, each further
+    right-hand side costs it one solve with S + V.
     """
 
     def __init__(

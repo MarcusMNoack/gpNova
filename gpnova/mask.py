@@ -325,7 +325,7 @@ class MaskedCovariance:
         if not isinstance(self.K, SparsePlusLowRank): return S
         # the far field's factor for the old points is unchanged: append the new points' basis functions
         phi_new = self.basis(x_new, hyperparameters)
-        return SparsePlusLowRank(S, LowRank(vstack_factors([self.K.low_rank.left, phi_new])))
+        return SparsePlusLowRank(S, LowRank(vstack_factors([self.K.low_rank.left, phi_new])), self.K.operator)
 
     def data_replaced(self):
         """x_data was replaced, not appended to: no mask until the next K."""

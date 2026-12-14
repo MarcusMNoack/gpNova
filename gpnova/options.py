@@ -27,6 +27,7 @@ The dataclasses are frozen. Derive a variant with :py:func:`dataclasses.replace`
 """
 import dataclasses
 import difflib
+import importlib.util
 import numbers
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
@@ -79,7 +80,7 @@ _DEVICES = ("cpu", "gpu")
 
 @dataclass(frozen=True)
 class LogdetOptions:
-    """Stochastic-Lanczos log-determinant (imate), used by the sparse modes under gp2Scale.
+    """Stochastic-Lanczos log-determinant of a sparse K + V, for the iterative sparse modes.
 
     Attributes
     ----------
@@ -106,6 +107,23 @@ class LogdetOptions:
         grows with the spread of the diagonal (heteroscedastic noise, a signal variance that
         varies over the inputs) and is not in the estimator's reported variance. Costs one
         array of K+V's values and O(nnz). Default True.
+    estimator : str or None
+        Whose implementation: ``"imate"`` (the imate package) or ``"gpnova"`` (gpNova's own,
+        which also runs on the GPU engine and takes a ``seed``). None (the default) means
+        imate for a stored K + V, unless a ``seed`` is given; where K + V is applied as an
+        operator, never stored, it is always gpNova's.
+    seed : int or None
+        A seed for the probes of gpNova's estimator: every evaluation then uses the same
+        probes (common random numbers) and exactly ``min_num_samples`` of them, so the
+        log-determinant is a deterministic, smooth function of the hyperparameters. Its
+        error stays, but nearly the same at nearby hyperparameters, so differences are far
+        more accurate than values (measured, N = 4000, 10 probes, a 1% length-scale step:
+        0.28 against 33 with fresh probes). The stopping rule is off: it would change the
+        probe count between evaluations and make the objective jump. Probe i is drawn from
+        its own generator, so the result does not depend on threads or devices. The
+        likelihood then counts as exact, like a factorization's: ``train(method='bo')``
+        gets no observation noise from it, and ``accept_only_if_improved`` compares without
+        a tolerance. Default None: fresh probes at every evaluation.
     verbose, print_info : bool
         imate's own progress output, and its info dict in the debug log. Default False.
     """
@@ -115,11 +133,20 @@ class LogdetOptions:
     min_num_samples: int = 10
     max_num_samples: int = 5000
     jacobi: bool = True
+    estimator: Optional[str] = None
+    seed: Optional[int] = None
     verbose: bool = False
     print_info: bool = False
 
     def __post_init__(self):
         owner = "LogdetOptions"
+        _require(self.estimator in (None, "imate", "gpnova"),
+                 f"{owner}.estimator must be 'imate', 'gpnova' or None, got {self.estimator!r}.")
+        _require(self.seed is None or (_is_int(self.seed) and self.seed >= 0),
+                 f"{owner}.seed must be a non-negative integer or None, got {self.seed!r}.")
+        _require(self.seed is None or self.estimator != "imate",
+                 f"{owner}.seed needs gpNova's estimator (imate is not reproducible with a seed on several "
+                 f"threads): leave estimator at None or set it to 'gpnova'.")
         _positive_int(owner, "lanczos_degree", self.lanczos_degree)
         _positive_number(owner, "error_rtol", self.error_rtol, allow_none=True)
         _positive_number(owner, "error_atol", self.error_atol, allow_none=True)
@@ -131,6 +158,12 @@ class LogdetOptions:
         _boolean(owner, "jacobi", self.jacobi)
         _boolean(owner, "verbose", self.verbose)
         _boolean(owner, "print_info", self.print_info)
+
+    @property
+    def resolved_estimator(self):
+        """The estimator for a stored K + V: ``estimator``, or, when it is None, imate without a seed."""
+        if self.estimator is not None: return self.estimator
+        return "imate" if self.seed is None else "gpnova"
 
 
 @dataclass(frozen=True)
@@ -227,8 +260,14 @@ class PreconditionerOptions:
         (aliases ``"native_ic"``, ``"native_ichol"``, ``"legacy_ic"``, ``"legacy_ichol"``,
         ``"legacy_incomplete_cholesky"``), a slow pure-Python IC(0); ``"block_jacobi"``;
         ``"additive_schwarz"`` (alias ``"schwarz"``); ``"amg"``, requiring pyamg. Aliases
-        are resolved to the canonical name. None (the default) means ``"ilu"``, unless
-        ``linalg_mode="sparseCGpre_<type>"`` or ``"sparseMINRESpre_<type>"`` names one.
+        are resolved to the canonical name. None (the default) means ``"ichol"`` when ilupp
+        is installed and ``"ilu"`` otherwise, unless ``linalg_mode="sparseCGpre_<type>"`` or
+        ``"sparseMINRESpre_<type>"`` names one. Measured on a 2-D Wendland K + V, N = 20,000
+        with 98 entries per row: ``"ichol"`` builds in 0.4 s and CG takes 5 iterations,
+        ``"ilu"`` builds in 5.3 s for 2 iterations, and the gap widens with N and density.
+        For a :py:class:`SparsePlusLowRankKernel <gpnova.kernels.SparsePlusLowRankKernel>` with
+        ``operator=True`` only ``"ichol"`` and ``"ichol0"`` apply, combined with the far field
+        (see there); None then means the diagonal of the near field combined with it.
     max_matrix_drift : float
         Relative change in K+V, measured by trace and Frobenius norm, beyond which the
         cached preconditioner and any warm start are stale and rebuilt. Default 0.1. This,
@@ -316,8 +355,10 @@ class PreconditionerOptions:
 
     @property
     def resolved_type(self):
-        """The preconditioner actually built: ``type``, or ``"ilu"`` when it is None."""
-        return "ilu" if self.type is None else self.type
+        """The preconditioner actually built: ``type``, or the default when it is None,
+        ``"ichol"`` if ilupp is installed and ``"ilu"`` otherwise."""
+        if self.type is not None: return self.type
+        return "ichol" if importlib.util.find_spec("ilupp") is not None else "ilu"
 
 
 @dataclass(frozen=True)
@@ -381,14 +422,18 @@ class GPUOptions:
     device : str or None
         A torch device, e.g. ``"cuda:1"`` or ``"mps"``. Default None.
     device_index : int or None
-        The CUDA device index when ``device`` is not given. Default None (the current one).
+        The CUDA device index when ``device`` is not given. Default None: the current one
+        for the dense linear algebra and the kernels; every CUDA device for the iterative
+        solves and gpNova's log-determinant, which give each device a share of the right-hand
+        sides or probes and its own copy of K + V. Name a device to use only that one.
     chol_factor_device, chol_solve_device, chol_logdet_device : str or None
         ``"cpu"`` or ``"gpu"`` for the dense Cholesky factorization, solve and
         log-determinant, overriding ``compute_device`` for that operation. Default None.
 
-    The engine serves the dense linear algebra, the GPU Wendland kernels and the sparse
-    MINRES solves. imate's stochastic log-determinant has its own CUDA backend and
-    follows ``compute_device`` alone.
+    The engine serves the dense linear algebra, the GPU Wendland kernels, the iterative
+    solves (MINRES, conjugate gradients) and gpNova's own stochastic log-determinant
+    (``options.logdet.estimator``). imate's has its own CUDA backend and follows
+    ``compute_device`` alone.
     """
     engine: Optional[str] = None
     device: Optional[str] = None

@@ -8,7 +8,7 @@ from scipy.sparse import issparse
 
 from .gp_lin_alg import *
 from .options import GPOptions
-from .covariances import LowRank, SparsePlusLowRank
+from .covariances import LowRank, SparsePlusLowRank, _dense
 
 
 ##################################################################
@@ -180,6 +180,7 @@ class GPkv:
         # solver linalg_mode or the size heuristic picks per evaluation, plus a Woodbury
         # correction for the low-rank term
         self.sparse_plus_low_rank_K = isinstance(K, SparsePlusLowRank)
+        if self.sparse_plus_low_rank_K and K.operator: self._check_operator_settings()
         if self.kronecker: self.mode = "kronecker"
         elif self.sparse_plus_low_rank_K: self.mode = "sparse_plus_low_rank"
         elif self.factor_kernel:
@@ -209,6 +210,14 @@ class GPkv:
     @property
     def preconditioner_options(self):
         return self.options.preconditioner
+
+    @property
+    def krylov_options(self):
+        return self.options.krylov
+
+    @property
+    def logdet_options(self):
+        return self.options.logdet
 
     @property
     def low_rank_options(self):
@@ -685,8 +694,14 @@ class GPkv:
         (A^-1 U, A^-1 y), and the preconditioner comes from the same cache -- the lazy training
         preconditioner when ``training``, else the state's, rebuilt when ``force_refresh``.
         One preconditioner serves all solves of the factorization, the posterior's included.
-        K comes from a SparsePlusLowRankKernel, whose far field has the same factor on both sides."""
+        K comes from a SparsePlusLowRankKernel, whose far field has the same factor on both sides.
+
+        A kernel with ``operator=True`` gets the operator form instead (``_operator_operations``):
+        nothing is solved here, and every later solve is one with K + V itself."""
         A = self.addKV(K.sparse, V)
+        if K.operator:
+            return SparsePlusLowRankOperatorFactorization(*self._operator_operations(A, K.low_rank.left),
+                                                          K.low_rank.left)
         solve_A, logdet_A = self._sparse_operations(A, self._select_sparse_mode(A), training, force_refresh)
         return SparsePlusLowRankFactorization(solve_A, logdet_A, K.low_rank.left,
                                               x0=None if warm_start is None else warm_start[0])
@@ -708,7 +723,7 @@ class GPkv:
             return lambda b, x0=None: calculate_LU_solve(F, b, options=o), lambda: calculate_LU_logdet(F, options=o)
         logdet = lambda: self._random_logdet(A)  # noqa: E731
         if mode == "sparseCG":
-            return lambda b, x0=None: calculate_sparse_conj_grad(A, b, x0=x0, options=o), logdet
+            return lambda b, x0=None: calculate_sparse_conj_grad(A, b, x0=x0, options=o, compute_device=device), logdet
         if mode == "sparseMINRES":
             return lambda b, x0=None: calculate_sparse_minres(A, b, x0=x0, options=o, compute_device=device), logdet
         if mode in self._PRECONDITIONED_MODES:
@@ -716,7 +731,8 @@ class GPkv:
             # a preconditioner, MINRES without one (skipped by the lazy rule, or failed to build)
             M = self._training_preconditioner(A) if training else self._get_or_refresh_preconditioner(A, force_refresh)
             if mode == "sparseCGpre" and M is not None:
-                return lambda b, x0=None: calculate_sparse_conj_grad(A, b, M=M, x0=x0, options=o), logdet
+                return lambda b, x0=None: calculate_sparse_conj_grad(A, b, M=M, x0=x0, options=o,
+                                                                     compute_device=device), logdet
             return lambda b, x0=None: calculate_sparse_minres(A, b, M=M, x0=x0, options=o, compute_device=device), logdet
         if mode == "sparseSolve":
             return lambda b, x0=None: calculate_sparse_solve(A, b, options=o), logdet
@@ -724,6 +740,86 @@ class GPkv:
             F = mode[0](A)
             return lambda b, x0=None: mode[1](F, b), lambda: mode[2](F)
         raise Exception(f"No mode: {mode}")
+
+    #: the solvers of SPARKLE's operator mode, for K + V itself; the first is the default
+    _OPERATOR_MODES = ("sparseCGpre", "sparseCG", "sparseMINRESpre", "sparseMINRES")
+    #: right-hand sides per block CG run in operator mode, unless options.krylov.block_size says otherwise
+    _OPERATOR_BLOCK_SIZE = 32
+    #: options.preconditioner.type values that operator mode combines with the far field
+    _OPERATOR_FACTOR_TYPES = ("ichol", "ichol0")
+
+    def _check_operator_settings(self):
+        """Operator mode has iterative solvers only and its own preconditioner: say what is ignored."""
+        if self.linalg_mode is not None and self.linalg_mode not in self._OPERATOR_MODES:
+            warnings.warn(f"A SparsePlusLowRankKernel with operator=True solves with K + V by an iterative "
+                          f"method; linalg_mode={self.linalg_mode!r} is ignored in favor of "
+                          f"{self._OPERATOR_MODES[0]!r}. Choose one of {', '.join(self._OPERATOR_MODES)}, or "
+                          f"operator=False for a factorization of the sparse part.")
+            self.linalg_mode = None
+        chosen = self.preconditioner_options.type
+        if chosen is not None and chosen not in self._OPERATOR_FACTOR_TYPES:
+            warnings.warn(f"A SparsePlusLowRankKernel with operator=True has its own preconditioners, the far "
+                          f"field plus the diagonal of the near field or, for options.preconditioner.type "
+                          f"'ichol' or 'ichol0', plus that incomplete Cholesky factor of it; "
+                          f"options.preconditioner.type={chosen!r} is ignored.")
+        if chosen in self._OPERATOR_FACTOR_TYPES and self.compute_device == "gpu":
+            warnings.warn(f"options.preconditioner.type={chosen!r} is applied on the CPU: the solves and the "
+                          f"log-determinant of a SparsePlusLowRankKernel with operator=True run there, not "
+                          f"on the GPU. The default preconditioner (type=None) runs on the GPU.")
+
+    def _operator_preconditioner(self, A, U):
+        """The preconditioner of K + V = A + U U^T in operator mode, a ``FactoredPreconditioner``
+        that holds the far field exactly: Jacobi + low rank, or, for
+        ``options.preconditioner.type`` ``"ichol"``/``"ichol0"``, incomplete Cholesky + low rank.
+
+        Rebuilt for every K + V and not cached: the far field's part (r applications of the
+        factor, an r x r eigendecomposition) has to follow U anyway. An incomplete Cholesky
+        factorization that fails or breaks down gives Jacobi + low rank, with a warning, and
+        is not attempted again while A stays within the drift threshold of that matrix (the
+        memory of failed builds the sparse modes use)."""
+        if self.preconditioner_options.type in self._OPERATOR_FACTOR_TYPES and not self._build_failed_recently(A):
+            try:
+                return ichol_low_rank_preconditioner(calculate_sparse_preconditioner(A, options=self.options)[0], U)
+            except Exception as error:
+                self.Last_preconditioner_error = f"{type(error).__name__}: {error}"
+                self.Preconditioner_failure = (self.matrix_fingerprint(A), self._preconditioner_signature(), A.shape)
+                warnings.warn(f"Failed to build the {self.preconditioner_options.type} + low-rank preconditioner; "
+                              f"using the diagonal of the near field + low rank instead. "
+                              f"Reason: {self.Last_preconditioner_error}.")
+        return jacobi_low_rank_preconditioner(A.diagonal(), U)
+
+    def _operator_operations(self, A, U):
+        """(solve, logdet) for K + V = A + U U^T applied as an operator (SPARKLE, operator mode):
+        solve(b, x0) -> (K + V)^-1 b by CG or MINRES, logdet() -> log|K + V|.
+
+        The preconditioner P = diag(A) + U U^T holds the far field exactly, so the solver is
+        left with the off-diagonal part of the near field; it is rebuilt here for every K + V,
+        O(N r^2), and needs no cache. The log-determinant is log|P|, exact, plus the stochastic
+        estimate of the rest, whatever the solver. With ``compute_device="gpu"`` both run on
+        the GPUs; MINRES with the preconditioner stays on the CPU. With
+        ``options.preconditioner.type`` ``"ichol"`` or ``"ichol0"``, P = L L^T + U U^T instead
+        (``_operator_preconditioner``), which leaves the solver what the incomplete factor
+        misses of the near field; applied on the CPU.
+
+        Several right-hand sides -- the posterior's -- go through block CG, in blocks of
+        ``options.krylov.block_size`` (32 when not set): the far field's products are dense,
+        O(N r) per column, and a block turns them into one matrix product. Measured for 200
+        columns at N = 20,000, rank 200: 108 s -> 12 s on the CPU, 4.4 s -> 1.3 s on two GPUs."""
+        o, device = self.options, self.compute_device
+        if not self.krylov_options.block:
+            o = o.replace(krylov={"block": True,
+                                  "block_size": self.krylov_options.block_size or self._OPERATOR_BLOCK_SIZE})
+        mode = self._OPERATOR_MODES[0] if self.linalg_mode is None else self.linalg_mode
+        self.sparse_mode = mode
+        U = _dense(U)
+        KV = sparse_plus_low_rank_operator(A, U)
+        preconditioner = self._operator_preconditioner(A, U)
+        M = preconditioner.solve if mode in self._PRECONDITIONED_MODES else None
+        logdet = lambda: self._random_logdet(KV, preconditioner)  # noqa: E731
+        if mode in ("sparseCGpre", "sparseCG"):
+            return lambda b, x0=None: calculate_sparse_conj_grad(KV, b, x0=x0, M=M, options=o,
+                                                                 compute_device=device), logdet
+        return lambda b, x0=None: calculate_sparse_minres(KV, b, x0=x0, M=M, options=o, compute_device=device), logdet
 
     def _sparkle_evaluation(self, K, V, m, x0):
         """One SPARKLE training evaluation: (factor, KVinvY). ``x0`` from the likelihood only says
@@ -785,7 +881,8 @@ class GPkv:
             KVinvY = calculate_LU_solve(LU_factor, y_mean, options=self.options)
         elif mode == "sparseCG":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, options=self.options)
+            KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, options=self.options,
+                                                compute_device=self.compute_device)
         elif mode == "sparseMINRES":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
             KVinvY = calculate_sparse_minres(KV, y_mean, x0=x0, options=self.options,
@@ -812,22 +909,29 @@ class GPkv:
         if not issparse(KV): KV = sparse.csr_matrix(KV)
         M = self._training_preconditioner(KV)
         if self.mode == "sparseCGpre" and M is not None:
-            return calculate_sparse_conj_grad(KV, y_mean, M=M, x0=x0, options=self.options)
+            return calculate_sparse_conj_grad(KV, y_mean, M=M, x0=x0, options=self.options,
+                                              compute_device=self.compute_device)
         return calculate_sparse_minres(KV, y_mean, M=M, x0=x0, options=self.options,
                                        compute_device=self.compute_device)
 
-    def _random_logdet(self, KV):
+    def _random_logdet(self, KV, preconditioner=None):
         """Stochastic-Lanczos log-determinant, recording the estimator's own variance.
 
         The sparse modes estimate log|KV| from a finite number of Hutchinson probes, so
         the value is a random variable. Capturing its variance here is what lets a
         noise-aware consumer -- ``train(method='bo')`` -- treat the marginal likelihood
         as the noisy observation it actually is, instead of asking the user to supply a
-        noise level by hand. ``None`` when the estimate is exact or unavailable.
+        noise level by hand. ``None`` when the estimate is exact or unavailable, and with
+        ``options.logdet.seed``: the same probes at every evaluation make the likelihood a
+        deterministic function of the hyperparameters, whose error is a fixed offset surface
+        and not noise (``last_logdet_info["variance"]`` still says how large).
+        ``preconditioner`` (a ``FactoredPreconditioner``, operator mode) splits off its own
+        log-determinant exactly and leaves the estimate the rest.
         """
         info = {}
-        logdet = calculate_random_logdet(KV, self.compute_device, options=self.options, info_out=info)
-        self.last_logdet_variance = info.get("variance", None)
+        logdet = calculate_random_logdet(KV, self.compute_device, options=self.options, info_out=info,
+                                         preconditioner=preconditioner)
+        self.last_logdet_variance = None if self.logdet_options.seed is not None else info.get("variance", None)
         self.last_logdet_info = info
         return logdet
 
@@ -871,7 +975,8 @@ class GPkv:
             KVlogdet = calculate_LU_logdet(LU_factor, options=self.options)
         elif mode == "sparseCG":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
-            KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, options=self.options)
+            KVinvY = calculate_sparse_conj_grad(KV, y_mean, x0=x0, options=self.options,
+                                                compute_device=self.compute_device)
             KVlogdet = self._random_logdet(KV)
         elif mode == "sparseMINRES":
             if not issparse(KV): KV = sparse.csr_matrix(KV)
@@ -936,7 +1041,8 @@ class GPkv:
         elif self.mode == "Inv":
             return self.KVinv @ b
         elif self.mode == "sparseCG":
-            return calculate_sparse_conj_grad(self.KV, b, x0=x0, options=self.options)
+            return calculate_sparse_conj_grad(self.KV, b, x0=x0, options=self.options,
+                                              compute_device=self.compute_device)
         elif self.mode == "sparseMINRES":
             return calculate_sparse_minres(self.KV, b, x0=x0, options=self.options,
                                            compute_device=self.compute_device)
@@ -951,7 +1057,8 @@ class GPkv:
             if M is None:   # the build failed: unpreconditioned MINRES, as in training
                 return calculate_sparse_minres(self.KV, b, x0=x0, options=self.options,
                                                compute_device=self.compute_device)
-            return calculate_sparse_conj_grad(self.KV, b, M=M, x0=x0, options=self.options)
+            return calculate_sparse_conj_grad(self.KV, b, M=M, x0=x0, options=self.options,
+                                              compute_device=self.compute_device)
         elif self.mode == "sparseSolve":
             return calculate_sparse_solve(self.KV, b, options=self.options)
         elif callable(self.mode[1]):

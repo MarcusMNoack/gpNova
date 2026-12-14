@@ -231,7 +231,8 @@ class GPMarginalLikelihood:
         Returns
         -------
         variance : float or None
-            None for the exact modes, where the likelihood is deterministic.
+            None where the likelihood is deterministic: the exact modes, and a stochastic
+            log-determinant with ``options.logdet.seed`` (the same probes at every evaluation).
         """
         v = getattr(self.kv, "last_logdet_variance", None)
         if v is None:

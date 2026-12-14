@@ -2,6 +2,54 @@
 History
 =======
 
+0.10.0 (unreleased)
+-------------------
+
+Iterative linear algebra on operators and GPUs, for sparse and sparse-plus-low-rank GPs. Everything here is
+opt-in except the default preconditioner.
+
+* **Operator mode for sparse plus low rank.** ``SparsePlusLowRankKernel(..., operator=True)`` applies
+  K + V = (S + V) + Phi Phi^T as an operator and solves with it by preconditioned conjugate gradients, one run
+  per right-hand side whatever the rank, where the default (the Woodbury identity) needs one solve with S + V
+  per basis function for every new set of hyperparameters. The preconditioner is the far field plus the
+  diagonal of S + V; the log-determinant is the preconditioner's, exact, plus a stochastic estimate of the
+  rest. ``linalg_mode`` names the solver for K + V (``"sparseCGpre"``, the default, ``"sparseCG"``,
+  ``"sparseMINRESpre"``, ``"sparseMINRES"``), and several right-hand sides are solved in blocks. The model is
+  the same. It pays for training with hundreds of basis functions or a dense near field and noise comparable
+  to the signal; with small noise the default remains the better choice (the ``GP`` class docstring, Notes,
+  "Sparse plus low rank", has the measurements). With ``options.preconditioner.type`` ``"ichol"`` or
+  ``"ichol0"`` (ilupp, CPU only) the incomplete Cholesky factor of S + V takes the place of its diagonal in
+  the preconditioner: measured at N = 20,000, rank 200, a solve takes 2 to 17 iterations instead of 18 to
+  225, and the log-determinant's probes spread 10 to 2000 times less, for one factorization per set of
+  hyperparameters. A factorization that breaks down gives the diagonal one, with a warning.
+* An incomplete Cholesky factorization that breaks down with zeros on its diagonal instead of NaN (ilupp's
+  thresholded IC on a dense K + V with small noise: N = 20,000, 439 entries per row) now counts as a failed
+  build, like a NaN factor: the solve goes to MINRES at once. Conjugate gradients used to run to their
+  iteration cap with it first.
+* An explicit ``"ichol"`` or ``"ichol0"`` preconditioner under gp2Scale failed to build ("A must be a
+  csr_matrix") and fell back to no preconditioner; ilupp now gets the matrix class it accepts.
+* **gpNova's own stochastic log-determinant**, ``options.logdet.estimator="gpnova"``: stochastic Lanczos
+  quadrature on the CPU or the GPU engine (pytorch or cupy). imate stays the default for a stored K + V.
+  ``options.logdet.seed`` selects gpNova's estimator and fixes its probes, so the likelihood is a
+  deterministic, smooth function of the hyperparameters, on any number of threads or devices. With a seed
+  the likelihood counts as exact: ``train(method='bo')`` gets no observation noise from it and
+  ``accept_only_if_improved`` compares without a tolerance.
+* **Conjugate gradients on the GPU.** ``compute_device="gpu"`` now moves CG, like MINRES, to the GPU engine
+  when no factor preconditioner is used. The iterative solves and gpNova's log-determinant use every visible
+  CUDA device, each with a share of the right-hand sides or probes; ``options.gpu.device`` or
+  ``device_index`` names a single one.
+* **The default preconditioner is** ``"ichol"`` **when ilupp is installed**, ``"ilu"`` otherwise. Measured on
+  a 2-D Wendland K + V, N = 20,000 with 98 entries per row: 0.4 s to build and 5 CG iterations, against
+  5.3 s and 2 iterations.
+* ilupp running out of its factor storage ("insufficient memory reserved") is no longer retried with diagonal
+  shifts, which cannot help; the build fails once, with a message that says so, and the solve proceeds
+  without a preconditioner.
+* ``gp_lin_alg.calculate_sparse_conj_grad`` and ``calculate_sparse_minres`` take an operator as well as a
+  sparse matrix, and CG reports its iteration counts, fallbacks and true residuals (``info_out``); the debug
+  log's CG line carries the iteration counts.
+* The gpMCMC page of the documentation lists ``gp_mcmc.split_rhat`` and ``gp_mcmc.ess``, the convergence
+  diagnostics ``train``'s documentation recommends.
+
 0.9.0 (2026-12-11)
 ------------------
 

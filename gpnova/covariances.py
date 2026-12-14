@@ -148,7 +148,9 @@ class SparsePlusLowRank:
     K + V = (S + V) + phi phi^T: sparse solves and log-determinants with A = S + V, in the
     sparse mode ``linalg_mode`` or the size heuristic picks, and an r x r Woodbury and
     determinant-lemma correction for the low-rank term. The far field lets the sparse part keep
-    a short support, so A stays sparse while the kernel still has global reach.
+    a short support, so A stays sparse while the kernel still has global reach. With
+    ``operator=True`` gpNova instead applies K + V as an operator and never solves with A:
+    one iterative solve with K + V itself, whatever the rank.
 
     Like :py:class:`LowRank`, it supports what gpNova needs and no more -- the shape, the
     transpose, products with arrays, the diagonal, slicing -- and ``np.asarray`` raises, so a
@@ -160,11 +162,14 @@ class SparsePlusLowRank:
         The near field S, (n1, n2), any format (stored as CSR).
     low_rank : LowRank
         The far field, (n1, n2).
+    operator : bool, optional
+        Whether the GP applies K + V as an operator (a ``SparsePlusLowRankKernel``'s
+        ``operator``). It changes no entry of the matrix, only the linear algebra.
     """
     ndim = 2
     __array_ufunc__ = None
 
-    def __init__(self, sparse, low_rank):
+    def __init__(self, sparse, low_rank, operator=False):
         if not _sparse.issparse(sparse):
             raise TypeError(f"SparsePlusLowRank needs a scipy sparse matrix as its first term, got "
                             f"{type(sparse).__name__}.")
@@ -174,6 +179,7 @@ class SparsePlusLowRank:
             raise ValueError(f"The sparse and low-rank terms have shapes {sparse.shape} and {low_rank.shape}.")
         self.sparse = _sparse.csr_matrix(sparse)
         self.low_rank = low_rank
+        self.operator = bool(operator)
 
     @property
     def shape(self):
@@ -185,7 +191,7 @@ class SparsePlusLowRank:
 
     @property
     def T(self):
-        return SparsePlusLowRank(self.sparse.T, self.low_rank.T)
+        return SparsePlusLowRank(self.sparse.T, self.low_rank.T, self.operator)
 
     def is_symmetric(self):
         """Whether the low-rank term's two factors are the same (the sparse term is taken as given)."""
@@ -204,7 +210,7 @@ class SparsePlusLowRank:
             raise IndexError("SparsePlusLowRank is indexed as K[rows, cols].")
         rows, cols = key
         return SparsePlusLowRank(self.sparse[rows, :][:, cols],
-                                 LowRank(self.low_rank.left[rows], self.low_rank.right[cols]))
+                                 LowRank(self.low_rank.left[rows], self.low_rank.right[cols]), self.operator)
 
     def __matmul__(self, other):
         other = np.asarray(other, dtype=float)
